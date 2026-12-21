@@ -479,7 +479,13 @@ def call_somatic(
 
     seg_meta: list[tuple[str, int, int]] = []
     tagged_ivs: list[tuple[str, int, int, int]] = []
-    if regions_bed is not None:
+    is_full_contig_bed = (
+        regions_bed is not None
+        and len(raw_ivs) > 0
+        and all(s0 == 0 and e0 >= contig_lens.get(ch, 0) for ch, s0, e0 in raw_ivs)
+    )
+    use_user_segs = (regions_bed is not None) and (not is_full_contig_bed)
+    if use_user_segs:
         for ch, s0, e0 in raw_ivs:
             sid = len(seg_meta)
             seg_meta.append((ch, s0, e0))
@@ -593,7 +599,7 @@ def call_somatic(
     # When regions_bed is not supplied, replace fixed 1 Mb tiling with adaptive joint LRR+BAF PELT segmentation
     depth_bins = list(scan["depth_bins"])
     use_adaptive_seg = (
-        regions_bed is None
+        (not use_user_segs)
         and normal_bam is not None
         and len(depth_bins) >= 4
         and int(scan["total_bp"]) >= 1_000_000
@@ -782,8 +788,27 @@ def call_somatic(
 
     has_enough_segs = int(mappable_seg.sum()) >= 3 or (not use_adaptive_seg and n_segs >= 3)
     run_cnv = (normal_bam is not None) and has_enough_segs and (int(het_seg.size) >= 50) and (int(scan["total_bp"]) >= 1_000_000)
+    low_het_snps = (normal_bam is not None) and has_enough_segs and (int(scan["total_bp"]) >= 1_000_000) and (int(het_seg.size) < 50)
     if (not run_cnv) and (normal_bam is not None) and (not has_enough_segs):
         warnings.append("CNV/ploidy skipped: fewer than 3 mappable segments.")
+    elif low_het_snps:
+        _lh_msg = f"CNV/ploidy skipped: only {int(het_seg.size)} informative heterozygous germline SNPs (minimum 50 required; expected on inbred strains or ultra-low-depth/narrow targets)."
+        warnings.append(_lh_msg)
+        print(f"[solvus] warning: {_lh_msg}", file=sys.stderr)
+    _pass_snv_recs = [r for r in records if r["filter"] == "PASS" and not r["is_indel"]]
+    _n_pass_snv = len(_pass_snv_recs)
+    _n_pass_chrs = len({r["chrom"] for r in _pass_snv_recs})
+    _n_hom_snv = sum(1 for r in _pass_snv_recs if r["vaf"] >= 0.85)
+    possible_swap = (
+        (normal_bam is not None)
+        and (_n_pass_chrs >= 2)
+        and (_n_pass_snv >= 100)
+        and ((_n_hom_snv / max(_n_pass_snv, 1)) >= 0.40)
+    )
+    if possible_swap:
+        _sw_msg = f"Possible sample swap, unrelated matched normal, or pure 100% tumor with extensive genome-wide LOH: {_n_hom_snv}/{_n_pass_snv} ({100.0*_n_hom_snv/_n_pass_snv:.1f}%) PASS somatic SNVs across {_n_pass_chrs} chromosomes have VAF >= 0.85."
+        warnings.append(_sw_msg)
+        print(f"[solvus] warning: {_sw_msg}", file=sys.stderr)
     if run_cnv:
         if len({ch for ch, _, _ in seg_meta}) < 2:
             warnings.append("CNV/ploidy inferred on a single chromosome; multi-chromosome input is recommended for a genome-wide ploidy baseline.")
@@ -971,6 +996,8 @@ def call_somatic(
             ),
             "nan_count": 0,
             "inf_count": 0,
+            "low_informative_het_snps": bool(low_het_snps),
+            "possible_sample_swap_or_contamination": bool(possible_swap),
             "warnings": warnings,
         },
     }

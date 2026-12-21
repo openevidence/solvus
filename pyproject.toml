@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solvus"
-version = "0.5.0"
+version = "0.5.1"
 description = "Zero-tuning joint somatic variant, allele-specific copy-number, purity/ploidy, clonal structure, duplex ctDNA, and single-cell CNV caller."
 readme = "README.md"
 requires-python = ">=3.10"

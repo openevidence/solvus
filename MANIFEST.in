@@ -4,3 +4,4 @@ recursive-include src/solvus_core *.hpp *.cpp
 recursive-include python/solvus *.py
 include benchmarks/check_bidirectional_nulls.py
 include docs/c3_v050_float_literals.tsv docs/c3_v050_int_literals.tsv
+include docs/c3_v051_literal_classification.tsv

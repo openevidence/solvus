@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use SOLVUS in your research, please cite this software."
 title: "SOLVUS: Zero-Tuning Joint Somatic Variant, Allele-Specific Copy-Number, Purity/Ploidy, Clonal Structure, ctDNA, and Single-Cell CNV Caller"
-version: "0.5.0"
-date-released: "2026-12-20"
+version: "0.5.1"
+date-released: "2026-12-21"
 license: "Apache-2.0"
 authors:
   - family-names: "Tarashansky"

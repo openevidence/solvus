@@ -891,7 +891,7 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
     }
 
     // Factored read-end & soft-clip artifact models:
-    // H_som pools tumor + normal ref read-end counts with library-learned (p_end, t_end);
+    // H_som models read-end counts with a two-level hierarchical cross-tube Dirichlet prior (kTubeConc) and library-learned (p_end, t_end);
     // H_art_end uses Binomial(bin 0+1 vs clean bin 2) * BetaBinom(bin 0 vs bin 1) so clean interior alt reads
     // strictly falsify H_art_end while preserving full power on read-end traps.
     const int32_t ea0 = std::max<int32_t>(0, c.end_alt[0]);

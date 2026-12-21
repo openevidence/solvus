@@ -6,7 +6,7 @@ from solvus.ploidy import infer_cnv_ploidy
 from solvus.sccnv import call_sc_cnv
 from solvus.somatic import call_somatic
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 __all__ = [
     "__version__",
     "call_somatic",

@@ -11,10 +11,8 @@ from scipy.special import gammaln, logsumexp
 
 # Physical copy-number scale anchor: single-copy diploid gain log2(3/2) ~= 0.58496.
 _LOG2_SINGLE_GAIN = math.log2(1.5)
-# Gelman Half-Normal prior SD for diploid across-chromosome random effect tau0 (log2 scale),
-# calibrated to allow cross-lineage diploid covariance (~2% SD, 3 SD ~= 6.6%) while preventing
-# heavily aneuploid genomes from inflating the diploid variance component.
-_TAU0_PRIOR_SD = 0.022
+# Diploid across-chromosome random effect tau0 uses a scale-free unit-SE Half-Normal prior
+# tau0 ~ N_+(0, median(sqrt(vs))^2) inside _fit_bayesian_ard (zero fixed log2-scale constant).
 # Numerical stability guard floor (prevents log(0) and zero-variance division).
 _EPS = 1e-6
 
@@ -266,9 +264,9 @@ def _fit_bayesian_ard(
     core_center = float(np.median(s_mus[bi : bi + k_core]))
 
     # Exact quadrature grid over (tau0, pi_cna, tau_slab)
-    pi_grid = np.array([0.05, 0.12, 0.25, 0.40, 0.55], dtype=np.float64)
-    log_p_pi = 4.0 * np.log(1.0 - pi_grid)
-    log_p_pi = log_p_pi - float(logsumexp(log_p_pi))
+    # Uniform Beta(1, 1) prior over pi_cna in [1/C, 1 - 1/C] (handles heavily aneuploid genomes > 55%)
+    pi_grid = np.linspace(1.0 / C, 1.0 - 1.0 / C, max(3, C - 1), dtype=np.float64)
+    log_p_pi = np.full(pi_grid.size, -math.log(pi_grid.size), dtype=np.float64)
     slab_grid = np.array([0.5 * _LOG2_SINGLE_GAIN, _LOG2_SINGLE_GAIN, 1.5 * _LOG2_SINGLE_GAIN], dtype=np.float64)
     log_p_slab = np.full(slab_grid.size, -math.log(slab_grid.size), dtype=np.float64)
 
@@ -523,7 +521,7 @@ def call_sc_cnv(
     if len(expr_chroms) >= 4:
         mus = np.array([mu_map[c] for c in expr_chroms], dtype=np.float64)
         vs = np.array([var_map[c] for c in expr_chroms], dtype=np.float64)
-        log_bf_expr, p_h1_expr, p_chr, mc_bma, tau_bma = _fit_bayesian_ard(mus, vs, tau0_prior_sd=_TAU0_PRIOR_SD)
+        log_bf_expr, p_h1_expr, p_chr, mc_bma, tau_bma = _fit_bayesian_ard(mus, vs, tau0_prior_sd=max(float(np.median(np.sqrt(vs))), _EPS))
         se_final = np.sqrt(vs + tau_bma ** 2)
         for i, ch in enumerate(expr_chroms):
             mu_map[ch] = float(mc_bma[i])
@@ -586,12 +584,7 @@ def call_sc_cnv(
         if pe >= 0.50 and abs(mu) >= 0.08:
             call_type = "gain" if mu > 0.0 else "loss"
         elif pa >= 0.50 and bd >= 0.04:
-            if pe >= 0.50 and mu >= 0.12:
-                call_type = "gain"
-            elif pe >= 0.50 and mu <= -0.12:
-                call_type = "loss"
-            else:
-                call_type = "cnloh"
+            call_type = "cnloh"
         chrom_scores[ch] = {
             "log2_fc": round(float(mu), 5),
             "baf_dev": round(float(bd), 5),
