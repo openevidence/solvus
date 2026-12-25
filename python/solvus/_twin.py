@@ -499,7 +499,7 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
     dup_ll_null = log_betabinom(t_k_dup, t_n_dup, kap_dup * eps_dup, kap_dup * (1.0 - eps_dup)) if t_n_dup > 0 else 0.0
     n_ll_null = log_betabinom(n_alt, n_dp, kap_n * e_n, kap_n * (1.0 - e_n)) if (has_normal and n_dp > 0) else 0.0
 
-    n_non_alt1 = (t_alt_tot if is_indel else 0) + t_ref_tot + t_other_alt
+    n_non_alt1 = t_alt_tot + t_ref_tot + t_other_alt
     e_other = max(8e-4, min(0.25, e_f1 + e_f2))
     ll_other_shared = log_betabinom(t_other_alt, n_non_alt1, kap * e_other, kap * (1.0 - e_other)) if n_non_alt1 > 0 else 0.0
     ll_other_multi = log_betabinom(t_other_alt, n_non_alt1, 1.0, 4.0) if n_non_alt1 > 0 else 0.0

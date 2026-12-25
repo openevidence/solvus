@@ -557,8 +557,129 @@ py::tuple py_collapse_microhaplotypes_htslib(
 
 }  // namespace
 
+
+static py::tuple sccnv_column_stats_and_hashes_cpp(
+    py::array_t<double, py::array::c_style | py::array::forcecast> adp_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> aalt_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> ce1_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> ce2_arr
+) {
+    if (adp_arr.ndim() != 2 || aalt_arr.ndim() != 2 || ce1_arr.ndim() != 1 || ce2_arr.ndim() != 1)
+        throw std::invalid_argument("sccnv_column_stats_and_hashes expects 2D adp/aalt and 1D cell_e1/cell_e2");
+    const py::ssize_t n_cells = adp_arr.shape(0);
+    const py::ssize_t n_snps = adp_arr.shape(1);
+    if (aalt_arr.shape(0) != n_cells || aalt_arr.shape(1) != n_snps || ce1_arr.shape(0) != n_cells || ce2_arr.shape(0) != n_cells)
+        throw std::invalid_argument("sccnv_column_stats_and_hashes shape mismatch");
+    auto sdp_arr = py::array_t<double>(n_snps);
+    auto salt_arr = py::array_t<double>(n_snps);
+    auto h1_arr = py::array_t<uint64_t>(n_snps);
+    auto h2_arr = py::array_t<uint64_t>(n_snps);
+    auto h3_arr = py::array_t<uint64_t>(n_snps);
+    double* sdp = sdp_arr.mutable_data();
+    double* salt = salt_arr.mutable_data();
+    uint64_t* h1 = h1_arr.mutable_data();
+    uint64_t* h2 = h2_arr.mutable_data();
+    uint64_t* h3 = h3_arr.mutable_data();
+    std::memset(sdp, 0, static_cast<std::size_t>(n_snps) * sizeof(double));
+    std::memset(salt, 0, static_cast<std::size_t>(n_snps) * sizeof(double));
+    std::memset(h1, 0, static_cast<std::size_t>(n_snps) * sizeof(uint64_t));
+    std::memset(h2, 0, static_cast<std::size_t>(n_snps) * sizeof(uint64_t));
+    std::memset(h3, 0, static_cast<std::size_t>(n_snps) * sizeof(uint64_t));
+    auto sm64 = [](uint64_t x) noexcept -> uint64_t {
+        uint64_t z = x + 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    const double* dp_p = adp_arr.data();
+    const double* al_p = aalt_arr.data();
+    const double* ce1 = ce1_arr.data();
+    const double* ce2 = ce2_arr.data();
+    bool is_int_al = true;
+    for (py::ssize_t i = 0; i < n_cells; ++i) {
+        const double* dp_r = dp_p + i * n_snps;
+        const double* al_r = al_p + i * n_snps;
+        double a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (py::ssize_t j = 0; j < n_snps; ++j) {
+            const double dv = dp_r[j];
+            if (dv > 0.0) {
+                const double av = std::clamp(al_r[j], 0.0, dv);
+                sdp[j] += dv;
+                salt[j] += av;
+                a1 += dv;
+                a2 += av;
+                a3 += dv * dv;
+                if (is_int_al && (dv != std::floor(dv) || av != std::floor(av))) is_int_al = false;
+            }
+        }
+        uint64_t cs = sm64(static_cast<uint64_t>(std::llrint(ce1[i] * 1e4)));
+        cs = sm64(cs ^ static_cast<uint64_t>(std::llrint(ce2[i] * 1e4)));
+        cs = sm64(cs ^ static_cast<uint64_t>(std::llrint(a1 * 1e4)));
+        cs = sm64(cs ^ static_cast<uint64_t>(std::llrint(a2 * 1e4)));
+        cs = sm64(cs ^ static_cast<uint64_t>(std::llrint(a3 * 1e4)));
+        for (py::ssize_t j = 0; j < n_snps; ++j) {
+            const double dv = dp_r[j];
+            if (dv > 0.0) {
+                const double av = std::clamp(al_r[j], 0.0, dv);
+                const uint64_t dq = static_cast<uint64_t>(std::llrint(dv * 1000.0));
+                const uint64_t aq = static_cast<uint64_t>(std::llrint(av * 1000.0));
+                const uint64_t e1 = sm64(sm64(cs ^ (dq * 0xD6E8FEB86659FD93ULL)) ^ (aq * 0xA5A3564E27F8862DULL));
+                const uint64_t e2 = sm64(e1 ^ 0x517CC1B727220A95ULL);
+                const uint64_t e3 = sm64(e2 ^ 0x9E3779B97F4A7C15ULL);
+                h1[j] += e1;
+                h2[j] += e2;
+                h3[j] ^= e3;
+            }
+        }
+    }
+    return py::make_tuple(sdp_arr, salt_arr, h1_arr, h2_arr, h3_arr, is_int_al);
+}
+
+
+static py::tuple sccnv_chr_parity_sums_cpp(
+    py::array_t<double, py::array::c_style | py::array::forcecast> adp_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> aalt_arr,
+    py::array_t<int32_t, py::array::c_style | py::array::forcecast> bucket_arr,
+    int n_buckets
+) {
+    if (adp_arr.ndim() != 2 || aalt_arr.ndim() != 2 || bucket_arr.ndim() != 1)
+        throw std::invalid_argument("sccnv_chr_parity_sums expects 2D adp/aalt and 1D bucket");
+    const py::ssize_t n_cells = adp_arr.shape(0);
+    const py::ssize_t n_snps = adp_arr.shape(1);
+    if (aalt_arr.shape(0) != n_cells || aalt_arr.shape(1) != n_snps || bucket_arr.shape(0) != n_snps || n_buckets < 0)
+        throw std::invalid_argument("sccnv_chr_parity_sums shape mismatch");
+    auto d_out = py::array_t<double>({n_cells, static_cast<py::ssize_t>(n_buckets)});
+    auto k_out = py::array_t<double>({n_cells, static_cast<py::ssize_t>(n_buckets)});
+    double* dp_o = d_out.mutable_data();
+    double* kp_o = k_out.mutable_data();
+    std::memset(dp_o, 0, static_cast<std::size_t>(n_cells * n_buckets) * sizeof(double));
+    std::memset(kp_o, 0, static_cast<std::size_t>(n_cells * n_buckets) * sizeof(double));
+    const double* dp_p = adp_arr.data();
+    const double* al_p = aalt_arr.data();
+    const int32_t* bk_p = bucket_arr.data();
+    for (py::ssize_t i = 0; i < n_cells; ++i) {
+        const double* dp_r = dp_p + i * n_snps;
+        const double* al_r = al_p + i * n_snps;
+        double* d_ro = dp_o + i * n_buckets;
+        double* k_ro = kp_o + i * n_buckets;
+        for (py::ssize_t j = 0; j < n_snps; ++j) {
+            const int32_t b = bk_p[j];
+            if (b >= 0 && b < n_buckets) {
+                const double dv = dp_r[j];
+                if (dv > 0.0) {
+                    d_ro[b] += dv;
+                    k_ro[b] += al_r[j];
+                }
+            }
+        }
+    }
+    return py::make_tuple(d_out, k_out);
+}
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "SOLVUS C++20 collapsed variational Bayes and joint EM core";
+    m.def("sccnv_column_stats_and_hashes", &sccnv_column_stats_and_hashes_cpp);
+    m.def("sccnv_chr_parity_sums", &sccnv_chr_parity_sums_cpp);
 #ifdef SOLVUS_HAVE_HTSLIB
     m.attr("HAVE_HTSLIB") = true;
     m.def("validate_inputs", &solvus::validate_and_list_contigs,

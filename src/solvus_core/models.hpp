@@ -811,7 +811,7 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
         : 0.0;
     out.n_ll_null = n_ll_null;
 
-    int32_t n_non_alt1 = (c.is_indel ? t_alt_tot : 0) + t_ref_tot + c.t_other_alt;
+    int32_t n_non_alt1 = t_alt_tot + t_ref_tot + c.t_other_alt;
     double e_other = std::clamp(e_f1 + e_f2, 8e-4, 0.25);
     double ll_other_shared = (n_non_alt1 > 0)
         ? log_betabinom(c.t_other_alt, n_non_alt1, kap * e_other, kap * (1.0 - e_other))

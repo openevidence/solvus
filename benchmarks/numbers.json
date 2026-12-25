@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "license": "Apache-2.0",
-  "source_sha256": "e651b774b278f433c68a94f5cbf4dffb43c5a867f1b0796eb991000fd98b9b12",
+  "source_sha256": "c741353a04ca8be070ae6e51e54bef8cddc2578c2430154a24e7f7c7af30ce3b",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -12320,5 +12320,199 @@
     "sccnv_sparse01_20pct_recall_head": 0.4,
     "sccnv_sparse01_30pct_recall_base": 1.0,
     "sccnv_sparse01_30pct_recall_head": 0.925
+  },
+  "v081_release": {
+    "base_sha": "52398311d1a6a46ce2bc0ca302a647cc97110cfa",
+    "measured_code_sha": "fffe3b9f3e4ce0fd79154aaa8354c31b59640734",
+    "source_sha256": "c741353a04ca8be070ae6e51e54bef8cddc2578c2430154a24e7f7c7af30ce3b",
+    "open_11ds_snv_f1": {
+      "base": 0.818264,
+      "head": 0.818347
+    },
+    "open_11ds_indel_f1": {
+      "base": 0.621511,
+      "head": 0.620096
+    },
+    "open_12bam_wall_sec": {
+      "base": 1047.75,
+      "head": 943.65,
+      "delta_pct": -9.94
+    },
+    "sccnv_5000x11000_wall_sec": {
+      "base": 10.933,
+      "head": 1.686,
+      "speedup": 6.48
+    },
+    "ont_full_chr19": {
+      "base": {
+        "wall_s": 593.51,
+        "peak_rss_mb": 5446.2,
+        "tin": 0.153955,
+        "pi_som": 0.0004759,
+        "pi_som_indel": 0.002,
+        "snv": {
+          "tp": 105,
+          "fp": 12831,
+          "fn": 6,
+          "f1": 0.016096
+        },
+        "indel": {
+          "tp": 29,
+          "fp": 71664,
+          "fn": 86,
+          "f1": 0.000808
+        }
+      },
+      "head": {
+        "wall_s": 527.75,
+        "peak_rss_mb": 5538.1,
+        "tin": 0.012031,
+        "pi_som": 4.601e-05,
+        "pi_som_indel": 8.151e-08,
+        "snv": {
+          "tp": 96,
+          "fp": 138,
+          "fn": 15,
+          "f1": 0.556522
+        },
+        "indel": {
+          "tp": 0,
+          "fp": 0,
+          "fn": 115,
+          "f1": 0.0
+        }
+      }
+    },
+    "ont_full_chr20": {
+      "base": {
+        "wall_s": 1009.0,
+        "peak_rss_mb": 14982.9,
+        "tin": 0.25,
+        "pi_som": 0.0003243,
+        "pi_som_indel": 0.002,
+        "snv": {
+          "tp": 204,
+          "fp": 6724,
+          "fn": 11,
+          "f1": 0.057119
+        },
+        "indel": {
+          "tp": 21,
+          "fp": 57989,
+          "fn": 102,
+          "f1": 0.000722
+        },
+        "restrict_10_25m": {
+          "snv": {
+            "tp": 41,
+            "fp": 708,
+            "fn": 1,
+            "f1": 0.103666
+          },
+          "indel": {
+            "tp": 7,
+            "fp": 11877,
+            "fn": 21,
+            "f1": 0.001175
+          }
+        }
+      },
+      "head": {
+        "wall_s": 831.99,
+        "peak_rss_mb": 14761.6,
+        "tin": 0.006442,
+        "pi_som": 1.856e-05,
+        "pi_som_indel": 7.566e-08,
+        "snv": {
+          "tp": 141,
+          "fp": 22,
+          "fn": 74,
+          "f1": 0.746032
+        },
+        "indel": {
+          "tp": 0,
+          "fp": 0,
+          "fn": 123,
+          "f1": 0.0
+        },
+        "restrict_10_25m": {
+          "snv": {
+            "tp": 37,
+            "fp": 3,
+            "fn": 5,
+            "f1": 0.902439
+          },
+          "indel": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 28,
+            "f1": 0.0
+          }
+        }
+      }
+    },
+    "hifi_NDvsNP_15m": {
+      "base": {
+        "wall_s": 39.11,
+        "peak_rss_mb": 1479.5,
+        "snv": 10,
+        "ind": 264,
+        "sv": 2,
+        "tin": 0.0
+      },
+      "head": {
+        "wall_s": 28.89,
+        "peak_rss_mb": 1488.9,
+        "snv": 10,
+        "ind": 0,
+        "sv": 0,
+        "tin": 0.0
+      }
+    },
+    "ampliseq_tin_sweep_collapses_of_12": {
+      "v080": 0,
+      "r4": 0
+    },
+    "tumor_only_real_hg008_chr20_10_12m": {
+      "hg008_ill_to_10_12m": {
+        "bam": "HG008_T_chr20.bam",
+        "v080": {
+          "rc": -11,
+          "out": null
+        },
+        "r3": {
+          "rc": -11,
+          "out": null
+        },
+        "r4": {
+          "rc": 0,
+          "out": {
+            "snv": 0,
+            "ind": 0
+          }
+        }
+      },
+      "hg008_hifi_to_10_12m": {
+        "bam": "HG008_T_HiFi_chr20.bam",
+        "v080": {
+          "rc": -11,
+          "out": null
+        },
+        "r3": {
+          "rc": -11,
+          "out": null
+        },
+        "r4": {
+          "rc": 0,
+          "out": {
+            "snv": 0,
+            "ind": 0
+          }
+        }
+      }
+    },
+    "pytest_passed": 178,
+    "build_matrix_passed": "8/8",
+    "twin_20k_max_abs_diff": 8.128608897095546e-12
   }
 }

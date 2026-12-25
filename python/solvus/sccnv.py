@@ -2,12 +2,15 @@
 even/odd cross-fitted Student-t location, and exact quadrature Bayesian spike-and-slab ARD."""
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 from typing import Any
 
 import numpy as np
+try:
+    from . import _core
+except Exception:
+    _core = None
 from scipy.special import gammaln, logsumexp
 
 # Physical copy-number scale anchor: single-copy diploid gain log2(3/2) ~= 0.58496.
@@ -495,68 +498,134 @@ def call_sc_cnv(
     adp_chr_o = aalt_chr_o = None
     adp_chr = aalt_chr = None
     if has_al:
-        snp_dp_all = adp.sum(axis=0)
-        aalt_clip = np.clip(aalt, 0.0, adp)
-        snp_alt_all = aalt_clip.sum(axis=0)
-        # Cell-row-, gene-col-, and SNP-col-invariant per-cell signature for exact sparse 0/1 tie-breaking
+        # Single-pass C++ (or L2-cache-resident NumPy fallback) computing per-SNP/per-cell moments and a 192-bit
+        # commutative SplitMix64 multiset digest (100% invariant to cell-row, gene-col, and SNP-col permutations).
+        n_cells_al, n_snps_al = adp.shape
         Xq_obs = Xq[obs_q]
         if Xq_obs.shape[1] > 0:
             cell_e1 = np.asarray(Xq_obs.sum(axis=1), dtype=np.float64).ravel()
             cell_e2 = np.asarray(Xq_obs.multiply(Xq_obs).sum(axis=1), dtype=np.float64).ravel() if hasattr(Xq_obs, "multiply") else (Xq_obs * Xq_obs).sum(axis=1)
         else:
-            cell_e1 = np.zeros(adp.shape[0], dtype=np.float64)
-            cell_e2 = np.zeros(adp.shape[0], dtype=np.float64)
-        cell_a1 = adp.sum(axis=1)
-        cell_a2 = aalt_clip.sum(axis=1)
-        cell_a3 = (adp * adp).sum(axis=1)
-        cell_sig = [
-            int.from_bytes(
-                hashlib.blake2b(
-                    f"{round(float(cell_e1[i]), 4)}|{round(float(cell_e2[i]), 4)}|{round(float(cell_a1[i]), 4)}|{round(float(cell_a2[i]), 4)}|{round(float(cell_a3[i]), 4)}".encode(),
-                    digest_size=8,
-                ).digest(),
-                "little",
-            )
-            for i in range(adp.shape[0])
-        ]
-        adp_le, aalt_le, adp_lo, aalt_lo, adp_l, aalt_l = [], [], [], [], [], []
-        for ch in chroms:
+            cell_e1 = np.zeros(n_cells_al, dtype=np.float64)
+            cell_e2 = np.zeros(n_cells_al, dtype=np.float64)
+
+        if _core is not None and hasattr(_core, "sccnv_column_stats_and_hashes"):
+            snp_dp_all, snp_alt_all, col_h1, col_h2, col_h3, is_int_al = _core.sccnv_column_stats_and_hashes(adp, aalt, cell_e1, cell_e2)
+        else:
+            snp_dp_all = np.zeros(n_snps_al, dtype=np.float64)
+            snp_alt_all = np.zeros(n_snps_al, dtype=np.float64)
+            cell_a1 = np.zeros(n_cells_al, dtype=np.float64)
+            cell_a2 = np.zeros(n_cells_al, dtype=np.float64)
+            cell_a3 = np.zeros(n_cells_al, dtype=np.float64)
+            blk = 256
+            is_int_al = True
+            for r0 in range(0, n_cells_al, blk):
+                r1 = min(n_cells_al, r0 + blk)
+                db = adp[r0:r1]
+                ab = np.minimum(np.maximum(aalt[r0:r1], 0.0), db)
+                if is_int_al and not (np.array_equal(db, np.floor(db)) and np.array_equal(ab, np.floor(ab))):
+                    is_int_al = False
+                snp_dp_all += db.sum(axis=0)
+                snp_alt_all += ab.sum(axis=0)
+                cell_a1[r0:r1] = db.sum(axis=1)
+                cell_a2[r0:r1] = ab.sum(axis=1)
+                cell_a3[r0:r1] = np.einsum("ij,ij->i", db, db)
+
+            def _sm64(x: np.ndarray) -> np.ndarray:
+                with np.errstate(over="ignore"):
+                    z = x + np.uint64(0x9E3779B97F4A7C15)
+                    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+                    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+                    return z ^ (z >> np.uint64(31))
+
+            with np.errstate(over="ignore"):
+                cell_sig = _sm64(np.rint(cell_e1 * 1e4).astype(np.int64).view(np.uint64))
+                cell_sig = _sm64(cell_sig ^ np.rint(cell_e2 * 1e4).astype(np.int64).view(np.uint64))
+                cell_sig = _sm64(cell_sig ^ np.rint(cell_a1 * 1e4).astype(np.int64).view(np.uint64))
+                cell_sig = _sm64(cell_sig ^ np.rint(cell_a2 * 1e4).astype(np.int64).view(np.uint64))
+                cell_sig = _sm64(cell_sig ^ np.rint(cell_a3 * 1e4).astype(np.int64).view(np.uint64))
+                col_h1 = np.zeros(n_snps_al, dtype=np.uint64)
+                col_h2 = np.zeros(n_snps_al, dtype=np.uint64)
+                col_h3 = np.zeros(n_snps_al, dtype=np.uint64)
+                for r0 in range(0, n_cells_al, blk):
+                    r1 = min(n_cells_al, r0 + blk)
+                    db = adp[r0:r1]
+                    nz_r, nz_c = np.nonzero(db > 0.0)
+                    if nz_r.size == 0:
+                        continue
+                    dq_v = db[nz_r, nz_c]
+                    aq_v = np.minimum(np.maximum(aalt[r0:r1][nz_r, nz_c], 0.0), dq_v)
+                    dq = np.rint(dq_v * 1000.0).astype(np.int64).view(np.uint64)
+                    aq = np.rint(aq_v * 1000.0).astype(np.int64).view(np.uint64)
+                    cs = cell_sig[r0 + nz_r]
+                    e1 = _sm64(_sm64(cs ^ (dq * np.uint64(0xD6E8FEB86659FD93))) ^ (aq * np.uint64(0xA5A3564E27F8862D)))
+                    e2 = _sm64(e1 ^ np.uint64(0x517CC1B727220A95))
+                    e3 = _sm64(e2 ^ np.uint64(0x9E3779B97F4A7C15))
+                    np.add.at(col_h1, nz_c, e1)
+                    np.add.at(col_h2, nz_c, e2)
+                    np.bitwise_xor.at(col_h3, nz_c, e3)
+        snp_dp_q = np.rint(snp_dp_all * 1e6).astype(np.int64)
+        snp_alt_q = np.rint(snp_alt_all * 1e6).astype(np.int64)
+        n_chr_al = len(chroms)
+        snp_bkt = np.full(n_snps_al, -1, dtype=np.int32)
+        chr_tot_ok = [False] * n_chr_al
+        chr_e_ok = [False] * n_chr_al
+        chr_o_ok = [False] * n_chr_al
+        for ci_a, ch in enumerate(chroms):
             idx_a = np.where(achr == ch)[0]
             if idx_a.size > 0:
-                keys_a = []
-                for j_loc, j_col in enumerate(idx_a):
-                    nz = np.nonzero(adp[:, j_col] > 0.0)[0]
-                    entries = sorted(
-                        (int(round(float(adp[i, j_col]) * 1000.0)), int(round(float(aalt_clip[i, j_col]) * 1000.0)), cell_sig[int(i)])
-                        for i in nz
-                    )
-                    h_col = hashlib.blake2b(repr(entries).encode(), digest_size=8).digest()
-                    keys_a.append((round(float(snp_dp_all[j_col]), 6), round(float(snp_alt_all[j_col]), 6), h_col, j_loc))
-                keys_a.sort(key=lambda t: (t[0], t[1], t[2]))
-                idx_a = idx_a[np.array([t[3] for t in keys_a], dtype=np.int64)]
+                ord_a = np.lexsort((col_h3[idx_a], col_h2[idx_a], col_h1[idx_a], snp_alt_q[idx_a], snp_dp_q[idx_a]))
+                idx_a = idx_a[ord_a]
             ie_a = idx_a[0::2]
             io_a = idx_a[1::2]
             chr_al_even_idx[ch] = ie_a
             chr_al_odd_idx[ch] = io_a
-            if idx_a.size >= 5 and float(adp[:, idx_a].sum()) >= 50.0:
-                d_c = adp[:, idx_a].sum(axis=1)
-                k_c = np.clip(aalt[:, idx_a].sum(axis=1), 0.0, d_c)
+            if idx_a.size >= 5 and float(snp_dp_all[idx_a].sum()) >= 50.0:
+                chr_tot_ok[ci_a] = True
+                snp_bkt[ie_a] = 2 * ci_a
+                snp_bkt[io_a] = 2 * ci_a + 1
+                chr_e_ok[ci_a] = (ie_a.size >= 2 and float(snp_dp_all[ie_a].sum()) >= 25.0)
+                chr_o_ok[ci_a] = (io_a.size >= 2 and float(snp_dp_all[io_a].sum()) >= 25.0)
+
+        if is_int_al:
+            if _core is not None and hasattr(_core, "sccnv_chr_parity_sums"):
+                D_eo, K_eo = _core.sccnv_chr_parity_sums(adp, aalt, snp_bkt, 2 * n_chr_al)
+            else:
+                W_eo = np.zeros((n_snps_al, 2 * n_chr_al), dtype=np.float64)
+                m_v = snp_bkt >= 0
+                W_eo[np.nonzero(m_v)[0], snp_bkt[m_v]] = 1.0
+                D_eo = adp @ W_eo
+                K_eo = aalt @ W_eo
+        else:
+            D_eo = K_eo = None
+        adp_le, aalt_le, adp_lo, aalt_lo, adp_l, aalt_l = [], [], [], [], [], []
+        for ci_a, ch in enumerate(chroms):
+            if chr_tot_ok[ci_a]:
+                if is_int_al:
+                    de_raw = D_eo[:, 2 * ci_a]
+                    do_raw = D_eo[:, 2 * ci_a + 1]
+                    ke_raw = K_eo[:, 2 * ci_a]
+                    ko_raw = K_eo[:, 2 * ci_a + 1]
+                else:
+                    ie_a = chr_al_even_idx[ch]
+                    io_a = chr_al_odd_idx[ch]
+                    de_raw = adp[:, ie_a].sum(axis=1)
+                    do_raw = adp[:, io_a].sum(axis=1)
+                    ke_raw = aalt[:, ie_a].sum(axis=1)
+                    ko_raw = aalt[:, io_a].sum(axis=1)
+                d_c = de_raw + do_raw
+                k_c = np.clip(ke_raw + ko_raw, 0.0, d_c)
                 adp_l.append(d_c); aalt_l.append(k_c)
-                if ie_a.size >= 2 and float(adp[:, ie_a].sum()) >= 25.0:
-                    de_c = adp[:, ie_a].sum(axis=1)
-                    ke_c = np.clip(aalt[:, ie_a].sum(axis=1), 0.0, de_c)
-                    adp_le.append(de_c); aalt_le.append(ke_c)
-                if io_a.size >= 2 and float(adp[:, io_a].sum()) >= 25.0:
-                    do_c = adp[:, io_a].sum(axis=1)
-                    ko_c = np.clip(aalt[:, io_a].sum(axis=1), 0.0, do_c)
-                    adp_lo.append(do_c); aalt_lo.append(ko_c)
+                if chr_e_ok[ci_a]:
+                    adp_le.append(de_raw); aalt_le.append(np.clip(ke_raw, 0.0, de_raw))
+                if chr_o_ok[ci_a]:
+                    adp_lo.append(do_raw); aalt_lo.append(np.clip(ko_raw, 0.0, do_raw))
         if adp_l:
             adp_chr = np.column_stack(adp_l); aalt_chr = np.column_stack(aalt_l)
         if adp_le:
             adp_chr_e = np.column_stack(adp_le); aalt_chr_e = np.column_stack(aalt_le)
         if adp_lo:
             adp_chr_o = np.column_stack(adp_lo); aalt_chr_o = np.column_stack(aalt_lo)
-
     # Stage 2: Even/Odd Cross-Fitted Cell Mixture EM (eliminates dilution and double-dipping)
     gamma_even = np.ones(nq, dtype=np.float64)
     gamma_odd = np.ones(nq, dtype=np.float64)

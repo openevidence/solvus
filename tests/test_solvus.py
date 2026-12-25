@@ -23,7 +23,7 @@ pytestmark = pytest.mark.filterwarnings("error")
 
 
 def test_version_and_zero_knob_api():
-    assert solvus.__version__ == "0.8.0"
+    assert solvus.__version__ == "0.8.1"
     allowed = {
         "call_somatic": {
             "tumor_bam", "ref_fasta", "out_dir", "normal_bam", "region", "regions_bed",
@@ -1356,7 +1356,7 @@ def test_v041_offtarget_low_ndp_eb_em_contraction_and_bed_invariance(tmp_path):
     """Adding poorly covered (NDP=0..2) off-target germline hets must not inflate pi_som or alter in-BED calls."""
     import gzip, shutil, subprocess
     import solvus
-    assert solvus.__version__ == "0.8.0"
+    assert solvus.__version__ == "0.8.1"
     sam = shutil.which("samtools")
     if sam is None or not solvus._core.HAVE_HTSLIB:
         pytest.skip("requires samtools and htslib")

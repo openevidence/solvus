@@ -1254,8 +1254,6 @@ struct CalStats {
                     n_rtbb_ins_hist[rb][bi][k] += o.n_rtbb_ins_hist[rb][bi][k];
                     n_rtbb_del_hist[rb][bi][k] += o.n_rtbb_del_hist[rb][bi][k];
                 }
-                for (int k = 0; k < kRtbbIndK; ++k) {
-                }
             }
         }
         for (int bi = 0; bi < kRtbbTumorBins; ++bi) {
@@ -2011,10 +2009,10 @@ public:
     }
 };
 
-// Lossless compact SNV LocusCounts for fused calibration chunks (248 B vs 704 B for CandidateCall).
+// Lossless compact SNV LocusCounts for fused calibration chunks (248 B vs 696 B for CandidateCall).
 // Any locus with a count > 65535 or hplen > 255 falls back losslessly to DeferredChunk::deferred_overflow.
 struct CompactDeferredSnv {
-    static constexpr int kNumU16 = 118;  // Exact number of int32_t count fields in LocusCounts (incl. 8 phase + t_del_span).
+    static constexpr int kNumU16 = 118;  // Exact number of int32_t count fields in LocusCounts (incl. t_del_span).
     int64_t pos0 = 0;
     uint16_t cnt[kNumU16]{};
     uint8_t ref_idx = 0;
@@ -2512,7 +2510,7 @@ struct ChunkCalState {
                     }
                 }
                 {
-                    const uint32_t idp_t_all = sat16(s.ind_dp + aall + aed0 + aed1);
+                    const uint32_t idp_t_all = sat16(s.ind_dp + aall + aed0 + aed1 + aq20);
                     if (idp_t_all >= 15u && idp_t_all <= 1000u) {
                         const int rbin_i = static_cast<int>(rb4_p[static_cast<std::size_t>(t_flush)]);
                         const int bi_i = static_cast<int>(rtbb_ind_lut()[idp_t_all]);
@@ -2576,7 +2574,7 @@ struct ChunkCalState {
                         s_out.bq_err[2] += s.bq_err[2];
                         s_out.bq_err[3] += s.bq_err[3];
                     }
-                    const uint32_t idp_t = sat16(s.ind_dp + aall + aed0 + aed1);
+                    const uint32_t idp_t = sat16(s.ind_dp + aall + aed0 + aed1 + aq20);
                     const uint32_t ti_tot = static_cast<uint32_t>(s.ins) + static_cast<uint32_t>(s.ins_long);
                     const uint32_t td_tot = static_cast<uint32_t>(s.del) + static_cast<uint32_t>(s.del_long);
                     if (idp_t >= 10u && ti_tot * 5u < idp_t && td_tot * 5u < idp_t) {
@@ -2673,8 +2671,8 @@ struct ChunkCalState {
             if (!is_r2_ov) {
                 if (bq >= 8 && mq1) s_out.t_cov_dpsum += 1;
                 const int qeff = (bq < mq) ? bq : mq;
+                if (qeff >= 20 && s.ind_dp < 65535) ++s.ind_dp;
                 if (qeff >= 30) {
-                    if (s.ind_dp < 65535) ++s.ind_dp;
                     const int eb = bin_end(ed);
                     if (s.ed_tot[eb] < 65535) ++s.ed_tot[eb];
                     if (is_mm && s.ed_err[eb] < 65535) ++s.ed_err[eb];
@@ -2945,10 +2943,10 @@ struct ChunkCalState {
             } else if (op == BAM_CINS) {
                 nm_tot += ln;
                 const int64_t anc = rp - 1;
-                if (mq >= 30 && anc >= start0 && anc < end0 && !(has_ov && anc >= ov_s && anc < ov_e)) {
+                if (mq >= 20 && anc >= start0 && anc < end0 && !(has_ov && anc >= ov_s && anc < ov_e)) {
                     int bq_sum = 0;
                     for (int j = 0; j < ln && qp + j < qlen; ++j) bq_sum += bam_bq_at(qual, qp + j, qlen, has_qual);
-                    if (ln > 0 && bq_sum / ln >= 30) {
+                    if (ln > 0 && bq_sum / ln >= 20) {
                         CalTumorSlot& s = ring[static_cast<std::size_t>(anc - start0) & t_rmask];
                         if (ln == 1) { if (s.ins < 65535) ++s.ins; } else { if (s.ins_long < 65535) ++s.ins_long; }
                     }
@@ -2958,7 +2956,7 @@ struct ChunkCalState {
                 nm_tot += ln;
                 const int64_t anc = rp - 1;
                 const int anc_bq = (qp > 0) ? bam_bq_at(qual, qp - 1, qlen, has_qual) : 0;
-                if (mq >= 30 && anc_bq >= 30 && anc >= start0 && anc < end0 && !(has_ov && anc >= ov_s && anc < ov_e)) {
+                if (mq >= 20 && anc_bq >= 20 && anc >= start0 && anc < end0 && !(has_ov && anc >= ov_s && anc < ov_e)) {
                     CalTumorSlot& s = ring[static_cast<std::size_t>(anc - start0) & t_rmask];
                     if (ln == 1) { if (s.del < 65535) ++s.del; } else { if (s.del_long < 65535) ++s.del_long; }
                 }
@@ -3631,13 +3629,13 @@ inline double fit_rtbb_tumor_2d_bma(
 }
 
 inline double rtbb_snv_dp_lo(const CalStats& cs) {
-    uint64_t tot_s_all = 0;
-    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) tot_s_all += cs.n_rtbb_sites[bi];
+    uint64_t tot_dp_all = 0;
+    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) tot_dp_all += cs.n_rtbb_dpsum[bi];
     double med_dp = 25.0;
-    if (tot_s_all > 0) {
-        uint64_t acc = 0, half = (tot_s_all + 1) / 2;
+    if (tot_dp_all > 0) {
+        uint64_t acc = 0, half = (tot_dp_all + 1) / 2;
         for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
-            acc += cs.n_rtbb_sites[bi];
+            acc += cs.n_rtbb_dpsum[bi];
             if (acc >= half && cs.n_rtbb_sites[bi] > 0) {
                 med_dp = static_cast<double>(cs.n_rtbb_dpsum[bi]) / static_cast<double>(cs.n_rtbb_sites[bi]);
                 break;
@@ -4505,6 +4503,36 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         ch.kappa_ins[h] = fi.kappa;
         ch.kappa_del[h] = fd.kappa;
     }
+    // Site-count-weighted PAVA isotonic projection across repeat bins 0..3 (non-decreasing error, non-increasing kappa).
+    {
+        auto pava_inc = [](std::array<double, 4>& v, const std::array<double, 4>& w) {
+            double bv[4], bw[4]; int bl[4], br[4], nb = 0;
+            for (int i = 0; i < 4; ++i) {
+                bv[nb] = v[i]; bw[nb] = std::max(1.0, w[i]); bl[nb] = i; br[nb] = i; ++nb;
+                while (nb >= 2 && bv[nb - 2] > bv[nb - 1]) {
+                    double nw = bw[nb - 2] + bw[nb - 1];
+                    bv[nb - 2] = (bv[nb - 2] * bw[nb - 2] + bv[nb - 1] * bw[nb - 1]) / nw;
+                    bw[nb - 2] = nw; br[nb - 2] = br[nb - 1]; --nb;
+                }
+            }
+            for (int b = 0; b < nb; ++b) for (int i = bl[b]; i <= br[b]; ++i) v[i] = bv[b];
+        };
+        std::array<double, 4> w_t{}, w_n{};
+        for (int h = 0; h < 4; ++h) {
+            w_t[h] = static_cast<double>(st.hp_tot[h]) + pseudo_rep[h];
+            uint64_t ns = 0; for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) ns += st.n_rtbb_ind_sites[h][bi];
+            w_n[h] = static_cast<double>(ns) + 100.0;
+        }
+        pava_inc(ch.eps_ins, w_t);
+        pava_inc(ch.eps_del, w_t);
+        pava_inc(ch.eps_ins_long, w_t);
+        pava_inc(ch.eps_del_long, w_t);
+        std::array<double, 4> nlk_i{}, nlk_d{};
+        for (int h = 0; h < 4; ++h) { nlk_i[h] = -std::log(ch.kappa_ins[h]); nlk_d[h] = -std::log(ch.kappa_del[h]); }
+        pava_inc(nlk_i, w_n);
+        pava_inc(nlk_d, w_n);
+        for (int h = 0; h < 4; ++h) { ch.kappa_ins[h] = std::exp(-nlk_i[h]); ch.kappa_del[h] = std::exp(-nlk_d[h]); }
+    }
     // Empirical paired-end insert-size median and MAD-based sigma (normal preferred, else tumor).
     {
         uint64_t n_tot_is = 0, t_tot_is = 0;
@@ -4714,7 +4742,7 @@ inline void ingest_candidate_compact(
             && (static_cast<double>(t_dp) <= ictx.to_max_nom_dp)
             && (c.nm_alt[2] >= c.nm_alt[0] + c.nm_alt[1]);
     }
-    const bool is_tin_elig = has_normal && !c.is_indel && t_alt >= 6 && t_dp >= 20 && c.n_dp >= 15
+    const bool is_tin_elig = has_normal && !c.is_indel && c.rep_bin == 0 && (c.mq_alt[2] > c.mq_alt[0] + c.mq_alt[1]) && t_alt >= 6 && t_dp >= 20 && c.n_dp >= 15
         && (static_cast<double>(t_alt) >= 0.08 * static_cast<double>(t_dp))
         && (static_cast<double>(c.n_alt) <= 0.15 * static_cast<double>(c.n_dp));
     const bool is_to_upper_elig = !has_normal && !c.is_indel && c.rep_bin == 0
@@ -5076,35 +5104,6 @@ inline void accumulate_cov_obs(LocusCounts& lc, const CollapsedObs& o, bool is_a
     }
 }
 
-inline int read_base_at_pos(const ReadView& rv, int64_t target_g) noexcept {
-    if (target_g < rv.pos || target_g >= rv.rend) return -1;
-    const uint32_t* cig = rv.cigar; const uint32_t nc = rv.n_cigar;
-    int64_t rp = rv.pos; int32_t qp = 0;
-    for (uint32_t ci = 0; ci < nc; ++ci) {
-        const int op = bam_cigar_op(cig[ci]);
-        const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
-        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-            if (rp <= target_g && target_g < rp + ln) {
-                const int32_t qi = qp + static_cast<int32_t>(target_g - rp);
-                if (qi >= 0 && qi < rv.qlen) {
-                    const uint8_t bq = bam_bq_at(rv.qual, qi, rv.qlen, rv.has_qual != 0);
-                    if (rv.has_qual && bq < 13) return -1;
-                    return seq4_to_idx(bam_seqi(rv.seq, qi));
-                }
-                return -1;
-            }
-            rp += ln; qp += ln;
-        } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) { qp += ln; }
-        else if (op == BAM_CDEL || op == BAM_CREF_SKIP) {
-            if (rp <= target_g && target_g < rp + ln) return -1;
-            rp += ln;
-        }
-        if (rp > target_g) break;
-    }
-    return -1;
-}
-
-
 struct GermIndelEntry {
     int64_t pos0 = 0;
     int32_t slen = 0; // +len for INS, -len for DEL
@@ -5145,8 +5144,9 @@ inline void prescan_normal_indel_tile(
     const int ntid = sam_hdr_name2tid(h.nh.get(), chrom.c_str());
     if (ntid < 0) return;
     const int64_t span = t_hi - t_lo;
-    std::vector<uint16_t> ind_dp(static_cast<std::size_t>(span), 0);
-    std::unordered_map<uint64_t, uint16_t> ind_counts;
+    std::vector<int32_t> dp_diff(static_cast<std::size_t>(span + 1), 0);
+    std::vector<uint64_t> ind_keys;
+    ind_keys.reserve(16384);
     HtsItrPtr itr(sam_itr_queryi(h.ni.get(), ntid, static_cast<hts_pos_t>(t_lo), static_cast<hts_pos_t>(t_hi)));
     if (itr) {
         while (safe_sam_itr_next(h.nf.get(), itr.get(), h.b.get()) >= 0) {
@@ -5166,42 +5166,51 @@ inline void prescan_normal_indel_tile(
                 const int op = bam_cigar_op(cig[ci]);
                 const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
                 if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-                    const int64_t ks = std::max<int64_t>(0, t_lo - rp);
-                    const int64_t ke = std::min<int64_t>(ln, t_hi - rp);
-                    for (int64_t k = ks; k < ke; ++k) {
-                        uint16_t& d = ind_dp[static_cast<std::size_t>(rp + k - t_lo)];
-                        if (d < 65535u) ++d;
+                    const int64_t seg_s = std::max<int64_t>(t_lo, rp);
+                    const int64_t seg_e = std::min<int64_t>(t_hi, rp + ln);
+                    if (seg_s < seg_e) {
+                        dp_diff[static_cast<std::size_t>(seg_s - t_lo)] += 1;
+                        dp_diff[static_cast<std::size_t>(seg_e - t_lo)] -= 1;
                     }
                     rp += ln;
                 } else if (op == BAM_CINS) {
                     const int64_t anc = rp - 1;
                     if (anc >= t_lo && anc < t_hi && ln >= 1 && ln <= 500) {
-                        const uint64_t key = (static_cast<uint64_t>(anc - t_lo) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(ln));
-                        uint16_t& c = ind_counts[key];
-                        if (c < 65535u) ++c;
+                        ind_keys.push_back((static_cast<uint64_t>(anc - t_lo) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(ln)));
                     }
                 } else if (op == BAM_CDEL) {
                     const int64_t anc = rp - 1;
                     if (anc >= t_lo && anc < t_hi && ln >= 1 && ln <= 500) {
-                        const uint64_t key = (static_cast<uint64_t>(anc - t_lo) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(1000 + ln));
-                        uint16_t& c = ind_counts[key];
-                        if (c < 65535u) ++c;
+                        ind_keys.push_back((static_cast<uint64_t>(anc - t_lo) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(1000 + ln)));
                     }
                     rp += ln;
                 } else if (op == BAM_CREF_SKIP) {
                     rp += ln;
                 }
-                if (rp >= t_hi) break;
+                if (rp > t_hi) break;
             }
         }
     }
-    for (const auto& kv : ind_counts) {
-        const int64_t u = static_cast<int64_t>(kv.first >> 16);
-        const uint16_t code = static_cast<uint16_t>(kv.first & 0xFFFFu);
-        const int32_t slen = (code >= 1000u) ? -static_cast<int32_t>(code - 1000u) : static_cast<int32_t>(code);
-        const uint16_t dp_u = ind_dp[static_cast<std::size_t>(u)];
-        if (kv.second >= 1u && dp_u >= 4u) {
-            out.push_back({t_lo + u, slen, kv.second, dp_u});
+    if (!ind_keys.empty()) {
+        std::sort(ind_keys.begin(), ind_keys.end());
+        // Single linear prefix-sum sweep over dp_diff advancing only to sorted indel anchor positions!
+        int64_t cur_u = -1;
+        int32_t cur_dp = 0;
+        std::size_t i = 0, n_k = ind_keys.size();
+        while (i < n_k) {
+            const uint64_t key = ind_keys[i];
+            std::size_t j = i + 1;
+            while (j < n_k && ind_keys[j] == key) ++j;
+            const int64_t u = static_cast<int64_t>(key >> 16);
+            while (cur_u < u) { ++cur_u; cur_dp += dp_diff[static_cast<std::size_t>(cur_u)]; }
+            const uint16_t dp_u = static_cast<uint16_t>(std::clamp<int32_t>(cur_dp, 0, 65535));
+            if (dp_u >= 4u) {
+                const uint16_t cnt = static_cast<uint16_t>(std::min<std::size_t>(j - i, 65535u));
+                const uint16_t code = static_cast<uint16_t>(key & 0xFFFFu);
+                const int32_t slen = (code >= 1000u) ? -static_cast<int32_t>(code - 1000u) : static_cast<int32_t>(code);
+                out.push_back({t_lo + u, slen, cnt, dp_u});
+            }
+            i = j;
         }
     }
 }
@@ -5769,41 +5778,43 @@ inline void finish_chunk_post_ch(
                             eff_clip = true;
                         }
                         double nm_tot_f = 0.0; int aln_len = 0;
-                        const int64_t nm_w_lo = std::max(rs0, pos0 - 150);
-                        const int64_t nm_w_hi = std::min(rs0 + rlen, pos0 + 151);
-                        uint32_t ci_s = 0; int64_t rp = rv.pos; int qp = 0;
-                        if (q_anc_cigar >= 0) {
-                            ci_s = ci_anc_cigar; rp = rp_anc_cigar; qp = qp_anc_cigar;
-                            while (ci_s > 0 && rp > nm_w_lo) {
-                                --ci_s; const int op_b = bam_cigar_op(cig[ci_s]); const int ln_b = static_cast<int>(bam_cigar_oplen(cig[ci_s]));
-                                if (op_b == BAM_CMATCH || op_b == BAM_CEQUAL || op_b == BAM_CDIFF) { rp -= ln_b; qp -= ln_b; }
-                                else if (op_b == BAM_CINS || op_b == BAM_CSOFT_CLIP) { qp -= ln_b; }
-                                else if (op_b == BAM_CDEL || op_b == BAM_CREF_SKIP) { rp -= ln_b; }
-                            }
-                        }
-                        for (uint32_t ci = ci_s; ci < nc; ++ci) {
-                            const int op = bam_cigar_op(cig[ci]);
-                            const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
-                            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-                                const int64_t ks = std::max<int64_t>(0, nm_w_lo - rp);
-                                const int64_t ke = std::min<int64_t>(ln, std::min<int64_t>(nm_w_hi - rp, std::max<int32_t>(0, ql - qp)));
-                                for (int64_t k = ks; k < ke; ++k) {
-                                    int64_t g = rp + k;
-                                    int rb_g = base_to_idx(ref[static_cast<size_t>(g - rs0)]);
-                                    int qb_g = seq4_to_idx(bam_seqi(sq, qp + static_cast<int>(k)));
-                                    if (rb_g >= 0 && qb_g >= 0 && qb_g != rb_g) nm_tot_f += 1.0;
-                                    ++aln_len;
+                        if (is_tum) {
+                            const int64_t nm_w_lo = std::max(rs0, pos0 - 150);
+                            const int64_t nm_w_hi = std::min(rs0 + rlen, pos0 + 151);
+                            uint32_t ci_s = 0; int64_t rp = rv.pos; int qp = 0;
+                            if (q_anc_cigar >= 0) {
+                                ci_s = ci_anc_cigar; rp = rp_anc_cigar; qp = qp_anc_cigar;
+                                while (ci_s > 0 && rp > nm_w_lo) {
+                                    --ci_s; const int op_b = bam_cigar_op(cig[ci_s]); const int ln_b = static_cast<int>(bam_cigar_oplen(cig[ci_s]));
+                                    if (op_b == BAM_CMATCH || op_b == BAM_CEQUAL || op_b == BAM_CDIFF) { rp -= ln_b; qp -= ln_b; }
+                                    else if (op_b == BAM_CINS || op_b == BAM_CSOFT_CLIP) { qp -= ln_b; }
+                                    else if (op_b == BAM_CDEL || op_b == BAM_CREF_SKIP) { rp -= ln_b; }
                                 }
-                                rp += ln; qp += ln;
-                            } else if (op == BAM_CINS) {
-                                if (rp >= nm_w_lo && rp < nm_w_hi && std::abs(rp - pos0) > 2 + mhom_ra) nm_tot_f += static_cast<double>(ln) * (is_tum ? germ_indel_keep_weight(npd, rp - 1, ln) : 1.0);
-                                qp += ln;
-                            } else if (op == BAM_CDEL) {
-                                if (rp + ln > nm_w_lo && rp < nm_w_hi && std::abs(rp - pos0) > 2 + mhom_ra) nm_tot_f += static_cast<double>(ln) * (is_tum ? germ_indel_keep_weight(npd, rp - 1, -ln) : 1.0);
-                                rp += ln;
-                            } else if (op == BAM_CSOFT_CLIP) { qp += ln; }
-                            else if (op == BAM_CREF_SKIP) { rp += ln; }
-                            if (rp >= nm_w_hi) break;
+                            }
+                            for (uint32_t ci = ci_s; ci < nc; ++ci) {
+                                const int op = bam_cigar_op(cig[ci]);
+                                const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+                                if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                                    const int64_t ks = std::max<int64_t>(0, nm_w_lo - rp);
+                                    const int64_t ke = std::min<int64_t>(ln, std::min<int64_t>(nm_w_hi - rp, std::max<int32_t>(0, ql - qp)));
+                                    for (int64_t k = ks; k < ke; ++k) {
+                                        const int64_t g = rp + k;
+                                        const int rb_g = base_to_idx(ref[static_cast<size_t>(g - rs0)]);
+                                        const int qb_g = seq4_to_idx(bam_seqi(sq, qp + static_cast<int>(k)));
+                                        if (rb_g >= 0 && qb_g >= 0 && qb_g != rb_g) nm_tot_f += 1.0;
+                                        ++aln_len;
+                                    }
+                                    rp += ln; qp += ln;
+                                } else if (op == BAM_CINS) {
+                                    if (rp >= nm_w_lo && rp < nm_w_hi && std::abs(rp - pos0) > 2 + mhom_ra) nm_tot_f += static_cast<double>(ln) * germ_indel_keep_weight(npd, rp - 1, ln);
+                                    qp += ln;
+                                } else if (op == BAM_CDEL) {
+                                    if (rp + ln > nm_w_lo && rp < nm_w_hi && std::abs(rp - pos0) > 2 + mhom_ra) nm_tot_f += static_cast<double>(ln) * germ_indel_keep_weight(npd, rp - 1, -ln);
+                                    rp += ln;
+                                } else if (op == BAM_CSOFT_CLIP) { qp += ln; }
+                                else if (op == BAM_CREF_SKIP) { rp += ln; }
+                                if (rp >= nm_w_hi) break;
+                            }
                         }
                         ra_raw.push_back({mol_h, qh, al, rv.mi_strand, rv.has_mi, bq,
                                           static_cast<uint8_t>(std::clamp(mq, 0, kMaxSamMapq)),
@@ -6111,6 +6122,7 @@ inline void process_chunk(
                                 int64_t center_g, int64_t half_w, bool is_tumor, int32_t own_slen,
                                 double& out_nm_f, int& out_aln, double& own_contrib) {
         out_nm_f = 0.0; out_aln = 0; own_contrib = 0.0;
+        if (!is_tumor) return;
         const int64_t w_lo = std::max(rs0, center_g - half_w);
         const int64_t w_hi = std::min(rs0 + rlen, center_g + half_w + 1);
         uint32_t ci_s = ci_cur;
@@ -6124,6 +6136,7 @@ inline void process_chunk(
             else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) { qp_s -= ln; }
             else if (op == BAM_CDEL || op == BAM_CREF_SKIP) { rp_s -= ln; }
         }
+        const uint8_t* germ_p = is_germ_alt.data();
         int64_t rp = rp_s; int32_t qp = qp_s;
         for (uint32_t ci = ci_s; ci < nc; ++ci) {
             const int op = bam_cigar_op(cigar[ci]);
@@ -6133,18 +6146,24 @@ inline void process_chunk(
                 const int64_t ke = std::min<int64_t>(ln, std::min<int64_t>(w_hi - rp, std::max<int32_t>(0, qlen - qp)));
                 if (ks < ke) {
                     out_aln += static_cast<int>(ke - ks);
-                    for (int64_t k = ks; k < ke; ++k) {
-                        const int64_t g = rp + k;
+                    int64_t k = ks;
+                    auto lnm_sc = [&](int64_t kk) {
+                        const int64_t g = rp + kk;
                         const int rb = static_cast<int>(ref_idx_p[g - rs0]);
-                        const int qb = seq4_to_idx(bam_seqi(seq, qp + static_cast<int32_t>(k)));
+                        const int qb = seq4_to_idx(bam_seqi(seq, qp + static_cast<int32_t>(kk)));
                         if (rb >= 0 && qb >= 0 && qb != rb) {
-                            bool gmask = false;
-                            if (is_tumor && g >= iv.start0 && g < iv.end0) {
-                                gmask = (is_germ_alt[static_cast<std::size_t>(g - iv.start0)] == static_cast<uint8_t>(qb));
-                            }
+                            const bool gmask = (g >= iv.start0 && g < iv.end0 && germ_p[static_cast<std::size_t>(g - iv.start0)] == static_cast<uint8_t>(qb));
                             if (!gmask) out_nm_f += 1.0;
                         }
+                    };
+                    if (k < ke && ((qp + k) & 1)) { lnm_sc(k); ++k; }
+                    while (k + 16 <= ke) {
+                        if (!match16_exact_acgt(seq, qp + static_cast<int32_t>(k), ref_p0, ref_p1, rp + k - rs0)) {
+                            for (int j = 0; j < 16; ++j) lnm_sc(k + j);
+                        }
+                        k += 16;
                     }
+                    for (; k < ke; ++k) lnm_sc(k);
                 }
                 rp += ln; qp += ln;
             } else if (op == BAM_CINS) {
@@ -7391,7 +7410,7 @@ inline void process_chunk(
                     }
                     if (static_cast<uint32_t>(t_indel[t_flush]) + static_cast<uint32_t>(t_rclip[static_cast<std::size_t>(t_flush)]) >= 2u) {
                         const uint32_t ti_c = static_cast<uint32_t>(t_indel[t_flush]);
-                        const uint32_t ni_c = static_cast<uint32_t>(n_indel[t_flush]);
+                        const uint32_t ni_c = has_normal ? static_cast<uint32_t>(n_indel[t_flush]) : 0u;
                         if (!(has_normal && ndp_c >= 15u && ni_c * 10u >= ndp_c * 3u && ti_c < 4u)) {
                             ind_is_cand[static_cast<std::size_t>(t_flush)] = 1;
                             tile_ind.push_back(iv.start0 + t_flush);
@@ -8838,13 +8857,54 @@ inline ScanResult scan_and_call_htslib(
             }
         }
         if (tin_pool.size() >= 3) {
+            // Contig-wide O(N log N) sort + O(N) two-pointer +-50 kb sliding window (region-split invariant).
+            const double tin_e_unif = std::max(
+                1.0,
+                static_cast<double>(tin_pool.size()) * 100000.0
+                    / std::max(100000.0, static_cast<double>(res.callable_bp))
+            );
+            struct TinOrd { size_t orig; int cid; int64_t pos0; };
+            std::unordered_map<std::string, int> chrom_to_cid;
+            std::vector<TinOrd> tin_ord;
+            tin_ord.reserve(tin_pool.size());
+            for (size_t i = 0; i < tin_pool.size(); ++i) {
+                const auto& idx = tin_pool[i];
+                const std::string& cname = chunks[static_cast<std::size_t>(idx.first)].chrom;
+                auto it_c = chrom_to_cid.find(cname);
+                int cid = (it_c != chrom_to_cid.end()) ? it_c->second : (chrom_to_cid[cname] = static_cast<int>(chrom_to_cid.size()));
+                const int64_t p0 = chunk_outs[static_cast<std::size_t>(idx.first)].full_sites[idx.second].pos0;
+                tin_ord.push_back({i, cid, p0});
+            }
+            std::sort(tin_ord.begin(), tin_ord.end(), [](const TinOrd& a, const TinOrd& b) {
+                if (a.cid != b.cid) return a.cid < b.cid;
+                if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+                return a.orig < b.orig;
+            });
+            std::vector<double> tin_w(tin_pool.size(), 1.0);
+            size_t run_s = 0;
+            while (run_s < tin_ord.size()) {
+                size_t run_e = run_s + 1;
+                while (run_e < tin_ord.size() && tin_ord[run_e].cid == tin_ord[run_s].cid) ++run_e;
+                size_t lo = run_s, hi = run_s;
+                for (size_t k = run_s; k < run_e; ++k) {
+                    const int64_t pk = tin_ord[k].pos0;
+                    while (lo < run_e && pk - tin_ord[lo].pos0 > 50000) ++lo;
+                    while (hi < run_e && tin_ord[hi].pos0 - pk <= 50000) ++hi;
+                    const int n_near = static_cast<int>(hi - lo);
+                    tin_w[tin_ord[k].orig] = std::min(1.0, tin_e_unif / static_cast<double>(std::max(1, n_near)));
+                }
+                run_s = run_e;
+            }
             double alpha = 0.0;
             bool tin_conv = false;
             for (int it = 0; it < 20; ++it) {
                 ++n_iter;
                 double num = 0.0;
                 double den = 0.0;
-                for (const auto& idx : tin_pool) {
+                double unw_num = 0.0;
+                double unw_den = 0.0;
+                for (size_t i = 0; i < tin_pool.size(); ++i) {
+                    const auto& idx = tin_pool[i];
                     const auto& fs = chunk_outs[static_cast<std::size_t>(idx.first)].full_sites[idx.second];
                     int32_t t_alt = fs.t_ss_alt + fs.t_k_dup;
                     int32_t t_dp = t_alt + fs.t_ss_ref + (fs.t_n_dup - fs.t_k_dup);
@@ -8857,10 +8917,19 @@ inline ScanResult scan_and_call_htslib(
                                 + std::log(res.channel.pi_art_shared);
                     double r_s = std::exp(ll_s - logsumexp2(ll_s, ll_a));
                     double excess = std::max(0.0, static_cast<double>(fs.n_alt) - static_cast<double>(fs.n_dp) * e_n);
-                    num += r_s * excess;
-                    den += r_s * static_cast<double>(fs.n_dp) * f_t;
+                    const double rs_ex = r_s * excess;
+                    const double rs_dp = r_s * static_cast<double>(fs.n_dp) * f_t;
+                    num += tin_w[i] * rs_ex;
+                    den += tin_w[i] * rs_dp;
+                    unw_num += rs_ex;
+                    unw_den += rs_dp;
                 }
-                double new_alpha = (den > 50.0 && num > 1.5) ? std::clamp((num - 1.0) / (den + 40.0), 0.0, 0.25) : 0.0;
+                double new_alpha = 0.0;
+                if (unw_den > 50.0 && unw_num > 1.5) {
+                    const double w_num = num / unw_num;
+                    const double w_den = den / unw_den;
+                    new_alpha = std::clamp((num - 1.0 * w_num) / (den + 40.0 * w_den), 0.0, 0.25);
+                }
                 if (std::abs(new_alpha - alpha) < 1e-5) { alpha = new_alpha; tin_conv = true; break; }
                 alpha = new_alpha;
             }

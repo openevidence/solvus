@@ -187,7 +187,7 @@ def test_v080_readlen_299_302_germline_del_and_cram_parity(tmp_path: Path):
 
 @pytest.mark.skipif(not _core.HAVE_HTSLIB, reason="htslib required")
 def test_v080_allele_specific_monotone_indel_mask_and_interval_edge(tmp_path: Path):
-    """Non-vacuous Blocker 1 & Major 3 tests: normal 1 bp stutter never rescues 10 bp artifact, and left-edge germline del stays visible across 1 vs 16 intervals."""
+    """Allele-specific monotone normal indel masking and interval-edge invariance: normal 1 bp stutter never rescues 10 bp artifact, and left-edge germline del stays visible across 1 vs 16 intervals."""
     import pysam
     rng = np.random.default_rng(4203)
     L = 280_000
@@ -260,7 +260,7 @@ def test_v080_allele_specific_monotone_indel_mask_and_interval_edge(tmp_path: Pa
 
 @pytest.mark.skipif(not _core.HAVE_HTSLIB, reason="htslib required")
 def test_v080_random_count_hypermutated_indel_dispersion_and_str_null(tmp_path: Path):
-    """Non-vacuous random-count 300 deletions/Mb (25x, 15% VAF -> fails with 0 called under r3 KFit=3 tumor fit!) and 100 kb pure STR null."""
+    """Non-vacuous random-count 300 deletions/Mb (25x, 15% VAF normal-only dispersion invariance) and 100 kb pure STR null."""
     import pysam
     rng = np.random.default_rng(4205)
     L = 1_050_000

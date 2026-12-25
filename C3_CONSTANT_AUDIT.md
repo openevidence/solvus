@@ -307,3 +307,18 @@ Every numeric literal introduced or modified between `v0.7.0` and `v0.8.0` is in
 | `5e-2` | `bam_scanner.hpp` (EM update) | Upper bound on `pi_art_shared_indel` / `pi_art_shared_abs_indel` | `HEURISTIC` |
 | `2`, `25` | `sccnv.py` (`call_sc_cnv`) | Minimum SNPs & phased reads per cross-fitted allele half | `HEURISTIC` |
 | `0.5` | `ploidy.py` (`-log(max(psi, 0.5))`) | Log guard for Jeffreys `1/psi` prior (ploidy grid starts at `1.4`) | `INFRA/TILE` |
+
+
+
+
+## v0.8.1 New & Updated Numeric Literals (`52398311..HEAD`, not yet swept)
+
+Every numeric literal introduced or modified between `v0.8.0` and `v0.8.1` is inventoried below (3 newly added `HEURISTIC` literals across 3 rows; read-base-weighted `med_dp`, tumor-only `n_indel` guard, and weighted TiN prior scaling reuse existing constants and add 0 new heuristic literals):
+
+| Literal(s) | Location | Role | Classification |
+| --- | --- | --- | --- |
+| `20` | `bam_scanner.hpp` (`add_tumor_read` indel BQ/MQ, `idp_t`, `idp_t_all`) | Matched `BQ >= 20 && MQ >= 20` floor applied identically to tumor indel events and both paired (`idp_t`) and tumor-only (`idp_t_all`) calibration depth | `HEURISTIC` |
+| `100.0` | `bam_scanner.hpp` (`fit_channel_model` PAVA weight) | Minimum normal-site pseudo-weight per repeat bin for weighted PAVA projection of `kappa_ins`/`kappa_del` | `HEURISTIC` |
+| `50000`, `100000.0` | `bam_scanner.hpp` (EM `TiN` loop) | Contig-wide spatial-density half-window (`±50 kb`, width `100 kb`) for Poisson-normalized inverse-density weighting | `HEURISTIC` (`50000`; `100000.0 = 2 * 50000` derived) |
+| `1.0` | `bam_scanner.hpp` (`tin_e_unif` floor, PAVA site-weight floor) | Positivity floor (`>= 1.0` expected site in 100 kb window and `>= 1.0` PAVA block weight) preventing zero weights/division | `INFRA/TILE` |
+| `1e4`, `1000.0`, `1e6`, `256`, `16384`, 64-bit mixing constants | `bindings.cpp`, `sccnv.py`, `bam_scanner.hpp` | Quantization scales matching `v0.8.0`, fallback chunk size (`256`), pre-scan vector reserve (`16384`), and 64-bit mixing constants (`SplitMix64` + `0xD6E8...`/`0xA5A3...`/`0x517C...`) | `INFRA/TILE` |
