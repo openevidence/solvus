@@ -1678,11 +1678,18 @@ def _pelt_joint(
     f_cost = np.full(m + 1, np.inf, dtype=np.float64)
     f_cost[0] = -pen
     prev = np.zeros(m + 1, dtype=np.int32)
-    cand_starts = np.array([0], dtype=np.int32)
+    starts = np.arange(m + 1)
+    cand_starts = starts[:1]
+    live = np.ones(m + 1, dtype=bool)
+    # A start beaten at t can still win until t itself may open a segment, i.e. for ends < t + min_seg.
+    expires: dict[int, np.ndarray] = {}
     for t in range(min_seg, m + 1):
+        if t in expires:
+            live[expires.pop(t)] = False
+            cand_starts = cand_starts[live[cand_starts]]
         new_s = t - min_seg
         if new_s >= min_seg:
-            cand_starts = np.append(cand_starts, new_s)
+            cand_starts = np.concatenate((cand_starts, starts[new_s:new_s + 1]))
         nl = (t - cand_starts).astype(np.float64)
         sl1 = pl1[t] - pl1[cand_starts]
         sl2 = pl2[t] - pl2[cand_starts]
@@ -1694,12 +1701,15 @@ def _pelt_joint(
         c_baf = np.where(nb > 0.0, np.maximum(sb2 - (sb1 * sb1) / np.maximum(nb, 1.0), 0.0), 0.0)
 
         seg_c = c_lrr + c_baf
-        tot = f_cost[cand_starts] + seg_c + pen
+        base_c = f_cost[cand_starts] + seg_c
+        tot = base_c + pen
         bi = int(np.argmin(tot))
         ft = float(tot[bi])
         f_cost[t] = ft
         prev[t] = int(cand_starts[bi])
-        cand_starts = cand_starts[(f_cost[cand_starts] + seg_c) <= ft]
+        beaten = cand_starts[base_c > ft]
+        if beaten.size:
+            expires[t + min_seg] = beaten
 
     segs: list[tuple[int, int]] = []
     cur = m
