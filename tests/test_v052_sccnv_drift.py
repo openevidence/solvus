@@ -18,7 +18,7 @@ def _n_called(res: dict) -> int:
 
 
 def test_version_v052() -> None:
-    assert solvus.__version__ == "0.8.1"
+    assert solvus.__version__ == "0.9.0"
     assert abs(sc._TAU0_PRIOR_MIN_SD - 0.022) < 1e-12
 
 

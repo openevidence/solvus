@@ -6,15 +6,40 @@ One C++20/Python engine exposes no tuning knobs or mode switches across WGS, exo
 
 ![Somatic SNV, indel, null-calibration, trap, large-indel, and ctDNA benchmarks (v0.4.0 baseline)](figures/fig1_somatic_benchmarks.png)
 
-*Figure 1 plots v0.4.0 baseline values; see the updated v0.8.1, v0.8.0, and v0.7.0 tables below.*
+*Figure 1 plots v0.4.0 baseline values; see the updated v0.9.0, v0.8.1, and v0.8.0 tables below.*
+
+## What's new in 0.9.0
+
+Version 0.9.0 replaces the fixed somatic scoring rules with two pair-learned empirical-Bayes expectation-maximization engines (a joint SNV noise field and a repeat-aware indel model), a post-convergence two-component hierarchical Bayesian Model Averaging step for tumor-absent samples, streaming window collection, and a guarded 1D-Newton Beta-Binomial CCF solver.
+
+Across the 11 open short-read benchmarks on the same 16-thread machine, mean SNV F1 rises from 0.8183 to 0.8554 (+3.71 pp, advancing on 10 of 11 sets and +9.71 pp ahead of the strongest incumbent). On GIAB HG008 draft v0.4 assembly-based truth, short-read chr20 indels jump from 0.5810 to 0.9262 (+34.5 pp), PacBio HiFi indels rise from 0.0672 to 0.5604 (+49.3 pp) on chr19 and from 0.3529 to 0.7917 (+43.9 pp) on the chr20 15 Mb slice, and ONT indels double from 0.1333 to 0.2791 (+14.6 pp).
+
+All 14 bidirectional normal-vs-normal null pairs drop from 50 total false small-variant calls (48 SNVs and 2 indels in 0.8.1) to 0 SNVs and 0 indels in 0.9.0 (with 1 unchanged large deletion on fresh-vs-FFPE). Peak somatic BAM memory falls 2.4x from 4,457 to 1,866 MiB and drops 1.1x to 5.1x lower across all 16 paired runs (AmpliSeq 5.1x, FFPE 3.3x, SEQC2 chr16 2.4x).
+
+Two honest tradeoffs are documented openly: mean indel F1 across the 11 open short-read reference sets shifts from 0.6201 to 0.5870 (declining on 7 of 11 sets, driven most by COLO829 chr20 from 0.5517 to 0.2903 and SEQC2 chr16 from 0.8378 to 0.5833, alongside 10% ctDNA from 0.9136 to 0.8582 where 129 of 142 extra calls validate in 300x HG004 reads while AmpliSeq indels rise from 0.8387 to 0.8485). Total same-machine 16-thread wall time across the 12 open BAMs drops 4.0% from 1,181.5 to 1,134.5 s: 7 of 16 paired runs finish 1.1x to 3.7x faster (including FFPE exome 3.7x, WES 3.3x, ctDNA 1.1x to 1.6x, and ONT 1.4x), while 9 runs take 1.01x to 4.3x longer (HiFi 1.01x to 1.08x, AmpliSeq 1.8x, and Illumina tumor WGS 2.0x to 4.3x). On SEQC2 chr16, missed reference SNVs rise from 56 to 200, mostly (153 of 160 lost reference calls) inside chr16:34.3-38.4 Mb where the matched normal HCC1395BL lost one copy and 32 of 165 reference calls are common dbSNP 155 germline polymorphisms.
+
+![SOLVUS 0.9.0 paired benchmark summary](figures/fig3_v090_benchmarks.png)
+
+| Benchmark (same-machine 16-thread paired) | 0.8.1 SNV F1 | 0.9.0 SNV F1 | 0.8.1 Indel F1 | 0.9.0 Indel F1 | 0.8.1 Peak RSS (MiB) | 0.9.0 Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Open 11-dataset short-read mean | 0.8183 | 0.8554 | 0.6201 | 0.5870 | 4,457 | 1,866 |
+| GIAB ctDNA 1% / 2% / 5% / 10% | 0.3005 / 0.6731 / 0.9540 / 0.9851 | 0.5050 / 0.8256 / 0.9834 / 0.9955 | 0.2815 / 0.5169 / 0.8050 / 0.9136 | 0.4167 / 0.6258 / 0.8208 / 0.8582 | 1,760 | 1,426 |
+| COLO829 25% purity chr20 | 0.8878 | 0.9051 | 0.3846 | 0.3750 | 1,855 | 1,252 |
+| SEQC2 AmpliSeq panel | 0.9534 | 0.9788 | 0.8387 | 0.8485 | 4,457 | 880 |
+| SEQC2 FFPE 24h exome | 0.7108 | 0.7262 | 0.6420 | 0.6250 | 2,884 | 866 |
+| HG008 Illumina chr20 (v0.4 draft) | 0.9739 | 0.9836 | 0.5810 | 0.9262 | 3,516 | 2,007 |
+| HG008 PacBio HiFi chr19 | 0.9123 | 0.9772 | 0.0672 | 0.5604 | 2,483 | 1,840 |
+| HG008 PacBio HiFi chr20 15 Mb | 0.8842 | 0.9647 | 0.3529 | 0.7917 | 1,263 | 1,071 |
+| HG008 ONT 15 Mb | 0.9070 | 0.9157 | 0.1333 | 0.2791 | 1,599 | 1,348 |
+| 14 bidirectional normal-vs-normal nulls | 48 false SNVs | 0 false SNVs | 2 false indels | 0 false indels | — | — |
 
 ## What's new in 0.8.1
 
 SOLVUS 0.8.1 fixes a `v0.8.0` tumor-only segfault, eliminates full-chromosome ONT and 15 Mb HiFi ND-vs-NP EM runaways, fixes the 1-bp/2-Mb normal indel tile-edge bug, speeds up open (-9.9% across 12 BAMs) and paired HG008 BAMs, and accelerates allele-count scCNV 6.48x.
 
-- **Tumor-only segfault fix:** Guards `n_indel` with `has_normal` (`bam_scanner.hpp:7413`), fixing a `v0.8.0` crash on real tumor-only BAMs (verified on `HG008-T` Illumina & HiFi `chr20:10–12 Mb`), and matches tumor-only `idp_t_all` depth at `BQ >= 20 && MQ >= 20`.
-- **ONT & HiFi EM-runaway cure:** Contig-wide `O(N log N)` ±50 kb spatial-density weighting with an unweighted TiN gate and weighted-unit prior scaling stops ONT avalanches while preserving single-cluster TiN across 0.2–20 Mb (`0/12` AmpliSeq collapses; with 1–3 distant SNVs beside a cluster the estimate can vary slightly).
-- **Matched `Q20/MQ20` indel calibration & weighted PAVA:** Counting both tumor indel events and `idp_t`/`idp_t_all` depth at `BQ >= 20 && MQ >= 20` with weighted PAVA across repeat bins 0..3 removes `Q25`/`MQ25` bias and clears the 15 Mb HiFi ND-vs-NP indel runaway (`264 -> 0`).
+- **Tumor-only segfault fix:** Guards `n_indel` with `has_normal` (`bam_scanner.hpp:7413`), fixing a `v0.8.0` crash on real tumor-only BAMs (verified on `HG008-T` Illumina & HiFi `chr20:10–12 Mb`, both returning `0` somatic calls just like `v0.7.0`), and improves tumor-only `MQ25` dispersion calibration (`idp_t_all` at `BQ/MQ >= 20`).
+- **ONT & HiFi EM-runaway cure:** Contig-wide `O(N log N)` ±50 kb spatial-density weighting with an unweighted TiN gate and weighted-unit prior scaling stops ONT avalanches while preserving single-cluster TiN across 0.2–20 Mb (`0/12` AmpliSeq collapses; with 1–3 distant SNVs beside a cluster, `tin_fraction` ranges `0.5×–2.2×` of `v0.8.0` with `<= 2` call shifts).
+- **Matched `Q20/MQ20` indel calibration & weighted PAVA:** Counting tumor indel events and `idp_t`/`idp_t_all` depth at `BQ >= 20 && MQ >= 20` clears the 15 Mb HiFi ND-vs-NP indel runaway (`264 -> 0`, driven by the quality floor alone) and improves tumor-only `MQ25` dispersion, paired with weighted PAVA across repeat bins 0..3.
 - **Tile-edge fix & portable parity:** Fixes the 1-bp/2-Mb `rp > t_hi` boundary in `prescan_normal_indel_tile` and adds `-ffp-contract=off` for bit-exact portable-vs-native VCF parity.
 - **6.48x faster scCNV & faster BAMs:** Single-pass C++ 192-bit multiset hashing + bounds-checked sparse parity sums speed up 5,000 × 11,000 scCNV (10.933 -> 1.686 s); exact BAM fast paths speed up 11/12 open BAMs, 5/5 HG008 NP, 2/2 HG008 ND, 2/2 full ONT, and 5/6 bidirectional nulls.
 - **Symmetric denominator & weighted `med_dp`:** Uses `t_alt_tot` symmetrically for SNVs and indels (`8.13e-12` max diff over 20,000 Python twin checks) and weights `med_dp` by read bases.
@@ -362,5 +387,5 @@ Paired isolated interleaved runs (live `v0.6.0` `9460a778` vs. `v0.7.0`; 3 repea
 - **Structural state-space limits:** Copy-number states cap at CN <= 8, ploidy search spans 1.40–4.70 (refined to <= 6.0), purity >= 1.5%, <= 5 clones, `pi_som <= 2e-3`, human germline priors 7e-4/3e-4, >= 2 alt molecules, VAF >= 0.0005, and `alpha_TiN <= 0.25`.
 - **Whole-genome runtime & unmarked duplicates:** 3.09-Gb adaptive PELT runs in 577.6 s (32t, `OPENBLAS=1`) at 31.95 GB RSS; unmarked duplicates (no `0x400` flags) emit a warning and require `samtools markdup` on shotgun WGS/WES.
 - **Deferred symmetry, realignment & priors:** Mate-pair `CalNormalSlot` template collapse (`giab_05` R1/R2 swap), `B >= 0.5` contact-direction math, full local indel assembly, and a non-spike `str_t_max` prior remain queued for a future release.
-- **Open C3 constants:** **24** baseline v0.7.0 measured open cliffs/edges (420 rows in `docs/c3_v070_literal_classification.tsv`) plus **25** newly added v0.8.0/v0.8.1 heuristic literals inventoried in `C3_CONSTANT_AUDIT.md` (not yet swept).
+- **Open C3 constants:** 24 baseline v0.7.0 measured open cliffs/edges (`docs/c3_v070_literal_classification.tsv`), 25 inventoried v0.8.0/v0.8.1 literals, and 3 newly swept v0.9.0 cliff constants plus 61 unswept empirical scales (`docs/c3_v090_literal_classification.tsv`, `C3_CONSTANT_AUDIT.md`).
 - **Indels & SV span:** Structural deletions cover 51–2,000 bp (larger SVs, inversions, and translocations are out of scope); very long microhomology indels (>50 bp) have lower recall than <=50 bp indels.

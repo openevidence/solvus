@@ -231,7 +231,92 @@ inline std::vector<uint8_t> homopolymer_runs(const std::string& hap) {
 // Reusable scratch buffers avoid heap allocations in the inner loop.
 struct RealignScratch {
     std::vector<float> M_prev, M_curr, I_prev, I_curr, D_prev, D_curr;
+    // Reversed read, padded at both ends for anti-diagonal updates.
+    std::vector<float> like;
+    std::vector<uint8_t> base;
 };
+
+// For an interior band, rotate from (i,d) to (z,p): i=z-p and
+// d=2p or 2p+1. At a given z each even lane depends only on the
+// previous z. The odd lanes can then be filled together from the new
+// even lanes. This is the same affine recurrence as below; in particular
+// no prefix of gap costs is reassociated or rounded to integers.
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2"))) inline float align_interior(
+    const uint8_t* seq, const uint8_t* qual, int n,
+    const uint8_t* hap, const uint8_t* hp, int band,
+    float open, float extend, RealignScratch& sc) noexcept {
+    constexpr int lanes = 16;
+    constexpr float neg = -1e18f;
+    struct State {
+        alignas(32) float best[lanes]{};
+        alignas(32) float opened[lanes+2]{};
+        alignas(32) float ins[lanes+2]{};
+        alignas(32) float del[lanes+2]{};
+    } even, odd;
+    const float ext_hp = std::max(extend, -0.693f);
+    const auto& table = phred_table();
+    const std::size_t len = static_cast<std::size_t>(n) + 2 * lanes;
+    sc.base.resize(len);
+    sc.like.resize(2 * len);
+    auto* base = sc.base.data();
+    auto* match = sc.like.data();
+    auto* miss = match + len;
+    for (int i = 0; i < n; ++i) {
+        const int k = n + band - 1 - i;
+        const auto q = std::min<uint8_t>(63, qual[i]);
+        base[k] = std::min<uint8_t>(4, seq[i]);
+        match[k] = table.match[q];
+        miss[k] = table.mismatch[q];
+    }
+    // Before a lane reaches row one, an emission of zero holds the
+    // diagonal at zero. Gaps are negative, so none can exceed the first
+    // opening from row zero. Both edges use the original sentinel.
+    for (int p = 0; p < lanes; ++p) {
+        base[n + band + p] = 255;
+        odd.opened[1+p] = open;
+        odd.ins[1+p] = odd.del[1+p] = neg;
+    }
+    odd.opened[0] = odd.del[0] = neg;
+    odd.opened[1+band] = neg;
+    even.opened[1+lanes] = even.ins[1+lanes] = neg;
+    float best = neg;
+    for (int z = 1; z <= n + band; ++z) {
+        const int first = n + band - z;
+        for (int p = 0; p < lanes; ++p) {
+            const int x = first+p, j = z-1+p;
+            const int a = base[x], b = hap[j];
+            const float emit = a == 255 ? 0.0f : (a >= 4 || b >= 4) ? -0.25f : (a == b ? match[x] : miss[x]);
+            const float ext = hp[j] >= 4 ? ext_hp : extend;
+            const float m = even.best[p] + emit;
+            const float i = std::max(odd.opened[p+1], odd.ins[p+1] + ext);
+            const float d = std::max(odd.opened[p], odd.del[p] + ext);
+            even.best[p] = std::max(m, std::max(i,d));
+            even.opened[1+p] = m + open;
+            even.ins[1+p] = i;
+            even.del[1+p] = d;
+        }
+        for (int p = 0; p < lanes; ++p) {
+            const int x = first+p, j = z+p;
+            const int a = base[x], b = hap[j];
+            const float emit = a == 255 ? 0.0f : (a >= 4 || b >= 4) ? -0.25f : (a == b ? match[x] : miss[x]);
+            const float ext = hp[j] >= 4 ? ext_hp : extend;
+            const float m = odd.best[p] + emit;
+            const float i = std::max(even.opened[p+2], even.ins[p+2] + ext);
+            const float d = std::max(even.opened[p+1], even.del[p+1] + ext);
+            odd.best[p] = std::max(m, std::max(i,d));
+            odd.opened[1+p] = p < band ? m + open : neg;
+            odd.ins[1+p] = p < band ? i : neg;
+            odd.del[1+p] = d;
+        }
+        if (z >= n) {
+            best = std::max(best, even.best[z-n]);
+            if (z-n < band) best = std::max(best, odd.best[z-n]);
+        }
+    }
+    return best;
+}
+#endif
 
 inline float align_read_to_hap(
     const uint8_t* read_seq,
@@ -273,6 +358,13 @@ inline float align_read_to_hap(
         }
         if (exact) return score;
     }
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (hap_hp && band_half >= 0 && band_half < 16 && center_offset >= band_half &&
+        hlen - center_offset - 16 >= rlen && gap_open <= 0 && gap_ext <= 0 && __builtin_cpu_supports("avx2")) {
+        return align_interior(read_seq, read_qual, rlen, hap_seq + center_offset - band_half,
+                              hap_hp + center_offset - band_half, band_half, gap_open, gap_ext, sc);
+    }
+#endif
     // Row 0: free start anywhere in H within the band around center_offset
     for (int d = 0; d < width; ++d) {
         const int j = center_offset + (d - band_half);

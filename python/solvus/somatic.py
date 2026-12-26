@@ -28,6 +28,66 @@ from solvus._io import (
 from solvus.ploidy import _infer_cnv_ploidy_impl, segment_bins_joint
 
 
+# Deletions of more bases than this come from split reads, which only the scanner follows.
+_LONGEST_GAP = 250
+
+
+def _weigh_lost_copy_call(c: tuple, lost: list[tuple[str, int, int]], chance: float) -> tuple:
+    """Exact Bayes update for a deletion in a region where the normal lost a parental copy."""
+    pos0 = int(c[1]) - 1
+    del_start = pos0 + 1
+    del_end = del_start + max(1, len(c[2]) - len(c[3]))
+    if not any(c[0] == name and del_start < end and del_end > start for name, start, end in lost):
+        return c
+    p0 = float(c[12])
+    ch = float(chance)
+    post = (p0 * ch) / max(p0 + (1.0 - p0) * ch, 1e-300)
+    if ch >= 1.0:
+        delta_lbf = 0.0
+    elif ch <= 0.0:
+        delta_lbf = math.log(1e-300)
+    else:
+        lo_0 = (
+            math.log(max(p0, 1e-300) / (1.0 - p0))
+            if p0 < 1.0 - 1e-12
+            else max(float(c[11]), 27.631021115928547)
+        )
+        if lo_0 >= 0.0:
+            lo_post = -math.log((1.0 - ch) / ch + math.exp(-min(lo_0, 700.0)))
+        else:
+            lo_post = lo_0 - math.log(1.0 + math.exp(max(lo_0, -700.0)) * (1.0 - ch) / ch)
+        delta_lbf = lo_post - lo_0
+    lbf = float(c[11]) + delta_lbf
+    return (*c[:4], "GERMLINE" if c[4] == "PASS" and post < 0.5 else c[4], *c[5:11], lbf, post, *c[13:])
+
+
+def _merge_paired_calls(
+    scan_calls: list[tuple],
+    paired_calls: list[tuple],
+    lost: list[tuple[str, int, int]],
+    chance: float,
+    contig_order: dict[str, int],
+) -> list[tuple]:
+    """Combine scanner >250 bp deletions (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
+    merged: dict[tuple[str, int, str, str], tuple] = {}
+    for c in paired_calls:
+        key = (c[0], int(c[1]), c[2], c[3])
+        prev = merged.get(key)
+        if prev is None or float(c[12]) > float(prev[12]):
+            merged[key] = c
+    for c in scan_calls:
+        if len(c[2]) - len(c[3]) <= _LONGEST_GAP:
+            continue
+        w = _weigh_lost_copy_call(c, lost, chance)
+        key = (w[0], int(w[1]), w[2], w[3])
+        prev = merged.get(key)
+        if prev is None or float(w[12]) > float(prev[12]):
+            merged[key] = w
+    out = list(merged.values())
+    out.sort(key=lambda c: (contig_order[c[0]], c[1], c[2], c[3]))
+    return out
+
+
 def _parse_region(region: str, contig_lens: dict[str, int]) -> list[tuple[str, int, int]]:
     s = region.strip()
     if ":" not in s:
@@ -525,6 +585,7 @@ def call_somatic(
 
     # 4. Run C++20 htslib scanner (or pysam fallback)
     fallback_warnings: list[str] = []
+    snv_model: dict[str, Any] | None = None
     if normal_bam is None:
         import warnings as _warn
         res_used = []
@@ -548,7 +609,14 @@ def call_somatic(
                     germline_vcf or "", pon_vcf or "",
                 )
             else:
-                scan = _core.scan_somatic_htslib(tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)))
+                snv_model = _core.call_pair(tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)))
+                if snv_model["barcoded"]:  # barcoded molecules keep the scanner's own consensus model
+                    snv_model = None
+                scan = _core.scan_somatic_htslib(
+                    tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)),
+                    known_somatic=[] if snv_model is None else snv_model["somatic_by_fraction"],
+                    known_tumor_in_normal=0.0 if snv_model is None else snv_model["tumor_in_normal"],
+                )
         except RuntimeError as exc:
             from ._io import CorruptInputError as _CIE
             raise _CIE(str(exc)) from exc
@@ -561,6 +629,12 @@ def call_somatic(
 
     ch_info = scan["channel"]
     raw_calls = scan["calls"]
+    if snv_model is not None:
+        # Small variants come from the models learned from this pair, deletions too long for a read to span from the scanner.
+        contig_order = {c: i for i, (c, _) in enumerate(contigs)}
+        lost, chance = snv_model["normal_lost_a_copy"], float(snv_model["somatic_where_lost"])
+
+        raw_calls = _merge_paired_calls(raw_calls, snv_model["calls"], lost, chance, contig_order)
     records: list[dict[str, Any]] = []
     for tup in raw_calls:
         (chrom, pos1, ref_a, alt_a, flt, vaf, dp, t_ref, t_alt, ndp, nad,
@@ -578,6 +652,13 @@ def call_somatic(
             "fwd": int(fwd), "rev": int(rev), "duplex": int(dup_k),
             "seg_id": int(sid), "is_indel": bool(is_indel),
         })
+
+    # Call tuples have been converted into records. Avoid keeping a second
+    # chromosome-scale copy through the microhaplotype and ploidy fits.
+    del raw_calls
+    scan.pop("calls")
+    if snv_model is not None:
+        snv_model.pop("calls")
 
     # 5. Couple GC-corrected LRR + germline het SNPs + PASS somatic SNVs into infer_cnv_ploidy
     n_segs = len(seg_meta)
@@ -975,6 +1056,30 @@ def call_somatic(
         "n_snvs_pass": int(n_snvs_pass),
         "n_indels_pass": int(n_indels_pass),
         "channel_summary": channel_summary,
+        "snv_model": None if snv_model is None else {
+            "callable_bp": int(snv_model["callable_bp"]),
+            "somatic_events": round(float(snv_model["somatic_events"]), 2),
+            "somatic_population_probability": round(float(snv_model["somatic_population_probability"]), 6),
+            "log_evidence_somatic_population": round(float(snv_model["log_evidence_somatic_population"]), 3),
+            "private_events_normal": round(float(snv_model["private_events_normal"]), 2),
+            "tumor_in_normal": round(float(snv_model["tumor_in_normal"]), 6),
+            "tumor_in_normal_log_odds": round(float(snv_model["tumor_in_normal_log_odds"]), 2),
+            "artifact_sites": dict(zip(("both", "tumor_only", "normal_only"), (round(float(x), 1) for x in snv_model["artifact_sites"]))),
+            "error_sites": round(float(snv_model["error_sites"]), 1),
+            "error_sites_expected": round(float(snv_model["error_sites_expected"]), 1),
+            "same_end_pairs": [int(x) for x in snv_model["same_end_pairs"]],
+            "same_end_copies": [round(float(x), 4) for x in snv_model["same_end_copies"]],
+            "shifted_end_pairs": [int(x) for x in snv_model["shifted_end_pairs"]],
+            "shifted_end_copies": [round(float(x), 4) for x in snv_model["shifted_end_copies"]],
+            "strand_unevenness": [round(float(x), 4) for x in snv_model["strand_unevenness"]],
+            "normal_lost_a_copy": [[str(c), int(a), int(b)] for c, a, b in snv_model["normal_lost_a_copy"]],
+            "iterations": int(snv_model["iterations"]),
+        },
+        "indel_model": None if snv_model is None else {
+            "stretches": int(snv_model["indel_stretches"]),
+            "alleles": dict(zip(("somatic", "normal_only", "both", "tumor_errors"), (round(float(x), 2) for x in snv_model["indel_events"]))),
+            "rounds": int(snv_model["indel_rounds"]),
+        },
         "diagnostics": {
             "converged": bool(scan.get("converged", True) and cnv_converged),
             "n_iter": int(scan.get("n_iter", 1)),

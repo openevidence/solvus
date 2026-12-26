@@ -311,14 +311,29 @@ Every numeric literal introduced or modified between `v0.7.0` and `v0.8.0` is in
 
 
 
-## v0.8.1 New & Updated Numeric Literals (`52398311..HEAD`, not yet swept)
 
-Every numeric literal introduced or modified between `v0.8.0` and `v0.8.1` is inventoried below (3 newly added `HEURISTIC` literals across 3 rows; read-base-weighted `med_dp`, tumor-only `n_indel` guard, and weighted TiN prior scaling reuse existing constants and add 0 new heuristic literals):
+## v0.8.1 New & Updated Numeric Literals (`52398311..7ee33648`, `0.5×/2×` swept)
+
+All 3 newly introduced algorithmic literals in `v0.8.1` were swept at `0.5×/2×` in the `v0.8.1` release audit (`BQ/MQ >= 20` is 1 new open `CLIFF/HEURISTIC` — raising it to 25 brings back 49 false calls on `HiFi ND-vs-NP`, while it is flat below 20 and matches the scoring quality floor; `100.0` PAVA pseudo-weight and `50000` `±50 kb` half-window are `HARMLESS_FLAT`):
 
 | Literal(s) | Location | Role | Classification |
 | --- | --- | --- | --- |
-| `20` | `bam_scanner.hpp` (`add_tumor_read` indel BQ/MQ, `idp_t`, `idp_t_all`) | Matched `BQ >= 20 && MQ >= 20` floor applied identically to tumor indel events and both paired (`idp_t`) and tumor-only (`idp_t_all`) calibration depth | `HEURISTIC` |
-| `100.0` | `bam_scanner.hpp` (`fit_channel_model` PAVA weight) | Minimum normal-site pseudo-weight per repeat bin for weighted PAVA projection of `kappa_ins`/`kappa_del` | `HEURISTIC` |
-| `50000`, `100000.0` | `bam_scanner.hpp` (EM `TiN` loop) | Contig-wide spatial-density half-window (`±50 kb`, width `100 kb`) for Poisson-normalized inverse-density weighting | `HEURISTIC` (`50000`; `100000.0 = 2 * 50000` derived) |
+| `20` | `bam_scanner.hpp` (`add_tumor_read` indel BQ/MQ, `idp_t`, `idp_t_all`) | Matched `BQ >= 20 && MQ >= 20` floor applied identically to tumor indel events and both paired (`idp_t`) and tumor-only (`idp_t_all`) calibration depth | `CLIFF/HEURISTIC` (open cliff, `0.5×/2×` swept) |
+| `100.0` | `bam_scanner.hpp` (`fit_channel_model` PAVA weight) | Minimum normal-site pseudo-weight per repeat bin for weighted PAVA projection of `kappa_ins`/`kappa_del` | `HARMLESS_FLAT` (`0.5×/2×` swept) |
+| `50000`, `100000.0` | `bam_scanner.hpp` (EM `TiN` loop) | Contig-wide spatial-density half-window (`±50 kb`, width `100 kb`) for Poisson-normalized inverse-density weighting | `HARMLESS_FLAT` (`50000` swept; `100000.0 = 2 * 50000` derived) |
 | `1.0` | `bam_scanner.hpp` (`tin_e_unif` floor, PAVA site-weight floor) | Positivity floor (`>= 1.0` expected site in 100 kb window and `>= 1.0` PAVA block weight) preventing zero weights/division | `INFRA/TILE` |
 | `1e4`, `1000.0`, `1e6`, `256`, `16384`, 64-bit mixing constants | `bindings.cpp`, `sccnv.py`, `bam_scanner.hpp` | Quantization scales matching `v0.8.0`, fallback chunk size (`256`), pre-scan vector reserve (`16384`), and 64-bit mixing constants (`SplitMix64` + `0xD6E8...`/`0xA5A3...`/`0x517C...`) | `INFRA/TILE` |
+---
+
+## v0.9.0 Pair-Learned EM Engines Constant Audit (`faab88108e792968...`)
+
+All 113 named constants across the eight new v0.9.0 C++ core files (`noise_field.hpp`, `noise_reads.hpp`, `indel_model.hpp`, `indel_reads.hpp`, `indel_alleles.hpp`, `snv_caller.cpp`, `indel_caller.cpp`, `periodic_intervals.hpp`) are inventoried in `docs/c3_v090_literal_classification.tsv`: **52 INFRA/TILE**, **57 EMPIRICAL_UNSWEPT**, **1 HARMLESS_FLAT**, and **3 CLIFF/HEURISTIC**.
+
+Empirical 0.5x / 1x / 2x perturbation sweep on `seqc2_ampliseq_1` (baseline SNV F1 0.97880, Indel F1 0.84849) and the `hg005_chr21` 100x-vs-30x depth null (baseline 0 SNV / 0 Indel FPs):
+
+| File | Constant | 0.5x / 1x / 2x Value | Class | Empirical Sweep (`amp_snv`, `amp_ind`, `depth_null`) |
+| --- | --- | --- | --- | --- |
+| `src/solvus_core/noise_field.hpp` | `bma_m0_eps` | 5e-4 / 1e-3 / 2e-3 | `HARMLESS_FLAT` | SNV 0.97880 / 0.97880 / 0.97880; Indel 0.82353 / 0.82353 / 0.82353; depth null 0/0 across all three. |
+| `src/solvus_core/indel_model.hpp` | `kUsualTilt` | 0.125 / 0.25 / 0.50 | `CLIFF/HEURISTIC` | SNV 0.97880 flat; Indel 0.77419 / 0.82353 / 0.82353; depth null 0/0. Open canonicalization target. |
+| `src/solvus_core/indel_model.hpp` | `kContrast` | 15 / 30 / 60 | `CLIFF/HEURISTIC` | SNV 0.97880 flat; Indel 0.84849 / 0.82353 / 0.84849; depth null 0/0. Open canonicalization target. |
+| `src/solvus_core/indel_model.hpp` | `kStep` | 0.275 / 0.55 / 1.10 | `CLIFF/HEURISTIC` | SNV 0.97880 flat; Indel 0.84849 / 0.82353 / 0.77419; depth null 0/0. Open canonicalization target. |

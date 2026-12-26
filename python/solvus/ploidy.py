@@ -1133,45 +1133,96 @@ def _fit_snv_clones_bic(
         }
     na_v = n_maj[snv_seg]
     nb_v = n_min[snv_seg]
+    # With one clonal state and one pair of counts the likelihood rows
+    # are identical. Evaluate each once; expand before every reduction
+    # over variants (not a weighted sum, which rounds differently).
+    keys = np.column_stack((na_v, nb_v, snv_dp, snv_alt))
+    _, unique, original = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    original = original.reshape(-1)
+    n_observed = V
+    if unique.size == V:
+        original = slice(None)
+    else:
+        na_v, nb_v = na_v[unique], nb_v[unique]
+        snv_dp, snv_alt = snv_dp[unique], snv_alt[unique]
+        V = unique.size
     ct_v = (na_v + nb_v).astype(np.float64)
     denom_v = np.maximum(rho * ct_v + 2.0 * (1.0 - rho), 1.0e-3)
     unit_f = rho / denom_v
     dp_f = snv_dp.astype(np.float64)
     alt_f = snv_alt.astype(np.float64)
     is_bb = 0.0 < conc < 1.0e5
+    def _unique_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        _, index, inverse = np.unique(np.column_stack(columns), axis=0, return_index=True, return_inverse=True)
+        return index, inverse.reshape(-1)
+
+    # A single multiplicity depends on total copies and depth. Its mixture
+    # over multiplicities depends on the copy state and depth but not the
+    # observed alternate count. Keep both detection tables compressed.
+    depth_row, by_depth = _unique_rows(ct_v, dp_f)
+    n = dp_f[depth_row]
+    state_depth, as_variant = _unique_rows(na_v, nb_v, dp_f)
+    distinct = state_depth.size
     log_n1 = gammaln(dp_f + 1.0)
-    lcomb_k = log_n1 - gammaln(alt_f + 1.0) - gammaln(dp_f - alt_f + 1.0)
+    count_norm, other_norm = gammaln(alt_f + 1.0), gammaln(dp_f - alt_f + 1.0)
+    lcomb_k = log_n1 - count_norm - other_norm
     lcomb_j = (
-        np.stack([log_n1 - gammaln(j + 1.0) - gammaln(np.maximum(dp_f - j, 0.0) + 1.0) for j in range(k_min_trunc)], axis=0)
+        np.stack([log_n1[depth_row] - gammaln(j + 1.0) - gammaln(np.maximum(n - j, 0.0) + 1.0) for j in range(k_min_trunc)], axis=0)
         if (not is_bb and 2 <= k_min_trunc <= 64)
         else None
     )
 
+    # At fixed allele fraction, beta-binomial normalisation depends on
+    # total copies and depth only; read-count terms stay in variant order.
+    if is_bb:
+        ref_f = dp_f - alt_f
+        alt_idx, alt_inv = _unique_rows(ct_v, alt_f)
+        ref_idx, ref_inv = _unique_rows(ct_v, ref_f)
+        alt_count, ref_count = alt_f[alt_idx], ref_f[ref_idx]
+        alt_depth, ref_depth = by_depth[alt_idx], by_depth[ref_idx]
+        base_norm = log_n1[depth_row] - gammaln(n + conc)
+        full_norm = gammaln(conc)
+
     def _fast_binom_trunc(p_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        if is_bb or k_min_trunc > 64:
-            return _log_binom_and_trunc(alt_f, dp_f, p_arr, k_min_trunc, conc)
-        pc = np.clip(p_arr, 1.0e-12, 1.0 - 1.0e-12)
-        lpc = np.log(pc)
-        l1m = np.log1p(-pc)
-        llu = lcomb_k + alt_f * lpc + (dp_f - alt_f) * l1m
+        if is_bb:
+            p = np.clip(p_arr[depth_row], 1.0e-12, 1.0 - 1.0e-12)
+            a, b = p * conc, (1.0 - p) * conc
+            norm = base_norm - gammaln(a) - gammaln(b) + full_norm
+            left = gammaln(alt_count + a[alt_depth])[alt_inv]
+            right = gammaln(ref_count + b[ref_depth])[ref_inv]
+            llu = norm[by_depth] - count_norm - other_norm + left + right
+            if k_min_trunc < 2:
+                z = np.zeros_like(llu)
+                return llu, z, z, z
+            _, lpd, plt, ek = _log_binom_and_trunc(alt_f[depth_row], n, p, k_min_trunc, conc)
+            return llu, lpd[by_depth], plt[by_depth], ek[by_depth]
+        if k_min_trunc > 64:
+            ll = _log_binom_and_trunc(alt_f, dp_f, p_arr, 0, conc)
+            _, lpd, plt, ek = _log_binom_and_trunc(alt_f[depth_row], n, p_arr[depth_row], k_min_trunc, conc)
+            return ll[0], lpd[by_depth], plt[by_depth], ek[by_depth]
+        p = np.clip(p_arr[depth_row], 1.0e-12, 1.0 - 1.0e-12)
+        lpc = np.log(p)
+        l1m = np.log1p(-p)
+        llu = lcomb_k + alt_f * lpc[by_depth] + (dp_f - alt_f) * l1m[by_depth]
         if k_min_trunc < 2:
-            z = np.zeros_like(pc, dtype=np.float64)
+            z = np.zeros_like(llu, dtype=np.float64)
             return llu, z, z, z
-        p_lt = np.zeros_like(pc, dtype=np.float64)
-        ek_lt = np.zeros_like(pc, dtype=np.float64)
+        p_lt = np.zeros_like(p, dtype=np.float64)
+        ek_lt = np.zeros_like(p, dtype=np.float64)
         assert lcomb_j is not None
         for j in range(k_min_trunc):
-            lp = lcomb_j[j] + float(j) * lpc + np.maximum(dp_f - j, 0.0) * l1m
-            pj = np.where(dp_f >= j, np.exp(np.clip(lp, -700.0, 0.0)), 0.0)
+            lp = lcomb_j[j] + float(j) * lpc + np.maximum(n - j, 0.0) * l1m
+            pj = np.where(n >= j, np.exp(np.clip(lp, -700.0, 0.0)), 0.0)
             p_lt += pj
             ek_lt += pj * float(j)
         p_det = np.clip(1.0 - p_lt, 1.0e-12, 1.0)
-        return llu, np.log(p_det), p_lt, ek_lt
+        return llu, np.log(p_det)[by_depth], p_lt[by_depth], ek_lt[by_depth]
 
     states_present = sorted(set(zip(na_v.tolist(), nb_v.tolist())))
     n_st = len(states_present)
     st_to_id = {st: i for i, st in enumerate(states_present)}
     st_id_v = np.array([st_to_id[(int(a), int(b))] for a, b in zip(na_v.tolist(), nb_v.tolist())], dtype=np.int32)
+    states_full = st_id_v[original]
     st_mults = [_clonal_mult_set(a, b) for a, b in states_present]
     max_m = max(max(ms) for ms in st_mults)
     valid_m_st = np.zeros((n_st, max_m), dtype=bool)
@@ -1179,17 +1230,25 @@ def _fit_snv_clones_bic(
         for m in ms:
             valid_m_st[sid, m - 1] = True
     any_amp = any(len(ms) > 1 for ms in st_mults)
-    amp_v = np.array([len(st_mults[int(sid)]) > 1 for sid in st_id_v], dtype=bool)
+    amp_v = np.array([len(st_mults[int(sid)]) > 1 for sid in states_full], dtype=bool)
     n_amp_states = sum(1 for ms in st_mults if len(ms) > 1)
 
     llu_cm = np.full((V, max_m), -1.0e12, dtype=np.float64)
-    lpd_cm = np.zeros((V, max_m), dtype=np.float64)
-    plt_cm = np.zeros((V, max_m), dtype=np.float64)
+    lpd_cm = np.zeros((distinct, max_m), dtype=np.float64)
+    plt_cm = np.zeros((distinct, max_m), dtype=np.float64)
     for m in range(1, max_m + 1):
         llu_m, lpd_m, plt_m, _ = _fast_binom_trunc(np.clip(unit_f * float(m), 1.0e-6, 0.999))
         llu_cm[:, m - 1] = llu_m
-        lpd_cm[:, m - 1] = lpd_m
-        plt_cm[:, m - 1] = plt_m
+        lpd_cm[:, m - 1] = lpd_m[state_depth]
+        plt_cm[:, m - 1] = plt_m[state_depth]
+
+    # A width of eight starts NumPy's pairwise sum down a contiguous
+    # row. Keep such rows contiguous to preserve the reduction tree;
+    # otherwise use unit-stride columns, as for the (at most five) clones.
+    mult_order = "F" if max_m < 8 else "C"
+    llu_cm = np.asanyarray(llu_cm, order=mult_order)
+    lpd_cm = np.asanyarray(lpd_cm, order=mult_order)
+    plt_cm = np.asanyarray(plt_cm, order=mult_order)
 
     phi_grid = np.linspace(0.08, 0.88, 25, dtype=np.float64)
     llu_sg = np.empty((V, phi_grid.size), dtype=np.float64)
@@ -1219,11 +1278,23 @@ def _fit_snv_clones_bic(
                 g[sid, 0] = 1.0
         return g
 
+    # The golden search revisits the same brackets in every EM pass. Its
+    # likelihood weights depend on the current responsibilities; the log
+    # prior for a given tau depends only on this fit's copy-number states.
+    prior_cache: dict[float, np.ndarray] = {}
+
+    def _log_shared(tau: float) -> np.ndarray:
+        prior = prior_cache.get(tau)
+        if prior is None:
+            prior = np.log(np.maximum(_make_shared_gamma(tau), 1.0e-12))
+            prior_cache[tau] = prior
+        return prior
+
     def _opt_alpha_gs(st_rc: np.ndarray) -> float:
         a_lo, b_hi = 0.01, 0.99
         phi = 0.6180339887498949
         def _q(tv: float) -> float:
-            return float(np.sum(st_rc * np.log(np.maximum(_make_shared_gamma(tv), 1.0e-12))))
+            return float(np.sum(st_rc * _log_shared(tv)))
         c_pt = b_hi - phi * (b_hi - a_lo)
         d_pt = a_lo + phi * (b_hi - a_lo)
         fc, fd = _q(c_pt), _q(d_pt)
@@ -1233,6 +1304,21 @@ def _fit_snv_clones_bic(
             else:
                 a_lo = c_pt; c_pt = d_pt; fc = fd; d_pt = a_lo + phi * (b_hi - a_lo); fd = _q(d_pt)
         return 0.5 * (a_lo + b_hi)
+
+    # Apply the inverse map during accumulation. Always sum in variant
+    # order: multiplying an identical row by its frequency rounds differently.
+    state_index = states_full.astype(np.intp, copy=False)
+    row_index = np.arange(n_observed, dtype=np.intp) if isinstance(original, slice) else original
+    total_bin = np.zeros(n_observed, dtype=np.intp)
+    native_counts = getattr(_core, "_ordered_clone_counts", None)
+
+    def _counts(weights: np.ndarray, state: np.ndarray, groups: int) -> np.ndarray:
+        if native_counts is not None and row_index.size >= groups >= 1:
+            return native_counts(weights, row_index, state, groups)
+        sums = np.empty((groups, weights.shape[1]), dtype=np.float64)
+        for c in range(weights.shape[1]):
+            sums[:, c] = np.bincount(state, weights=weights[:, c][original], minlength=groups)
+        return sums
 
     def _fit_k_mode(sub_inits: list[float], shared_mult: bool) -> dict[str, Any]:
         K = 1 + len(sub_inits)
@@ -1269,19 +1355,28 @@ def _fit_snv_clones_bic(
                     gm /= np.maximum(gm.sum(axis=1, keepdims=True), 1.0e-12)
             return pk, cc, al, gm
 
+        # The clonal component depends on the copy-state distribution,
+        # not on the subclonal prevalence or mixture proportions. Reuse
+        # just its previous value when every weight is bit-identical.
+        last_key = None
+        memo = None
+
         def _em_step(pk: np.ndarray, cc: np.ndarray, al: float, gm: np.ndarray):
-            if shared_mult:
-                gm = _make_shared_gamma(al)
-            g_v = gm[st_id_v]
-            lg_v = np.where(g_v > 1.0e-12, np.log(np.maximum(g_v, 1.0e-12)), -1.0e12)
-            lc_mat = llu_cm + lg_v
-            lpd_cmat = lpd_cm + lg_v
-            ll_c = _logsumexp(lc_mat, axis=1)
-            lpd_c = _logsumexp(lpd_cmat, axis=1)
-            ll_k = np.empty((V, K), dtype=np.float64)
-            lpd_k = np.empty((V, K), dtype=np.float64)
-            plt_k = np.zeros((V, K), dtype=np.float64)
-            ek_k = np.zeros((V, K), dtype=np.float64)
+            nonlocal last_key, memo
+            key = gm.tobytes()
+            if key != last_key:
+                gm_log = np.where(gm > 1.0e-12, np.log(np.maximum(gm, 1.0e-12)), -1.0e12)
+                lc = llu_cm + np.asanyarray(gm_log[st_id_v], order=mult_order)
+                lpd = lpd_cm + np.asanyarray(gm_log[st_id_v[state_depth]], order=mult_order)
+                num = _logsumexp(lc, axis=1)
+                cond = np.exp(np.clip(lc - num[:, None], -700.0, 0.0)) if any_amp else None
+                memo = lc, num, _logsumexp(lpd, axis=1), cond
+                last_key = key
+            lc_mat, ll_c, lpd_c, conditional = memo
+            ll_k = np.empty((V, K), dtype=np.float64, order="F")
+            lpd_k = np.empty((distinct, K), dtype=np.float64, order="F")
+            plt_k = np.zeros((distinct, K), dtype=np.float64)
+            ek_k = np.zeros((distinct, K), dtype=np.float64)
             lp0 = math.log(max(pk[0], 1.0e-9))
             ll_k[:, 0] = ll_c + lp0
             lpd_k[:, 0] = lpd_c + lp0
@@ -1289,47 +1384,103 @@ def _fit_snv_clones_bic(
                 llu_s, lpd_s, plt_s, ek_s = _fast_binom_trunc(np.clip(unit_f * cc[k], 1.0e-6, 0.999))
                 lpk = math.log(max(pk[k], 1.0e-9))
                 ll_k[:, k] = llu_s + lpk
-                lpd_k[:, k] = lpd_s + lpk
-                plt_k[:, k] = plt_s
-                ek_k[:, k] = ek_s
+                lpd_k[:, k] = lpd_s[state_depth] + lpk
+                plt_k[:, k] = plt_s[state_depth]
+                ek_k[:, k] = ek_s[state_depth]
             log_num = _logsumexp(ll_k, axis=1)
-            log_den = _logsumexp(lpd_k, axis=1) if k_min_trunc >= 2 else zeros_v
-            ll_tot = float(np.sum(log_num - log_den))
+            detected = _logsumexp(lpd_k, axis=1) if k_min_trunc >= 2 else zeros_v[state_depth]
+            log_den = detected[as_variant]
+            ll_tot = float(np.sum((log_num - log_den)[original]))
             resp = np.exp(np.clip(ll_k - log_num[:, None], -700.0, 0.0))
             if k_min_trunc >= 2:
-                inv_pdet = np.exp(np.clip(-log_den, 0.0, 12.0))
-                r_miss_cm = pk[0] * g_v * plt_cm * inv_pdet[:, None]
-                r_tot = resp.copy()
-                r_tot[:, 0] += r_miss_cm.sum(axis=1)
+                inv_pdet = np.exp(np.clip(-detected, 0.0, 12.0))
+                r_miss_cm = pk[0] * np.asanyarray(gm[st_id_v[state_depth]], order=mult_order) * plt_cm * inv_pdet[:, None]
+                r_tot = resp.copy(order="F")
+                r_tot[:, 0] += r_miss_cm.sum(axis=1)[as_variant]
                 for k in range(1, K):
-                    r_tot[:, k] += pk[k] * plt_k[:, k] * inv_pdet
+                    r_tot[:, k] += (pk[k] * plt_k[:, k] * inv_pdet)[as_variant]
             else:
                 inv_pdet = zeros_v
                 r_miss_cm = None
                 r_tot = resp
-            pk_n = np.clip(r_tot.sum(axis=0), 1.0e-6, None)
+            # For more than one component the original K-column row
+            # table is reduced down strided columns, left to right.
+            if K > 1:
+                pk_n = _counts(r_tot, total_bin, 1)[0]
+                np.maximum(pk_n, 1.0e-6, out=pk_n)
+            else:
+                pk_n = np.clip(r_tot[original].sum(axis=0), 1.0e-6, None)
             pk_n /= pk_n.sum()
             al_n, gm_n = al, gm
             if any_amp:
-                rc_m = resp[:, 0:1] * np.exp(np.clip(lc_mat - ll_c[:, None], -700.0, 0.0))
+                rc_m = resp[:, 0:1] * conditional
                 if r_miss_cm is not None:
-                    rc_m = rc_m + r_miss_cm
-                st_rc = np.zeros((n_st, max_m), dtype=np.float64)
-                np.add.at(st_rc, st_id_v, rc_m)
+                    rc_m = rc_m + r_miss_cm[as_variant]
+                st_rc = _counts(rc_m, state_index, n_st)
                 if shared_mult:
                     al_n = _opt_alpha_gs(st_rc)
                     gm_n = _make_shared_gamma(al_n)
                 else:
                     st_rc_p = np.where(valid_m_st, st_rc + 0.5, 0.0)
                     gm_n = st_rc_p / np.maximum(st_rc_p.sum(axis=1, keepdims=True), 1.0e-12)
+            ll_eval = ll_tot
             cc_n = cc.copy()
             for k in range(1, K):
-                num = float(np.sum(resp[:, k] * alt_f + (pk[k] * ek_k[:, k] * inv_pdet if k_min_trunc >= 2 else 0.0)))
-                den = float(np.sum(r_tot[:, k] * dp_f * unit_f))
-                if den > 1.0e-6:
-                    cc_n[k] = float(np.clip(num / den, 0.04, 0.95))
-            snap = (cc.tolist(), pk.copy(), resp.copy(), lc_mat.copy(), ll_c.copy(), log_num.copy(), log_den.copy())
-            return ll_tot, pk_n, cc_n, al_n, gm_n, snap
+                reads = resp[:, k] * alt_f + ((pk[k] * ek_k[:, k] * inv_pdet)[as_variant] if k_min_trunc >= 2 else 0.0)
+                num = float(np.sum(reads[original]))
+                den = float(np.sum((r_tot[:, k] * dp_f * unit_f)[original]))
+                if den <= 1.0e-6:
+                    continue
+                c_bin = float(np.clip(num / den, 0.04, 0.95))
+                if (not is_bb) or conc >= 1.0e4:
+                    cc_n[k] = c_bin
+                else:
+                    # Exact monotone 1D Beta-Binomial coordinate ascent (guarded 1-step Newton)
+                    lpk_v = math.log(max(pk[k], 1.0e-9))
+                    def _slice_ll(cv: float) -> tuple[float, np.ndarray, np.ndarray]:
+                        llu_v, lpd_v, _, _ = _fast_binom_trunc(np.clip(unit_f * cv, 1.0e-6, 0.999))
+                        ll_tmp = ll_k.copy()
+                        ll_tmp[:, k] = llu_v + lpk_v
+                        if k_min_trunc >= 2:
+                            lpd_tmp = lpd_k.copy()
+                            lpd_tmp[:, k] = lpd_v[state_depth] + lpk_v
+                            val = float(np.sum((_logsumexp(ll_tmp, axis=1) - _logsumexp(lpd_tmp, axis=1)[as_variant])[original]))
+                        else:
+                            val = float(np.sum(_logsumexp(ll_tmp, axis=1)[original]))
+                        return val, llu_v, lpd_v
+                    c0 = float(cc[k])
+                    f0 = ll_tot
+                    fb, lub, lpb = _slice_ll(c_bin)
+                    if fb > f0 + 1.0e-3:
+                        cc_n[k] = c_bin
+                        ll_k[:, k] = lub + lpk_v
+                        lpd_k[:, k] = lpb[state_depth] + lpk_v
+                        ll_tot = fb
+                    else:
+                        h = 1.0e-3
+                        cp = min(0.95, c0 + h)
+                        cm = max(0.04, c0 - h)
+                        fp, lup, lpp = _slice_ll(cp)
+                        fm, lum, lpm = _slice_ll(cm)
+                        best_c, best_f, best_lu, best_lp = c0, f0, None, None
+                        for vc, vf, vlu, vlp in ((c_bin, fb, lub, lpb), (cp, fp, lup, lpp), (cm, fm, lum, lpm)):
+                            if vf > best_f:
+                                best_c, best_f, best_lu, best_lp = vc, vf, vlu, vlp
+                        if cp > c0 and cm < c0:
+                            g = (fp - fm) / (cp - cm)
+                            H = (fp - 2.0 * f0 + fm) / (h * h)
+                            if H < -1.0e-6:
+                                c_nr = float(np.clip(c0 - g / H, 0.04, 0.95))
+                                fnr, lunr, lpnr = _slice_ll(c_nr)
+                                if fnr > best_f:
+                                    best_c, best_f, best_lu, best_lp = c_nr, fnr, lunr, lpnr
+                        cc_n[k] = best_c
+                        if best_lu is not None:
+                            ll_k[:, k] = best_lu + lpk_v
+                            lpd_k[:, k] = best_lp[state_depth] + lpk_v
+                            ll_tot = best_f
+            snap = (cc.tolist(), pk.copy(), resp, lc_mat, ll_c, log_num, log_den)
+            return ll_eval, pk_n, cc_n, al_n, gm_n, snap
 
         best_ll = -1.0e300
         best_snap: tuple[list[float], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -1382,6 +1533,7 @@ def _fit_snv_clones_bic(
         n_mp = 0
         if any_amp:
             rc_obs = resp[:, 0:1] * np.exp(np.clip(lc_mat - ll_c[:, None], -700.0, 0.0))
+            rc_obs = np.ascontiguousarray(rc_obs[original])
             if shared_mult:
                 r_m1 = float(np.sum(rc_obs[amp_v, 0]))
                 r_hi = float(np.sum(rc_obs[amp_v, 1:])) if max_m > 1 else 0.0
@@ -1395,7 +1547,7 @@ def _fit_snv_clones_bic(
                     occam_mult = max(0.0, log_mle - log_dm)
             else:
                 st_obs = np.zeros((n_st, max_m), dtype=np.float64)
-                np.add.at(st_obs, st_id_v, rc_obs)
+                np.add.at(st_obs, states_full, rc_obs)
                 for sid, ms in enumerate(st_mults):
                     if len(ms) <= 1:
                         continue
@@ -1408,7 +1560,7 @@ def _fit_snv_clones_bic(
                     log_dm = float(gammaln(float(len(ms))) - gammaln(n_s + float(len(ms))) + np.sum(gammaln(rs + 1.0)))
                     log_mle = float(np.sum(rs * np.log(gs)))
                     occam_mult += max(0.0, log_mle - log_dm)
-        bic = -2.0 * best_ll + 2 * (K - 1) * math.log(max(V, 2)) + 2.0 * occam_mult
+        bic = -2.0 * best_ll + 2 * (K - 1) * math.log(max(n_observed, 2)) + 2.0 * occam_mult
         best_k = np.argmax(resp, axis=1)
         snv_ccf = np.array([ccfs_b[int(k)] for k in best_k], dtype=np.float64)
         snv_mult = np.where(best_k == 0, np.argmax(lc_mat, axis=1) + 1, 1).astype(np.int32)
@@ -1435,7 +1587,7 @@ def _fit_snv_clones_bic(
     while cur["n_clones"] < 5:
         term1 = np.exp(np.clip(llu_sg - cur["_log_num"][:, None], -50.0, 50.0))
         term2 = np.exp(np.clip(lpd_sg - cur["_log_den"][:, None], -50.0, 50.0)) if k_min_trunc >= 2 else 1.0
-        d_phi = np.mean(term1 - term2, axis=0)
+        d_phi = np.mean((term1 - term2)[original], axis=0)
         bi = int(np.argmax(d_phi))
         if float(d_phi[bi]) <= 0.015:
             break
@@ -1456,6 +1608,8 @@ def _fit_snv_clones_bic(
     best["clone_ccfs"] = [round(best["clone_ccfs"][int(i)], 4) for i in order]
     best["clone_weights"] = [round(best["clone_weights"][int(i)], 4) for i in order]
     best.pop("_log_num", None)
+    best["snv_ccf"] = best["snv_ccf"][original]
+    best["snv_mult"] = best["snv_mult"][original]
     best.pop("_log_den", None)
     return best
 
@@ -1914,7 +2068,7 @@ def _infer_cnv_ploidy_impl(
             r = float(opt.x)
             _, comp, _ = _eval_marginal_cn(lv_d, sev, bc, p_grid, priors, r, p, ss, ll_bo_raw, alpha=alpha)
             post = np.exp(np.clip(comp - _logsumexp(comp, axis=1, keepdims=True), -700.0, 0.0))
-            p_new = float(np.clip(np.sum(wv * (post @ priors.ct)) / w_sum, float(psi_grid[0]), 6.0))
+            p_new = float(np.clip(np.sum(wv * (post @ priors.ct)) / w_sum, float(psi_grid[0]), float(priors.ct[-1])))
             if abs(p_new - p_prev) < 1.0e-4 and abs(r - r_prev) < 1.0e-3:
                 p = p_new
                 break

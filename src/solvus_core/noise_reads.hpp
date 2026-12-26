@@ -1,0 +1,3053 @@
+#pragma once
+// Evidence for the noise field, read from a tumour and a normal BAM.
+//
+// The unit of evidence is the molecule, not the read: overlapping mates are one observation, and so are PCR copies.
+// Fragments with identical coordinates are copies of one molecule or a coincidence; which of the two is measured, not
+// assumed. At germline heterozygous sites one molecule shows one allele and two molecules disagree half of the time, so
+// disagreement within same-coordinate families gives
+//     P(same molecule | same coordinates) = 1 / (1 + c * local density of fragments)
+// with one constant c per library. No duplicate flags, no assay type: shotgun libraries come out near 1, amplicon
+// panels near 0. Where heterozygous sites are few, the other library steps in: its fragments are never copies of this
+// one's molecules, so the rate at which they land on the same coordinates is the rate of coincidences.
+#include <htslib/faidx.h>
+#include <htslib/sam.h>
+
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+
+#include "solvus_core/noise_field.hpp"
+#include "solvus_core/periodic_intervals.hpp"
+#include "solvus_core/working_set.hpp"
+
+namespace solvus::noise {
+
+struct Interval {
+    std::string chrom;
+    int64_t start = 0, end = 0;
+};
+
+// ----------------------------------------------------------------------------------------------------------------
+// files
+struct Closer {
+    void operator()(samFile* f) const { sam_close(f); }
+    void operator()(sam_hdr_t* h) const { sam_hdr_destroy(h); }
+    void operator()(hts_idx_t* i) const { hts_idx_destroy(i); }
+    void operator()(hts_itr_t* i) const { hts_itr_destroy(i); }
+    void operator()(bam1_t* b) const { bam_destroy1(b); }
+    void operator()(faidx_t* f) const { fai_destroy(f); }
+};
+template <class T>
+using Handle = std::unique_ptr<T, Closer>;
+
+struct Alignments {
+    Handle<samFile> file;
+    Handle<sam_hdr_t> header;
+    std::shared_ptr<hts_idx_t> index;
+    Alignments(const std::string& path, const std::string& fasta, const Alignments* other = nullptr)
+        : file(sam_open(path.c_str(), "r")) {  // other: the same file, opened before
+        if (!file) throw std::runtime_error("cannot open " + path);
+        if (hts_set_fai_filename(file.get(), fasta.c_str()) != 0)
+            throw std::runtime_error("cannot use reference " + fasta);
+        header.reset(sam_hdr_read(file.get()));
+        if (other && !file->is_cram)
+            index = other->index;  // only read from; that of a CRAM file belongs to its handle
+        else
+            index.reset(sam_index_load(file.get(), path.c_str()), Closer{});
+        if (!header || !index) throw std::runtime_error("cannot read header or index of " + path);
+    }
+};
+
+inline int base_code(char c) {
+    switch (c) {
+        case 'A':
+        case 'a':
+            return 0;
+        case 'C':
+        case 'c':
+            return 1;
+        case 'G':
+        case 'g':
+            return 2;
+        case 'T':
+        case 't':
+            return 3;
+        default:
+            return -1;
+    }
+}
+constexpr int8_t kNibble[16] = {-1, 0, 1, -1, 2, -1, -1, -1, 3, -1, -1, -1, -1, -1, -1, -1};
+
+struct Reference {  // sequence around a window; positions are genomic
+    std::string text;
+    std::vector<int8_t> code;
+    std::vector<uint8_t> packed[2], four;  // two bases a byte as in BAM, from an even and from an odd position on
+    int64_t start = 0;
+    void fetch(const faidx_t* fa, const std::string& chrom, int64_t s, int64_t e) {
+        start = std::max<int64_t>(0, s);
+        hts_pos_t n = 0;
+        char* q = faidx_fetch_seq64(fa, chrom.c_str(), start, e - 1, &n);
+        if (!q || n <= 0) {
+            std::free(q);
+            throw std::runtime_error("cannot read reference sequence " + chrom);
+        }
+        text.assign(q, static_cast<size_t>(n));
+        std::free(q);
+        static const std::array<int8_t, 256> code_of = [] {
+            std::array<int8_t, 256> t{};
+            for (int c = 0; c < 256; ++c)
+                t[static_cast<size_t>(c)] = static_cast<int8_t>(base_code(static_cast<char>(c)));
+            return t;
+        }();
+        code.resize(text.size());
+        four.assign(text.size() + 3, 0);
+        for (size_t i = 0; i < text.size(); ++i) {
+            const int8_t c = code_of[static_cast<uint8_t>(text[i])];
+            code[i] = c;
+            text[i] = "NACGT"[c + 1];
+            four[i] = static_cast<uint8_t>((1 << (c + 1)) >> 1);  // one bit a base, none if unknown
+        }
+        for (size_t odd = 0; odd < 2; ++odd) {
+            packed[odd].resize(code.size() / 2 + 1);
+            for (size_t i = 0; i < packed[odd].size(); ++i)
+                packed[odd][i] = static_cast<uint8_t>(four[2 * i + odd] << 4 | four[2 * i + odd + 1]);
+        }
+    }
+    int64_t end() const { return start + static_cast<int64_t>(code.size()); }
+    int at(int64_t p) const { return p < start || p >= end() ? -1 : code[static_cast<size_t>(p - start)]; }
+};
+
+// ----------------------------------------------------------------------------------------------------------------
+// reads
+inline int quality_level(int q) {
+    const double x = q;
+    return x < 10 ? 0 : x < 15 ? 1 : x < 20 ? 2 : x < 25 ? 3 : x < 30 ? 4 : x < 35 ? 5 : x < 40 ? 6 : 7;
+}
+inline int mapping_level(int q) {
+    const double x = q;
+    return x < 5 ? 0 : x < 20 ? 1 : x < 35 ? 2 : 3;
+}
+inline int end_level(int d) {
+    const double x = d;
+    return x <= 3 ? 0 : x <= 11 ? 1 : 2;
+}
+inline int mismatch_level(int n) {
+    const double x = n;
+    return x <= 0 ? 0 : x <= 1 ? 1 : x <= 3 ? 2 : x <= 5 ? 3 : 4;
+}
+inline int near_level(int d) {
+    const double x = d;
+    return x <= 5 ? 0 : x <= 15 ? 1 : x <= 40 ? 2 : 3;
+}
+inline int near_reach() {
+    return 40;
+}
+inline int end_reach() {
+    return 12;
+}
+inline int clip_reach() {
+    return static_cast<int>(8);
+}
+inline int gap_reach() {
+    return static_cast<int>(10);
+}
+
+struct Block {
+    int32_t ref, query, length;
+};  // aligned run; ref counted from the read's start
+struct Gap {
+    int32_t query;
+    uint64_t key;
+    bool own = true, shared = false;
+};  // first base after a deletion or of an insertion; position, length and kind; own: the read's private one; shared:
+    // an event of other molecules too, not one of the normal's
+struct Mark {
+    int32_t query;
+    uint32_t what;
+    bool linked;
+};  // mismatch: position and allele in the window; linked: an event that other molecules carry too, not the read's own
+    // error
+struct Diff {
+    int32_t ref, query;
+    int8_t allele;
+};  // an aligned base that is not the reference's; ref counted from the read's start; allele -1: unknown
+struct Read {
+    int64_t start = 0, end = 0;
+    uint64_t name = 0, five_prime = 0, mate = 0,
+             mate_five = 0;  // *_five: where sequencing began, times two, plus one on the reverse strand; 0 unknown
+    int32_t length = 0, clip_left = -1, clip_right = -1;  // clip_*: aligned base next to a clipped end, by query index
+    int mapq = 0;
+    bool reverse = false, f1r2 = false, second = false, clipped = false, any_gap = false;
+    uint32_t common = 0;  // what the covariate codes of its bases have in common, and whether it has gaps of its own:
+                          // set once its mismatches are classified
+    size_t bases = 0, phred = 0;  // where its bases and its qualities start
+    uint32_t block[2] = {0, 0}, gap[2] = {0, 0}, diff[2] = {0, 0}, mark[2] = {0, 0};
+};
+struct ReadSet {  // the reads of one library over one window
+    std::vector<Read> reads;
+    std::vector<Block> blocks;
+    std::vector<Gap> gaps;
+    std::vector<Diff> diffs;
+    std::vector<Mark> marks;
+    std::vector<uint8_t> bases, phred;  // bases two a byte, as in BAM; qualities
+    size_t spanned = 0;                 // reference positions, summed over reads
+    void clear() {
+        reads.clear();
+        blocks.clear();
+        gaps.clear();
+        diffs.clear();
+        marks.clear();
+        bases.clear();
+        phred.clear();
+        spanned = 0;
+    }
+    // Kept descriptors are in original file order, before this window's
+    // sort and mismatch annotations. Their byte ranges were appended in
+    // the same order: sliding them left cannot overwrite an unread range.
+    void keep(const std::vector<Read>& next) {
+        reads.clear();
+        diffs.clear();
+        marks.clear();
+        spanned = 0;
+        size_t b = 0, q = 0, c = 0, g = 0;
+        const auto slide = [](auto& v, size_t& to, size_t from, size_t n) {
+            if (n && from != to) std::memmove(v.data() + to, v.data() + from, n * sizeof(v[0]));
+            const size_t first = to;
+            to += n;
+            return first;
+        };
+        for (Read r : next) {
+            const auto length = static_cast<size_t>(r.length);
+            r.bases = slide(bases, b, r.bases, (length + 1) / 2);
+            r.phred = slide(phred, q, r.phred, length);
+            r.block[0] = static_cast<uint32_t>(slide(blocks, c, r.block[0], r.block[1] - r.block[0]));
+            r.block[1] = static_cast<uint32_t>(c);
+            r.gap[0] = static_cast<uint32_t>(slide(gaps, g, r.gap[0], r.gap[1] - r.gap[0]));
+            r.gap[1] = static_cast<uint32_t>(g);
+            reads.push_back(r);
+            spanned += static_cast<size_t>(r.end - r.start);
+        }
+        bases.resize(b);
+        phred.resize(q);
+        blocks.resize(c);
+        gaps.resize(g);
+        for (auto& gap : gaps) {
+            gap.own = true;
+            gap.shared = false;
+        }
+    }
+    int base(const Read& r, int32_t q) const {
+        return kNibble[(bases[r.bases + static_cast<size_t>(q >> 1)] >> ((~q & 1) << 2)) & 15];
+    }
+    uint64_t content(const Read& r) const;  // a number made of a read's place, bases and qualities
+};
+// is the molecule that the read comes from marked by a barcode?
+inline bool has_barcode(const bam1_t* b) {
+    for (const char* tag : {"MI", "RX"}) {
+        const uint8_t* s = bam_aux_get(b, tag);
+        if (s && (*s == 'Z' || *s == 'H') && s[1]) return true;
+    }
+    return false;
+}
+inline uint64_t mix(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    return x ^ (x >> 33);
+}
+inline uint64_t ReadSet::content(const Read& r) const {
+    uint64_t h = mix(static_cast<uint64_t>(r.start)) + static_cast<uint64_t>(r.length) * 512 +
+                 static_cast<uint64_t>(r.mapq) * 2 + r.second;
+    const auto add = [&h](const uint8_t* p, size_t n) {
+        uint64_t x = 0;
+        for (; n >= 8; p += 8, n -= 8) std::memcpy(&x, p, 8), h = mix(h + x);
+        x = 0;
+        for (size_t i = 0; i < n; ++i) x = x << 8 | p[i];
+        h = mix(h + x);
+    };
+    add(bases.data() + r.bases, static_cast<size_t>(r.length + 1) / 2);
+    add(phred.data() + r.phred, static_cast<size_t>(r.length));
+    return h;
+}
+// mapping quality, capped by the margin over the next best alignment and by an implausible mate
+inline int effective_mapq(const bam1_t* b) {
+    int q = b->core.qual;
+    if (q == 0) return 0;
+    if (q == 255) q = 60;
+    const uint8_t *as = bam_aux_get(b, "AS"), *xs = bam_aux_get(b, "XS");
+    if (as && xs) q = static_cast<int>(std::min<int64_t>(q, 2 * std::max<int64_t>(0, bam_aux2i(as) - bam_aux2i(xs))));
+    const uint16_t f = b->core.flag;
+    const bool same_strand = !(f & BAM_FREVERSE) == !(f & BAM_FMREVERSE),
+               far = static_cast<double>(std::llabs(static_cast<long long>(b->core.isize))) > 2000;
+    if ((f & BAM_FPAIRED) && !(f & BAM_FPROPER_PAIR) &&
+        ((f & BAM_FMUNMAP) || b->core.mtid != b->core.tid || same_strand || far))
+        q = std::min(q, static_cast<int>(14));
+    return q;
+}
+// Walk only differing nibbles of two BAM-encoded strings, in genomic order. A
+// zero reference nibble denotes unknown. Single-base and gap callers attach
+// different meanings to an ambiguous base and each handles its own scalar tail.
+template <typename F>
+inline void packed_differences(const Reference& ref, const uint8_t* seq, int64_t pos, int32_t q0, int32_t length, const F& one) {
+    int64_t p = std::max(pos, ref.start);
+    const int64_t to = std::min(pos + length, ref.end()), shift = q0 - pos;
+    if (p < to && ((p + shift) & 1)) one(p++);
+    if (p >= to) return;
+    const uint8_t *x = seq + ((p + shift) >> 1),
+                  *y = ref.packed[(p - ref.start) & 1].data() + ((p - ref.start) >> 1);
+    for (; p + 16 <= to; p += 16, x += 8, y += 8) {
+        uint64_t u, v;
+        std::memcpy(&u, x, 8);
+        std::memcpy(&v, y, 8);
+        if (u == v) continue;
+        if constexpr (std::endian::native == std::endian::little) {
+            // One flag for each unequal nibble. BAM stores the earlier
+            // base of each byte in the high nibble, so swap the flags.
+            uint64_t d = u ^ v;
+            d |= d >> 1;
+            d = (d | (d >> 2)) & 0x1111111111111111ULL;
+            d = ((d & 0x1010101010101010ULL) >> 4) | ((d & 0x0101010101010101ULL) << 4);
+            for (; d; d &= d - 1) one(p + std::countr_zero(d) / 4);
+        } else {
+            for (int64_t i = 0; i < 16; ++i)
+                if (((x[i >> 1] ^ y[i >> 1]) >> ((~i & 1) << 2)) & 15) one(p + i);
+        }
+    }
+    for (; p < to; ++p) one(p);
+}
+inline void find_diffs(const Reference& ref, const Read& r, const Block& b, ReadSet& s) {
+    const int64_t pos = r.start + b.ref;
+    packed_differences(ref, s.bases.data() + r.bases, pos, b.query, b.length, [&](int64_t at) {
+        const int32_t q = static_cast<int32_t>(b.query + (at - pos));
+        const int x = s.base(r, q), rb = ref.code[static_cast<size_t>(at - ref.start)];
+        if (rb >= 0 && x != rb) s.diffs.push_back({static_cast<int32_t>(at - r.start), q, static_cast<int8_t>(x)});
+    });
+}
+// lays one alignment out: bases, qualities, aligned blocks, gaps
+inline void add_read(const bam1_t* b, ReadSet& out) {
+    const auto& c = b->core;
+    Read r;
+    r.start = c.pos;
+    r.end = bam_endpos(b);
+    r.length = c.l_qseq;
+    r.mapq = effective_mapq(b);
+    uint64_t h = 1469598103934665603ULL;
+    for (const char* p = bam_get_qname(b); *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 1099511628211ULL;
+    r.name = mix(h);
+    r.reverse = c.flag & BAM_FREVERSE;
+    r.second = c.flag & BAM_FREAD2;
+    const bool first = !(c.flag & BAM_FPAIRED) || (c.flag & BAM_FREAD1);
+    r.f1r2 = first ? !r.reverse : r.second && r.reverse;
+    const size_t n = static_cast<size_t>(r.length);
+    const uint8_t *seq = bam_get_seq(b), *qual = bam_get_qual(b);
+    r.bases = out.bases.size();
+    r.phred = out.phred.size();
+    out.bases.insert(out.bases.end(), seq, seq + (n + 1) / 2);
+    if (n && qual[0] == 255)
+        out.phred.resize(r.phred + n,
+                         30);  // no qualities: all alike, at any level; how often such bases err is learned
+    else
+        out.phred.insert(out.phred.end(), qual, qual + n);
+    r.block[0] = static_cast<uint32_t>(out.blocks.size());
+    r.gap[0] = static_cast<uint32_t>(out.gaps.size());
+    const uint32_t* cigar = bam_get_cigar(b);
+    int64_t p = 0, lead = 0, tail = 0;
+    int32_t q = 0, last = -1;
+    for (uint32_t i = 0; i < c.n_cigar; ++i) {
+        const int op = bam_cigar_op(cigar[i]), len = bam_cigar_oplen(cigar[i]);
+        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+            out.blocks.push_back({static_cast<int32_t>(p), q, len});
+            if (last < 0 && r.clipped) r.clip_left = q;
+            p += len;
+            q += len;
+            last = q - 1;
+            tail = 0;
+        } else if (op == BAM_CINS || op == BAM_CDEL) {
+            const uint64_t where = static_cast<uint64_t>(r.start + p) << 16;
+            out.gaps.push_back(
+                {q, where | (static_cast<uint64_t>(std::min(len, 32767)) << 1) | (op == BAM_CINS), true});
+            (op == BAM_CINS ? static_cast<int64_t&>(lead) : p) += op == BAM_CINS ? 0 : len;
+            if (op == BAM_CINS) q += len;
+        } else if (op == BAM_CREF_SKIP) {
+            p += len;
+        } else if (op == BAM_CSOFT_CLIP || op == BAM_CHARD_CLIP) {
+            r.clipped = true;
+            if (last >= 0) {
+                r.clip_right = last;
+                tail += len;
+            } else {
+                lead += len;
+            }
+            if (op == BAM_CSOFT_CLIP) q += len;
+        }
+    }
+    r.block[1] = static_cast<uint32_t>(out.blocks.size());
+    r.gap[1] = static_cast<uint32_t>(out.gaps.size());
+    out.spanned += static_cast<size_t>(r.end - r.start);
+    r.five_prime = static_cast<uint64_t>((r.reverse ? r.end + tail : r.start - lead) + 100000) * 2 + r.reverse;
+    r.mate = (static_cast<uint64_t>(c.mpos + 1) << 24) ^
+             (static_cast<uint64_t>(std::llabs(static_cast<long long>(c.isize))) << 2) ^
+             ((c.flag & BAM_FMREVERSE) ? 1 : 0) ^ ((c.flag & BAM_FPAIRED) ? 2 : 0);
+    const bool placed = (c.flag & BAM_FPAIRED) && !(c.flag & BAM_FMUNMAP) && c.mtid == c.tid,
+               mate_reverse = c.flag & BAM_FMREVERSE;
+    if (placed && (!mate_reverse || (!r.reverse && c.isize > 0)))
+        r.mate_five = static_cast<uint64_t>((mate_reverse ? r.start + c.isize : c.mpos) + 100000) * 2 + mate_reverse;
+    out.reads.push_back(r);
+}
+// Reads of one library along one chromosome, in order, each decoded once: a window takes those that overlap it, the
+// next one starts with what still reaches into it.
+class Stream {
+  public:
+    bool look_for_barcodes = false;
+    int64_t reads = 0, barcoded = 0;
+    explicit Stream(Alignments& alignments) : file(alignments) {}
+    void seek(const std::string& chrom, int64_t start, int64_t end) {
+        held.clear();
+        more = false;
+        const int tid = bam_name2id(file.header.get(), chrom.c_str());
+        if (tid < 0) return;
+        it.reset(sam_itr_queryi(file.index.get(), tid, start, end));
+        if (!it) throw std::runtime_error("cannot query " + chrom);
+        more = advance();
+    }
+    // Holds every read that starts before `to` and reaches beyond `from`; gives up when those held span more than
+    // `most` positions, but not before `least`. Returns up to where all reads are held.
+    int64_t read_until(int64_t from, int64_t to, int64_t least, size_t most) {
+        while (more && next->core.pos < to && (held.spanned <= most || next->core.pos < least)) {
+            if (bam_endpos(next.get()) > from) add_read(next.get(), held);
+            if (look_for_barcodes) {
+                ++reads;
+                barcoded += has_barcode(next.get());
+            }
+            more = advance();
+        }
+        return more ? std::min<int64_t>(to, std::max<int64_t>(least, next->core.pos)) : to;
+    }
+    // Borrow the one full pile-up until the caller is done with the window.
+    void take(const Interval& iv, const Reference& ref, ReadSet& out, bool again) {
+        std::swap(out, held);
+        held.clear();
+        size_t n = 0;
+        for (size_t i = 0; i < out.reads.size(); ++i) {
+            Read r = out.reads[i];
+            if (again && r.end > iv.end) held.reads.push_back(r);
+            if (r.start >= iv.end || r.end <= iv.start) continue;
+            r.diff[0] = static_cast<uint32_t>(out.diffs.size());
+            for (uint32_t k = r.block[0]; k < r.block[1]; ++k) find_diffs(ref, r, out.blocks[k], out);
+            r.diff[1] = static_cast<uint32_t>(out.diffs.size());
+            out.reads[n++] = r;
+        }
+        out.reads.resize(n);
+        order.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            order[i] = {out.reads[i].name, out.reads[i].start * 2 + (out.reads[i].second ? kFar : 0), i};
+        std::sort(order.begin(), order.end(),
+                  [](const Key& x, const Key& y) { return x.name != y.name ? x.name < y.name : x.place < y.place; });
+        for (size_t i = 0, j, k; i < n; ++i) {  // each record moves once
+            const Read r = out.reads[i];
+            for (j = i; (k = order[j].at) != i; j = k) {
+                out.reads[j] = out.reads[k];
+                order[j].at = j;
+            }
+            out.reads[j] = r;
+            order[j].at = j;
+        }
+    }
+
+    void give_back(ReadSet& out, bool again, size_t normal) {
+        if (again) out.keep(held.reads);
+        else if (out.spanned > 2 * normal) out = ReadSet{};
+        else out.clear();
+        held.reads.clear();
+        std::swap(out, held);
+    }
+
+  private:
+    Alignments& file;
+    Handle<hts_itr_t> it;
+    Handle<bam1_t> next = Handle<bam1_t>(bam_init1());
+    ReadSet held;
+    static constexpr int64_t kFar = int64_t{1} << 62;
+    struct Key {
+        uint64_t name;
+        int64_t place;
+        size_t at;
+    };  // place: first mates before second ones, then by position
+    std::vector<Key> order;
+    bool more = false;
+    bool advance() {  // to the next read worth looking at
+        int rc;
+        while ((rc = sam_itr_next(file.file.get(), it.get(), next.get())) >= 0) {
+            const auto& c = next->core;
+            if (!(c.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY | BAM_FDUP)) &&
+                c.l_qseq > 0 && c.n_cigar > 0)
+                return true;
+        }
+        if (rc < -1) throw std::runtime_error("truncated or corrupt alignment file");
+        return false;
+    }
+};
+inline int32_t query_index(const ReadSet& s, const Read& r, int64_t p) {  // -1 in a gap
+    if (r.block[0] == r.block[1]) return -1;
+    const int64_t x = p - r.start;
+    auto b = s.blocks.begin() + r.block[0];
+    if (x >= static_cast<int64_t>(b->ref) + b->length) {
+        // Each aligned block consumes reference bases in order. A read
+        // can have thousands of them; do not walk its entire CIGAR again
+        // for every mismatch and every candidate that it covers.
+        const auto end = s.blocks.begin() + r.block[1];
+        b = std::upper_bound(b + 1, end, x, [](int64_t z, const Block& a) {
+            return z < static_cast<int64_t>(a.ref) + a.length;
+        });
+        if (b == end) return -1;
+    }
+    return x < b->ref ? -1 : b->query + static_cast<int32_t>(x - b->ref);
+}
+
+// covariate codes of all aligned bases of a read, once its mismatches and gaps are classified
+constexpr uint32_t field(int ax, int level_) {
+    return static_cast<uint32_t>(level_) << kShift[ax];
+}
+constexpr uint32_t mask(int ax) {
+    return ((1u << kBits[ax]) - 1) << kShift[ax];
+}
+inline const std::array<uint32_t, 256>& quality_field() {
+    static const std::array<uint32_t, 256> t = [] {
+        std::array<uint32_t, 256> x{};
+        for (int q = 0; q < 256; ++q) x[static_cast<size_t>(q)] = field(kBaseQ, quality_level(q));
+        return x;
+    }();
+    return t;
+}
+inline void set_common(const ReadSet& s, Read& r) {
+    r.any_gap = false;
+    for (uint32_t i = r.gap[0]; i < r.gap[1]; ++i) r.any_gap |= s.gaps[i].own;
+    r.common = field(kMapQ, mapping_level(r.mapq)) | field(kReadEnd, 2) | field(kClip, r.clipped ? 1 : 2) |
+               field(kNear, 3) | field(kIndel, r.any_gap) | field(kStrand, r.reverse) | field(kOrient, r.f1r2);
+}
+// Mismatches within reach of a base, other than at the base itself: the read's own, and events that other molecules
+// share.
+constexpr int kMostShared = kLevels[kLinked] - 1;
+inline uint32_t around_field(int own, int shared) {
+    return field(kPrivate, mismatch_level(own)) | field(kLinked, std::min(kMostShared, shared));
+}
+template <class V>
+auto first_from(const V& v, const uint32_t* range, int q) {
+    return std::lower_bound(v.begin() + range[0], v.begin() + range[1], q,
+                            [](const auto& x, int y) { return x.query < y; });
+}  // of a read's marks or gaps, in order of the read
+inline int count_around(const ReadSet& s, const Read& r, int q, bool shared) {
+    const int reach = mark_reach();
+    int n = 0;
+    for (auto m = first_from(s.marks, r.mark, q - reach); m != s.marks.begin() + r.mark[1] && m->query <= q + reach;
+         ++m)
+        n += m->linked == shared && m->query != q;
+    if (shared)
+        for (auto g = first_from(s.gaps, r.gap, q - reach); g != s.gaps.begin() + r.gap[1] && g->query <= q + reach;
+             ++g)
+            n += g->shared;
+    return n;
+}
+// covariate codes of the bases [from, to) of a read, by query index, as if no mate covered them
+inline void describe(const ReadSet& s, const Read& r, std::vector<uint32_t>& code, int from, int to) {
+    const int n = r.length, reach = mark_reach();
+    from = std::max(0, from);
+    to = std::min(n, to);
+    if (code.size() < static_cast<size_t>(n)) code.resize(static_cast<size_t>(n));
+    const uint8_t* phred = s.phred.data() + r.phred;
+    const std::array<uint32_t, 256>& by_quality = quality_field();
+    uint32_t* w = code.data();
+    for (int q = from; q < to; ++q) w[q] = by_quality[phred[q]] | r.common;
+    const auto lower = [&](int first, int last, int ax,
+                           auto&& level_of) {  // take the lower level of an axis over a stretch
+        for (int q = std::max(from, first); q < std::min(to, last); ++q)
+            w[q] = (w[q] & ~mask(ax)) | std::min(w[q] & mask(ax), field(ax, level_of(q)));
+    };
+    const auto from_end = [&](int q) {
+        return end_level(std::min(q, n - 1 - q));
+    };
+    lower(0, end_reach(), kReadEnd, from_end);
+    lower(n - end_reach(), n, kReadEnd, from_end);
+    if (r.clip_left >= 0) lower(r.clip_left, r.clip_left + clip_reach() + 1, kClip, [](int) { return 0; });
+    if (r.clip_right >= 0) lower(r.clip_right - clip_reach(), r.clip_right + 1, kClip, [](int) { return 0; });
+    // how many mismatches are within reach changes only where one comes into it or leaves it
+    struct Step {
+        int at, own, shared;
+    };
+    std::vector<Step> step;
+    const int most = std::max(reach, near_reach());
+    const auto near = [&](int q, bool shared) {
+        step.push_back({std::max(from, q - reach), !shared, shared});
+        step.push_back({q + reach + 1, -!shared, -shared});
+    };
+    const auto first = first_from(s.marks, r.mark, from - most), last = first_from(s.marks, r.mark, to + most);
+    for (auto m = first; m != last; ++m) {
+        near(m->query, m->linked);
+        if (m->linked) continue;
+        lower(m->query - near_reach(), m->query, kNear, [&](int q) { return near_level(m->query - q); });
+        lower(m->query + 1, m->query + near_reach() + 1, kNear, [&](int q) { return near_level(q - m->query); });
+    }
+    for (auto g = first_from(s.gaps, r.gap, from - most); g != s.gaps.begin() + r.gap[1] && g->query < to + most; ++g)
+        if (g->shared) near(g->query, true);
+    if (!step.empty()) {
+        std::sort(step.begin(), step.end(), [](const Step& a, const Step& b) { return a.at < b.at; });
+        int own = 0, shared = 0;
+        for (size_t i = 0; i < step.size(); ++i) {
+            own += step[i].own;
+            shared += step[i].shared;
+            const int end = std::min(to, i + 1 < step.size() ? step[i + 1].at : to);
+            if (const uint32_t f = around_field(own, shared); f)
+                for (int q = std::max(from, step[i].at); q < end; ++q) w[q] |= f;
+        }
+        for (auto m = first; m != last; ++m)
+            if (m->query >= from && m->query < to) {  // a mismatch does not count itself
+                const int ax = m->linked ? kLinked : kPrivate, all = count_around(s, r, m->query, m->linked);
+                w[m->query] =
+                    (w[m->query] & ~mask(ax)) | field(ax, m->linked ? std::min(kMostShared, all) : mismatch_level(all));
+            }
+    }
+    if (r.any_gap)
+        for (auto g = first_from(s.gaps, r.gap, from - gap_reach() - 1);
+             g != s.gaps.begin() + r.gap[1] && g->query - 1 - gap_reach() < to; ++g)
+            if (g->own)
+                for (int q = std::max(from, g->query - 1 - gap_reach()); q <= std::min(to - 1, g->query + gap_reach());
+                     ++q)
+                    w[q] = (w[q] & ~mask(kIndel)) | field(kIndel, 2);
+}
+// the same for one base
+inline uint32_t describe_base(const ReadSet& s, const Read& r, int q) {
+    uint32_t c = quality_field()[s.phred[r.phred + static_cast<size_t>(q)]] | r.common;
+    const auto set = [&](int ax, int l) {
+        c = (c & ~mask(ax)) | field(ax, l);
+    };
+    set(kReadEnd, end_level(std::min(q, r.length - 1 - q)));
+    if ((r.clip_left >= 0 && q >= r.clip_left && q <= r.clip_left + clip_reach()) ||
+        (r.clip_right >= 0 && q <= r.clip_right && q >= r.clip_right - clip_reach()))
+        set(kClip, 0);
+    // Nearby marks determine three covariates of this observation. Walk
+    // them once, still counting a shared gap but not a mismatch itself.
+    int near = 3, own = 0, shared = 0;
+    const int reach = mark_reach(), m_radius = std::max(reach, near_reach());
+    for (auto m = first_from(s.marks, r.mark, q - m_radius);
+         m != s.marks.begin() + r.mark[1] && m->query <= q + m_radius; ++m) {
+        const int d = std::abs(m->query - q);
+        if (!d) continue;
+        if (!m->linked && d <= near_reach()) near = std::min(near, near_level(d));
+        if (d <= reach) ++(m->linked ? shared : own);
+    }
+    const int g_radius = std::max(reach, gap_reach());
+    for (auto g = first_from(s.gaps, r.gap, q - g_radius);
+         g != s.gaps.begin() + r.gap[1] && g->query <= q + std::max(reach, gap_reach() + 1); ++g) {
+        const int d = g->query - q;
+        if (g->shared && std::abs(d) <= reach) ++shared;
+        if (r.any_gap && g->own && d >= -gap_reach() && d <= gap_reach() + 1) set(kIndel, 2);
+    }
+    c |= around_field(own, shared);
+    set(kNear, near);
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- one
+// base of a fragment, of a molecule
+struct Base {
+    int allele = -1, quality = 0;
+    uint32_t code = 0;
+    const Read* read = nullptr;
+    int32_t query = -1;
+};
+inline bool read_base(const ReadSet& s, const Read* r, int64_t p, Base& o) {
+    if (!r || p < r->start || p >= r->end) return false;
+    o.query = query_index(s, *r, p);
+    if (o.query < 0) return false;
+    o.allele = s.base(*r, o.query);
+    o.quality = s.phred[r->phred + static_cast<size_t>(o.query)];
+    o.read = r;
+    return o.allele >= 0;
+}
+// two mates that agree are one observation: the better reading of each covariate, on the strand of the better one
+inline uint32_t merge_codes(uint32_t better, uint32_t other) {
+    uint32_t c = (better & (mask(kOrient) | mask(kStrand))) | field(kOverlap, 1);
+    for (int ax = 0; ax < kOverlap; ++ax) c |= std::max(better & mask(ax), other & mask(ax));
+    return c;
+}
+// which of two mates to believe at a position both cover: 0 the first, 1 the second, -1 neither
+inline int better_mate(const Base& x, const Base& y) {
+    const int d = x.quality - y.quality;
+    if (x.allele != y.allele && std::abs(d) < 15) return -1;
+    if (d != 0) return d < 0;
+    const auto cycle = [](const Base& b) {
+        return b.read->reverse ? b.read->length - 1 - b.query : b.query;
+    };  // equal qualities: the base read earlier in its cycle
+    return cycle(x) != cycle(y)
+               ? cycle(y) < cycle(x)
+               : static_cast<int>(y.read->reverse ==
+                                  static_cast<bool>((x.query + y.query) &
+                                                    1));  // and then one strand or the other, as the place has it
+}
+// two mates at one position: +1 an observation, 0 they disagree without a clear winner, -1 not covered
+inline int fragment_base(const ReadSet& s, const Read* a, const Read* b, int64_t p, bool full, Base& o) {
+    Base x, y;
+    const bool first = read_base(s, a, p, x), second = read_base(s, b, p, y);
+    if (!first && !second) return -1;
+    const int w = first && second ? better_mate(x, y) : second;
+    if (w < 0) return 0;
+    o = w ? y : x;
+    if (full) o.code = describe_base(s, *o.read, o.query);
+    if (first && second) {
+        o.quality = std::max(x.quality, y.quality);
+        if (full && x.allele == y.allele) {
+            const Base& other = w ? x : y;
+            o.code = merge_codes(o.code, describe_base(s, *other.read, other.query));
+        }
+    }
+    return 1;
+}
+struct Fragment {
+    Read *a, *b;                           // b: the mate, or none
+    uint64_t family, left = 0, right = 0;  // left, right: where sequencing began at its two ends, as in Read; 0 unknown
+    double density = 0;                    // fragments per position around it
+    int64_t start() const { return b ? std::min(a->start, b->start) : a->start; }
+    int64_t end() const { return b ? std::max(a->end, b->end) : a->end; }
+};
+struct Molecules {  // fragments [first[i], first[i + 1]) are one molecule
+    std::vector<Fragment> fragments;
+    std::vector<int32_t> first;
+    size_t size() const { return first.empty() ? 0 : first.size() - 1; }
+};
+inline int64_t density_reach() {
+    return static_cast<int64_t>(512);
+}  // twice the distance between midpoints within which fragments are counted
+inline std::vector<Fragment> fragments_of(ReadSet& s, std::vector<int32_t>* members = nullptr, double c = 0) {
+    std::vector<Fragment> f;
+    auto& r = s.reads;
+    size_t n_fragments = r.empty() ? 0 : 1;
+    for (size_t i = 1; i < r.size(); ++i) n_fragments += r[i - 1].name != r[i].name;
+    f.reserve(n_fragments);
+    for (size_t i = 0; i < r.size();) {
+        size_t j = i + 1;
+        while (j < r.size() && r[j].name == r[i].name) ++j;
+        Fragment x{&r[i], j - i >= 2 ? &r[i + 1] : nullptr, 0};
+        x.family =
+            x.b ? mix(mix(std::min(x.a->five_prime, x.b->five_prime)) + std::max(x.a->five_prime, x.b->five_prime))
+                : mix(mix(x.a->five_prime + 0x9E3779B97F4A7C15ULL) + x.a->mate);
+        const uint64_t p = x.a->five_prime, q = x.b ? x.b->five_prime : x.a->mate_five;
+        if (q) {
+            x.left = std::min(p, q);
+            x.right = std::max(p, q);
+        }
+        if (x.b && x.b->start < x.a->start) std::swap(x.a, x.b);
+        f.push_back(x);
+        i = j;
+    }
+    {
+        std::vector<std::pair<int64_t, size_t>> middle;
+        middle.reserve(f.size());
+        for (size_t i = 0; i < f.size(); ++i) middle.emplace_back(f[i].start() + f[i].end(), i);
+        std::sort(middle.begin(), middle.end());
+        size_t first = 0, last = 0;  // the fragments near the one at hand
+        for (const auto& [m, i] : middle) {
+            while (middle[first].first < m - density_reach()) ++first;
+            while (last < middle.size() && middle[last].first <= m + density_reach()) ++last;
+            f[i].density = static_cast<double>(last - first) / (static_cast<double>(density_reach()) + 1.0);
+        }
+    }
+    struct Key {
+        uint64_t family, content;
+        size_t at;
+    };  // copies in an order that has nothing to do with what they show, but depends on nothing else, neither names nor
+        // the file
+    std::vector<Key> order(f.size());
+    for (size_t i = 0; i < f.size(); ++i) order[i] = {f[i].family, 0, i};
+    std::sort(order.begin(), order.end(), [](const Key& x, const Key& y) { return x.family < y.family; });
+    for (size_t i = 0, j; i < order.size(); i = j) {
+        for (j = i + 1; j < order.size() && order[j].family == order[i].family; ++j) {}
+        if (j - i == 1) continue;
+        for (size_t k = i; k < j; ++k)
+            order[k].content = f[order[k].at].b ? mix(s.content(*f[order[k].at].a) + mix(s.content(*f[order[k].at].b)))
+                                                : s.content(*f[order[k].at].a);
+        std::sort(order.begin() + static_cast<std::ptrdiff_t>(i), order.begin() + static_cast<std::ptrdiff_t>(j),
+                  [](const Key& x, const Key& y) { return x.content < y.content; });
+    }
+    // The transposed families and the order by family are permutations
+    // of these same fragments. Compose them on the small sort keys,
+    // then move each (larger) fragment to its final slot only once.
+    if (members) {
+        members->reserve(f.size() + 1);
+        members->push_back(0);
+        for (size_t i = 0, j; i < f.size(); i = j) {
+            for (j = i + 1; j < f.size() && order[j].family == order[i].family; ++j) {}
+            const size_t n = j - i;
+            const double chance = c * f[order[i].at].density;
+            const double expected = 1.0 + static_cast<double>(n - 1) * chance / (1.0 + chance);
+            const size_t groups = std::clamp<size_t>(static_cast<size_t>(std::llround(expected)), 1, n);
+            size_t to = i;
+            for (size_t g = 0; g < groups; ++g) {
+                for (size_t k = i + g; k < j; k += groups) order[to++].content = order[k].at;
+                members->push_back(static_cast<int32_t>(to));
+            }
+            for (size_t k = i; k < j; ++k) order[k].at = static_cast<size_t>(order[k].content);
+        }
+    }
+    for (size_t i = 0, j, k; i < f.size(); ++i) {
+        if (order[i].at == i) continue;
+        const Fragment x = f[i];
+        for (j = i; (k = order[j].at) != i; j = k) {
+            f[j] = f[k];
+            order[j].at = j;
+        }
+        f[j] = x;
+        order[j].at = j;
+    }
+    return f;
+}
+inline Molecules molecules_of(ReadSet& s, double c) {
+    Molecules m;
+    m.fragments = fragments_of(s, &m.first, c);
+    return m;
+}
+// what a molecule (n fragments, copies of each other) shows at a position; copies vote with their base qualities
+inline bool molecule_base(const ReadSet& s, const Fragment* f, int n, int64_t p, bool full, Base& o) {
+    if (n == 1) return fragment_base(s, f->a, f->b, p, full, o) > 0;
+    Base best[4], x;
+    int sum[4] = {0, 0, 0, 0}, who[4] = {0, 0, 0, 0};
+    for (int i = 0; i < n; ++i)
+        if (fragment_base(s, f[i].a, f[i].b, p, false, x) > 0) {
+            sum[x.allele] += std::max(1, x.quality);
+            if (best[x.allele].allele >= 0 && x.quality <= best[x.allele].quality) continue;
+            best[x.allele] = x;
+            who[x.allele] = i;
+        }
+    int w = 0, next = 0;
+    for (int k = 1; k < 4; ++k)
+        if (sum[k] > sum[w]) w = k;
+    if (!sum[w]) return false;
+    for (int k = 0; k < 4; ++k)
+        if (k != w) next = std::max(next, sum[k]);
+    if (next > 0 && sum[w] - next < 15) return false;
+    o = best[w];
+    return !full || fragment_base(s, f[who[w]].a, f[who[w]].b, p, true, o) > 0;
+}
+// a molecule that spans the position with a deletion and shows no base there: described by the base before
+inline bool lacks_base(const ReadSet& s, const Fragment* f, int n, int64_t p, uint32_t& code) {
+    for (int i = 0; i < n; ++i)
+        for (const Read* r : {f[i].a, f[i].b}) {
+            if (!r || p < r->start || p >= r->end) continue;
+            for (uint32_t k = r->gap[0]; k < r->gap[1]; ++k) {
+                const Gap& g = s.gaps[k];
+                const int64_t from = static_cast<int64_t>(g.key >> 16);
+                if (from > p) break;
+                if ((g.key & 1) || p >= from + static_cast<int64_t>((g.key >> 1) & 32767)) continue;
+                Base x, y;
+                if (read_base(s, f[i].a, p, x) || read_base(s, f[i].b, p, y)) return false;  // the mates disagree
+                code = describe_base(s, *r, std::max(0, g.query - 1));
+                return true;
+            }
+        }
+    return false;
+}
+// A molecule in outline: span(from, to) for every stretch of [lo, hi) that its reads cover, then differs(p) once for
+// every position at which one of them is not the reference.
+struct Outline {
+    std::vector<std::pair<int64_t, int64_t>> covered, lost;
+    std::vector<int64_t> at;
+    template <class S, class D>
+    void operator()(const ReadSet& s, const Fragment* f, int n, int64_t lo, int64_t hi, S&& span, D&& differs) {
+        covered.clear();
+        for (int i = 0; i < n; ++i)
+            for (const Read* r : {f[i].a, f[i].b})
+                if (r && r->start < hi && r->end > lo)
+                    for (uint32_t k = r->block[0]; k < r->block[1]; ++k) {
+                        const int64_t from = std::max(lo, r->start + s.blocks[k].ref),
+                                      to = std::min(hi, r->start + s.blocks[k].ref + s.blocks[k].length);
+                        if (from < to) covered.emplace_back(from, to);
+                    }
+        if (covered.size() > 1) std::sort(covered.begin(), covered.end());
+        for (size_t i = 0; i < covered.size();) {
+            int64_t to = covered[i].second;
+            size_t j = i + 1;
+            for (; j < covered.size() && covered[j].first <= to; ++j) to = std::max(to, covered[j].second);
+            span(covered[i].first, to);
+            i = j;
+        }
+        differences(s, f, n, lo, hi, differs);
+    }
+    // gone(from, to) for every stretch of [lo, hi) that a read spans with a deletion and none of them shows
+    template <class G>
+    void deletions(const ReadSet& s, const Fragment* f, int n, int64_t lo, int64_t hi, G&& gone) {
+        lost.clear();
+        for (int i = 0; i < n; ++i)
+            for (const Read* r : {f[i].a, f[i].b})
+                if (r && r->start < hi && r->end > lo)
+                    for (uint32_t k = r->gap[0]; k < r->gap[1]; ++k) {
+                        const uint64_t key = s.gaps[k].key;
+                        if (key & 1) continue;
+                        const int64_t p = static_cast<int64_t>(key >> 16), from = std::max(lo, p),
+                                      to = std::min(hi, p + static_cast<int64_t>((key >> 1) & 32767));
+                        if (from < to) lost.emplace_back(from, to);
+                    }
+        if (lost.empty()) return;
+        std::sort(lost.begin(), lost.end());
+        covered.clear();
+        for (int i = 0; i < n; ++i)
+            for (const Read* r : {f[i].a, f[i].b})
+                if (r && r->start < hi && r->end > lo)
+                    for (uint32_t k = r->block[0]; k < r->block[1]; ++k) {
+                        const int64_t from = r->start + s.blocks[k].ref, to = from + s.blocks[k].length;
+                        if (to > lost.front().first && from < hi) covered.emplace_back(from, to);
+                    }
+        std::sort(covered.begin(), covered.end());
+        int64_t done = lo;
+        for (const auto& x : lost) {
+            int64_t at_ = std::max(done, x.first);
+            for (const auto& c : covered) {
+                if (c.second <= at_) continue;
+                if (c.first >= x.second) break;
+                if (c.first > at_) gone(at_, c.first);
+                at_ = c.second;
+            }
+            if (at_ < x.second) gone(at_, x.second);
+            done = std::max(done, x.second);
+        }
+    }
+    template <class D>
+    void differences(const ReadSet& s, const Fragment* f, int n, int64_t lo, int64_t hi, D&& differs) {
+        at.clear();
+        for (int i = 0; i < n; ++i)
+            for (const Read* r : {f[i].a, f[i].b})
+                if (r && r->start < hi && r->end > lo)
+                    for (uint32_t k = r->diff[0]; k < r->diff[1]; ++k) {
+                        const int64_t p = r->start + s.diffs[k].ref;
+                        if (p >= lo && p < hi) at.push_back(p);
+                    }
+        if (at.size() > 1) {
+            std::sort(at.begin(), at.end());
+            at.erase(std::unique(at.begin(), at.end()), at.end());
+        }
+        for (const int64_t p : at) differs(p);
+    }
+};
+using Count = std::array<uint32_t, 5>;  // molecules by allele, and those that lack the base
+using Counts = std::vector<Count>;      // per position
+inline uint32_t total(const Count& c) {
+    return c[0] + c[1] + c[2] + c[3] + c[4];
+}
+struct Counter {  // counts molecules over [lo, lo + n): the reference by stretches, everything else one by one
+    std::vector<int32_t> step, gap;
+    Outline outline;
+    void begin(size_t n) {
+        step.assign(n + 1, 0);
+        gap.assign(n + 1, 0);
+    }
+    void add(const ReadSet& s, const Fragment* f, int n, int64_t lo, int64_t hi, const Reference& ref, Counts& out,
+             int sign = 1) {
+        outline(
+            s, f, n, lo, hi,
+            [&](int64_t from, int64_t to) {
+                step[static_cast<size_t>(from - lo)] += sign;
+                step[static_cast<size_t>(to - lo)] -= sign;
+            },
+            [&](int64_t p) {
+                Base o;
+                const int seen = molecule_base(s, f, n, p, false, o) ? o.allele : -1, rb = ref.at(p);
+                if (seen == rb || rb < 0) return;
+                auto& c = out[static_cast<size_t>(p - lo)];
+                c[static_cast<size_t>(rb)] -=
+                    static_cast<uint32_t>(sign);  // the stretch counted it as reference; wraps around until end()
+                if (seen >= 0) c[static_cast<size_t>(seen)] += static_cast<uint32_t>(sign);
+            });
+        outline.deletions(s, f, n, lo, hi, [&](int64_t from, int64_t to) {
+            gap[static_cast<size_t>(from - lo)] += sign;
+            gap[static_cast<size_t>(to - lo)] -= sign;
+        });
+    }
+    struct Shown {
+        std::vector<int32_t> other;
+        double molecules = 0;
+    };  // where something else than the reference is seen; molecules, summed over positions
+    void end(int64_t lo, const Reference& ref, Counts& out, Shown* shown = nullptr,
+             bool again = false) {  // adds the stretches; again: after more add()
+        int32_t depth = 0, without = 0;
+        uint64_t all = 0;
+        if (shown) shown->other.clear();
+        for (size_t i = 0; i + 1 < step.size(); ++i) {
+            depth += step[i];
+            without += gap[i];
+            step[i] = gap[i] = 0;
+            if (!depth && !without && !again) continue;  // no molecule covers it
+            const int rb = ref.at(lo + static_cast<int64_t>(i));
+            if (rb < 0) continue;
+            auto& c = out[i];
+            c[static_cast<size_t>(rb)] += static_cast<uint32_t>(depth);
+            c[4] += static_cast<uint32_t>(without);
+            if (!shown) continue;
+            const uint32_t d = total(c);
+            all += d;
+            if (d != c[static_cast<size_t>(rb)] + c[4]) shown->other.push_back(static_cast<int32_t>(i));
+        }
+        step.back() = gap.back() = 0;
+        if (shown) shown->molecules = static_cast<double>(all);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------- the
+// duplicate law
+struct DuplicateLaw {
+    double c = 1;
+    double pairs = 0, expected = 0, observed = 0;  // same-coordinate pairs at heterozygous sites; discordant ones:
+                                                   // expected if all were independent, observed
+    double same_coordinates = 0,
+           coincidences = 0;  // all same-coordinate pairs examined; share of coincidences among them as the other
+                              // library, or pairs a little further apart, see it
+    double one_library = 0;   // how far the two files look like shares of one library: 0 not at all, 1 fully
+    double copies = 1;        // share of same-coordinate pairs taken to be copies of one molecule
+};
+// how often a molecule shows a given wrong base, from alleles that few molecules of a position show
+struct Wrong {
+    double seen = 0, all = 0;
+    double rate() const { return (seen + 1) / (all + 1e3) / 3; }
+    Wrong& operator+=(const Wrong& o) {
+        seen += o.seen;
+        all += o.all;
+        return *this;
+    }
+};
+inline Wrong wrong_bases(const Counts& c, int64_t origin, const Reference& ref) {
+    Wrong o;
+    for (size_t i = 0; i < c.size(); ++i) {
+        const int rb = ref.at(origin + static_cast<int64_t>(i));
+        const uint32_t d = total(c[i]);
+        if (rb < 0 || !d) continue;
+        o.all += d;
+        if (c[i][static_cast<size_t>(rb)] < d)
+            for (int a = 0; a < 4; ++a)
+                if (a != rb && c[i][static_cast<size_t>(a)] < lone_share() * d) o.seen += c[i][static_cast<size_t>(a)];
+    }
+    return o;
+}
+struct HetSite {
+    int64_t pos;
+    int alt;
+};
+inline std::vector<HetSite> het_sites(
+    const Counts& c, int64_t origin, const Reference& ref, int64_t lo, int64_t hi,
+    double error) {  // the normal shows two alleles, both its own, and next to nothing else
+    std::vector<HetSite> h;
+    for (int64_t p = lo; p < hi; ++p) {
+        const auto& x = c[static_cast<size_t>(p - origin)];
+        const int rb = ref.at(p);
+        const uint32_t d = total(x);
+        if (rb < 0) continue;
+        const uint32_t reference = x[static_cast<size_t>(rb)];
+        int a = rb ? 0 : 1;
+        for (int k = 0; k < 4; ++k)
+            if (k != rb && x[static_cast<size_t>(k)] > x[static_cast<size_t>(a)]) a = k;
+        if (looks_inherited(x[static_cast<size_t>(a)], d, error) && looks_inherited(reference, d, error) &&
+            (x[static_cast<size_t>(a)] + reference) * 20u >= d * 19u)
+            h.push_back({p, a});
+    }
+    return h;
+}
+constexpr int kDensityBins = 96;
+inline int density_bin(double x) {
+    return std::clamp(static_cast<int>(std::lround(4 * std::log2(std::max(1e-6, x)) + 48)), 0, kDensityBins - 1);
+}
+inline double bin_density(int b) {
+    return std::exp2((b - 48) / 4.0);
+}
+struct PairCounts {  // pairs of fragments of one library with identical ends, or with ends shifted by one base
+    std::array<double, kDensityBins> expected{}, discordant{}, all{};
+    double pairs = 0, coincident = 0, further = 0;  // further: pairs whose ends are shifted by two to four bases
+    double alike[2] = {0, 0},
+           comparable[2] = {0, 0};  // mismatches of a fragment that all others with the same coordinates repeat, beyond
+                                    // chance, of how many: [0] in this library, [1] in the other
+    PairCounts& operator+=(const PairCounts& o) {
+        for (size_t b = 0; b < kDensityBins; ++b) {
+            expected[b] += o.expected[b];
+            discordant[b] += o.discordant[b];
+            all[b] += o.all[b];
+        }
+        pairs += o.pairs;
+        coincident += o.coincident;
+        further += o.further;
+        for (int i = 0; i < 2; ++i) {
+            alike[i] += o.alike[i];
+            comparable[i] += o.comparable[i];
+        }
+        return *this;
+    }
+};
+enum Ends {
+    kSameEnds,
+    kShiftedEnds,
+    kEnds
+};  // of two fragments: identical; shifted by one base at one end or at both, as when a copy was trimmed or filled in
+    // differently
+struct Family {  // fragments [first, last) with identical ends, and what they show at heterozygous sites, [from, to)
+    uint64_t left, right;
+    size_t first, last;
+    double density;
+    int library;
+    size_t from = 0, to = 0;
+    double size() const { return static_cast<double>(last - first); }
+};
+inline std::vector<Family> families_of(const std::vector<Fragment>& f, int library) {
+    std::vector<Family> g;
+    for (size_t i = 0; i < f.size();) {
+        size_t j = i + 1;
+        while (j < f.size() && f[j].family == f[i].family) ++j;
+        g.push_back({f[i].left, f[i].right, i, j, f[i].density, library});
+        i = j;
+    }
+    return g;
+}
+constexpr uint64_t kFurther = 4;
+template <class T>
+int shift(const T& a, const T& b) {  // of the ends, in bases; -1: more than kFurther, or not comparable
+    if (!a.left || !b.left) return -1;
+    const uint64_t l = a.left > b.left ? a.left - b.left : b.left - a.left,
+                   r = a.right > b.right ? a.right - b.right : b.right - a.right, m = std::max(l, r);
+    return ((l | r) & 1) || m > 2 * kFurther ? -1 : static_cast<int>(m / 2);
+}
+template <class T>
+bool by_ends(const T& a, const T& b) {
+    return a.left != b.left ? a.left < b.left : a.right < b.right;
+}
+// pairs of fragments at heterozygous sites: copies of one molecule agree, two molecules disagree half of the time
+inline void count_pairs(const ReadSet& s, const std::vector<Fragment>& f, const std::vector<HetSite>& het,
+                        const Reference& ref, PairCounts* out) {
+    struct Seen {
+        size_t site;
+        double reference, alternative;
+    };
+    struct Pair {
+        int ends;
+        size_t site;
+        int bin;
+        double discordant, all;
+    };
+    std::vector<Seen> seen;
+    std::vector<Pair> pairs;
+    std::vector<std::array<double, 2>> depth(het.size(), {0, 0}), now(het.size(), {0, 0});
+    std::vector<size_t> touched;
+    std::vector<Family> family = families_of(f, 0);
+    for (Family& g : family) {
+        touched.clear();
+        for (size_t q = g.first; q < g.last; ++q) {
+            auto it = std::lower_bound(het.begin(), het.end(), f[q].start(),
+                                       [](const HetSite& h, int64_t p) { return h.pos < p; });
+            for (; it != het.end() && it->pos < f[q].end(); ++it) {
+                Base o;
+                if (fragment_base(s, f[q].a, f[q].b, it->pos, false, o) != 1 || o.quality < 20) continue;
+                const int w = o.allele == ref.at(it->pos) ? 0 : o.allele == it->alt ? 1 : -1;
+                if (w < 0) continue;
+                const size_t h = static_cast<size_t>(it - het.begin());
+                if (now[h][0] + now[h][1] == 0) touched.push_back(h);
+                ++now[h][static_cast<size_t>(w)];
+            }
+        }
+        std::sort(touched.begin(), touched.end());
+        g.from = seen.size();
+        for (size_t h : touched) {
+            const double r = now[h][0], a = now[h][1], m = r + a;
+            depth[h][0] += r;
+            depth[h][1] += a;
+            if (m > 1) pairs.push_back({kSameEnds, h, density_bin(g.density), r * a, m * (m - 1) / 2});
+            seen.push_back({h, r, a});
+            now[h] = {0, 0};
+        }
+        g.to = seen.size();
+    }
+    std::sort(family.begin(), family.end(), by_ends<Family>);
+    for (size_t x = 0; x < family.size(); ++x)
+        for (size_t y = x + 1; y < family.size() && family[x].left && family[y].left - family[x].left <= 2; ++y) {
+            if (shift(family[x], family[y]) != 1) continue;
+            for (size_t a = family[x].from, b = family[y].from; a < family[x].to && b < family[y].to;) {
+                const Seen &p = seen[a], &q = seen[b];
+                if (p.site == q.site)
+                    pairs.push_back({kShiftedEnds, p.site, density_bin(family[x].density),
+                                     p.reference * q.alternative + p.alternative * q.reference,
+                                     (p.reference + p.alternative) * (q.reference + q.alternative)});
+                a += p.site <= q.site;
+                b += q.site <= p.site;
+            }
+        }
+    for (const auto& p : pairs) {
+        const double m = depth[p.site][0] + depth[p.site][1];
+        if (m < 2) continue;
+        const double x = depth[p.site][1] / m;
+        PairCounts& o = out[p.ends];
+        o.expected[static_cast<size_t>(p.bin)] +=
+            2 * x * (1 - x) * m / (m - 1) * p.all;  // two molecules drawn at random
+        o.discordant[static_cast<size_t>(p.bin)] += p.discordant;
+        o.pairs += p.all;
+    }
+}
+// pairs of fragments with shifted ends in each library, and how many of them coincidence explains: as many as such
+// pairs across the libraries, or as slightly larger shifts suggest
+inline void count_shifted(const std::vector<Fragment>* f, PairCounts (*out)[kEnds]) {
+    std::vector<Family> family = families_of(f[0], 0), more = families_of(f[1], 1);
+    family.insert(family.end(), more.begin(), more.end());
+    std::sort(family.begin(), family.end(), [](const Family& a, const Family& b) {
+        return by_ends(a, b) || (!by_ends(b, a) && a.library < b.library);
+    });
+    for (size_t x = 0; x < family.size(); ++x)
+        for (size_t y = x + 1; y < family.size() && family[x].left && family[y].left - family[x].left <= 2 * kFurther; ++y) {
+            const Family &a = family[x], &b = family[y];
+            const int d = shift(a, b);
+            if (d < 1) continue;
+            const double n = a.size() * b.size();
+            if (a.library != b.library) {
+                if (d == 1)
+                    for (const Family* g : {&a, &b})
+                        out[g->library][kShiftedEnds].coincident += n * g->density / (2 * (g == &a ? b : a).density);
+            } else if (d == 1)
+                out[a.library][kShiftedEnds].all[static_cast<size_t>(density_bin(a.density))] += n;
+            else
+                for (int e = 0; e < kEnds; ++e) out[a.library][e].further += n;
+        }
+}
+// Same-coordinate pairs of each library, and how many of them coincidence explains. Molecules of different libraries
+// meet by coincidence only, so the other library counts coincidences, unless the two files are shares of one library:
+// copies then sit in both, and repeat each other's mismatches across the files as they do within one.
+inline void compare_libraries(const ReadSet* s, const std::vector<Fragment>* f, const Counts* c, const Reference& ref,
+                              int64_t lo, int64_t hi, PairCounts (*out)[kEnds]) {
+    struct Mismatch {
+        int64_t at;  // position * 4 + allele
+        int library;
+        bool clear;  // base quality 30 or more
+    };
+    std::vector<Mismatch> seen;
+    Outline outline;
+    size_t i[2] = {0, 0}, j[2];
+    while (i[0] < f[0].size() || i[1] < f[1].size()) {
+        const bool first = i[1] >= f[1].size() || (i[0] < f[0].size() && f[0][i[0]].family < f[1][i[1]].family);
+        const uint64_t family = first ? f[0][i[0]].family : f[1][i[1]].family;
+        double size[2], density[2] = {0, 0};
+        for (int w = 0; w < 2; ++w) {
+            j[w] = i[w];
+            while (j[w] < f[w].size() && f[w][j[w]].family == family) ++j[w];
+            size[w] = static_cast<double>(j[w] - i[w]);
+            if (size[w] > 0) density[w] = f[w][i[w]].density;
+            if (size[w] > 1)
+                out[w][kSameEnds].all[static_cast<size_t>(density_bin(density[w]))] += size[w] * (size[w] - 1) / 2;
+        }
+        if (size[0] > 0 && size[1] > 0)
+            for (int w = 0; w < 2; ++w)
+                out[w][kSameEnds].coincident += size[0] * size[1] * density[w] / (2 * density[1 - w]);
+        if (size[0] + size[1] > 1) {
+            seen.clear();
+            for (int w = 0; w < 2; ++w)
+                for (size_t q = i[w]; q < j[w]; ++q) {
+                    outline.differences(s[w], &f[w][q], 1, lo, hi, [&](int64_t p) {
+                        Base b;
+                        if (ref.at(p) >= 0 && fragment_base(s[w], f[w][q].a, f[w][q].b, p, false, b) > 0 &&
+                            b.allele != ref.at(p))
+                            seen.push_back({p * 4 + b.allele, w, b.quality >= 30});
+                    });
+                }
+            std::sort(seen.begin(), seen.end(), [](const Mismatch& a, const Mismatch& b) { return a.at < b.at; });
+            for (size_t a = 0; a < seen.size();) {
+                double k[2] = {0, 0}, clear[2] = {0, 0}, chance[2];
+                size_t b = a;
+                for (; b < seen.size() && seen[b].at == seen[a].at; ++b) {
+                    ++k[seen[b].library];
+                    clear[seen[b].library] += seen[b].clear;
+                }
+                const size_t p = static_cast<size_t>(seen[a].at / 4 - lo), allele = static_cast<size_t>(seen[a].at & 3);
+                a = b;
+                bool known = true;
+                for (int w = 0; w < 2; ++w) {  // how often fragments at other coordinates show the allele
+                    const double rest = total(c[w][p]) - size[w];
+                    known = known && rest >= 5;
+                    chance[w] = std::clamp((c[w][p][allele] - k[w]) / std::max(1.0, rest), 0.0, 1.0);
+                }
+                if (!known) continue;
+                for (int w = 0; w < 2; ++w)
+                    for (int other = 0; other < 2; ++other) {
+                        const int v = other ? 1 - w : w;
+                        const double partners = size[v] - !other;
+                        if (clear[w] <= 0 || partners <= 0) continue;
+                        const double by_chance = std::pow(chance[v], partners);
+                        out[w][kSameEnds].alike[other] +=
+                            clear[w] *
+                            ((k[v] - !other >= partners) -
+                             by_chance);  // copies repeat it without exception; places where reads often err do not
+                        out[w][kSameEnds].comparable[other] += clear[w] * (1 - by_chance);
+                    }
+            }
+        }
+        i[0] = j[0];
+        i[1] = j[1];
+    }
+}
+// How far the two files are shares of one library: copies then repeat a mismatch across the files as often as within
+// one.
+inline double one_library(const PairCounts& t, const PairCounts& n) {
+    const double repeats = std::max(0.0, t.alike[0] + n.alike[0]), across = std::max(0.0, t.alike[1] + n.alike[1]);
+    const double here = repeats / std::max(1.0, t.comparable[0] + n.comparable[0]),
+                 there = across / std::max(1.0, t.comparable[1] + n.comparable[1]);
+    return here > 0
+               ? repeats / (repeats + 10) * std::min(1.0, there / here)
+               : 0.0;  // without repeats inside a library there are no copies to share; ten of them settle it half way
+}
+// Discordant pairs ~ Poisson(expected * c x / (1 + c x)) at density x, with a broad prior on log c centred where the
+// share of coincidences is put by the other library or by pairs a little further apart, whichever sees more: the first
+// sees none in shares of one library, the second few where primers fix the ends.
+inline DuplicateLaw fit_duplicate_law(const PairCounts& n, double shared, int ends) {
+    DuplicateLaw d;
+    d.pairs = n.pairs;
+    for (size_t b = 0; b < kDensityBins; ++b) {
+        d.expected += n.expected[b];
+        d.observed += n.discordant[b];
+        d.same_coordinates += n.all[b];
+    }
+    d.one_library = shared;
+    const double cells =
+        2 * kFurther * (kFurther + 1) -
+        4;  // different shifts among the pairs further apart: 2 x 4 x 5 - 4 = 36; four of one base; half a one of none
+    const double chance =
+        std::max((1 - d.one_library) * n.coincident, n.further / cells * (ends == kSameEnds ? .5 : 4.0));
+    d.coincidences = (std::min(chance, d.same_coordinates) + .5) / (d.same_coordinates + 1);
+    const auto share = [&](double lc) {  // of coincidences among the same-coordinate pairs
+        double s = 0;
+        for (int b = 0; b < kDensityBins; ++b) {
+            const double x = std::exp(lc) * bin_density(b);
+            s += n.all[static_cast<size_t>(b)] * x / (1 + x);
+        }
+        return s / std::max(1.0, d.same_coordinates);
+    };
+    double lo = std::log(1e-8), hi = std::log(1e8);
+    if (d.same_coordinates > 0)
+        for (int i = 0; i < 60; ++i) (share(.5 * (lo + hi)) < d.coincidences ? lo : hi) = .5 * (lo + hi);
+    const double centre = .5 * (lo + hi);
+    const double l = golden_max(
+        [&](double lc) {
+            double q = .5 * (lc - centre) - std::log1p(std::exp(lc - centre));
+            for (int b = 0; b < kDensityBins; ++b) {
+                const double e = n.expected[static_cast<size_t>(b)];
+                if (e <= 0) continue;
+                const double x = std::exp(lc) * bin_density(b), p = x / (1 + x);
+                q += n.discordant[static_cast<size_t>(b)] * std::log(p) - e * p;
+            }
+            return q;
+        },
+        std::log(1e-8), std::log(1e8), 60);
+    d.c = std::exp(l);
+    d.copies = 1 - share(l);
+    return d;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- what
+// surrounds a site
+constexpr int64_t kStretch = 1024;  // what surrounds a site is worked out by the kilobase, where it is asked for
+// repeat class 0-3 of the positions [lo, hi) of the reference: homopolymers from 5, 7 and 12 bases, tandem repeats of
+// 2-6 bases from 8, 12 and 18 bases; one base of margin
+inline void repeat_classes(const Reference& reference, int64_t lo, int64_t hi, uint8_t* out) {
+    constexpr int64_t kFarEnough = 64;  // a repeat that reaches so far is of the highest class, however long it is
+    const int64_t from = std::max<int64_t>(0, lo - kFarEnough),
+                  n = std::min(static_cast<int64_t>(reference.code.size()), hi + kFarEnough) - from;
+    std::array<uint8_t, kStretch + 2 * kFarEnough> t{};
+    const auto raise = [&](int64_t a, int64_t b, int v) {
+        for (int64_t i = a; i < b; ++i)
+            t[static_cast<size_t>(i)] = static_cast<uint8_t>(std::max<int>(t[static_cast<size_t>(i)], v));
+    };
+    const char* s = reference.text.data() + from;
+    periodic_intervals(s, n, 1, 5, [&](int64_t a, int64_t b) {
+        if (s[a] != 'N') raise(a, b, b - a >= 12 ? 3 : b - a >= 7 ? 2 : 1);
+    });
+    for (int k = 2; k <= 6; ++k) {
+        periodic_intervals(s, n, k, std::max(3 * k, 8), [&](int64_t a, int64_t b) {
+            raise(a, b, b - a >= 18 ? 3 : b - a >= 12 ? 2 : 1);
+        });
+    }
+    for (int64_t i = lo - from; i < hi - from; ++i) {
+        const auto at = [&](int64_t x) {
+            return t[static_cast<size_t>(std::clamp<int64_t>(x, 0, n - 1))];
+        };
+        *out++ = std::max({at(i - 1), at(i), at(i + 1)});
+    }
+}
+constexpr int kHaplotype = 24;
+inline int copy_reach() {
+    return std::min(1200, static_cast<int>(600));
+}  // bases on either side taken from the reads that carry the allele; distance searched for a copy
+// does the sequence with the alternative base already exist nearby, on either strand (hairpins, template switches,
+// paralogous copies)? 1: 11 bases of it, 2: 16 bases
+inline int copy_mark(
+    const int8_t* window, int64_t n,
+    const int8_t* haplotype) {  // base codes; the haplotype has kHaplotype bases on either side of the site
+    int best = 0;
+    for (const int k : {11, 16}) {
+        std::array<uint64_t, 4096> table{};  // the window's words, open addressing; 0 empty
+        const auto find = [&](uint64_t word) -> uint64_t& {
+            size_t i = static_cast<size_t>(mix(word + 1)) & 4095;
+            while (table[i] && table[i] != word + 1) i = (i + 1) & 4095;
+            return table[i];
+        };
+        const uint64_t all = (static_cast<uint64_t>(1) << (2 * k)) - 1;
+        uint64_t word = 0;
+        int length = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            length = window[i] < 0 ? 0 : length + 1;
+            word = (word << 2 | static_cast<uint64_t>(window[i] & 3)) & all;
+            if (length >= k) find(word) = word + 1;
+        }
+        bool hit = false;
+        for (int a = kHaplotype - k + 1; a <= kHaplotype && !hit; ++a) {
+            uint64_t forward = 0, reverse = 0;
+            bool known = true;
+            for (int i = 0; i < k; ++i) {
+                const int8_t b = haplotype[a + i];
+                known = known && b >= 0;
+                forward = forward << 2 | static_cast<uint64_t>(b & 3);
+                reverse |= static_cast<uint64_t>(3 - (b & 3)) << (2 * i);
+            }
+            hit = known && (find(forward) || find(reverse));
+        }
+        if (!hit) break;
+        best = k == 11 ? 1 : 2;
+    }
+    return best;
+}
+// smallest count that independent mistakes, lambda expected, reach less than once in so many trials
+inline uint32_t chance_limit(double lambda, double trials, uint32_t depth) {
+    double q = std::exp(-lambda), cdf = q;
+    uint32_t j = 0;
+    while ((1 - cdf) * trials >= 1 && j < depth + 2) {
+        ++j;
+        q *= lambda / j;
+        cdf += q;
+    }
+    return std::max<uint32_t>(2, j + 1);
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// tallies of one thread
+struct CodeTable {                                           // molecules by covariate code
+    using Matches = std::array<std::array<uint32_t, 4>, 8>;  // [base quality][base]: the eight qualities of a code lie
+                                                             // next to each other; of a sample of the molecules
+    std::vector<int32_t> slot = std::vector<int32_t>(static_cast<size_t>(1) << (kCodeBits - 3), -1);
+    std::vector<uint32_t> code;                     // without the base quality
+    std::deque<Matches> matches;                    // addresses stay valid
+    std::unordered_map<uint32_t, uint64_t> errors;  // code * 12 + substitution
+    Matches& at(uint32_t c) {
+        int32_t& i = slot[c >> 3];
+        if (i < 0) {
+            i = static_cast<int32_t>(code.size());
+            code.push_back(c >> 3);
+            matches.push_back({});
+        }
+        return matches[static_cast<size_t>(i)];
+    }
+};
+constexpr size_t kPlain =
+    2 * 4 * 256 * 8;  // [second read][reference base in reading direction][two bases on either side][base quality]
+struct Totals {       // integers: the order of addition does not matter
+    CodeTable codes[2];
+    std::vector<uint64_t> bases[2], errors[2], plain[2], depth, cell, copy;
+    uint64_t matching[2][2] = {{0, 0},
+                               {0, 0}};  // all bases that match the reference: [library][at an A or T, at a C or G]
+    uint64_t callable = 0, molecules[2] = {0, 0}, joined[2] = {0, 0},
+             bases_over[2] = {0, 0};  // joined: copies recognised by an allele they share; bases_over: positions from
+                                      // end to end, summed over molecules
+    uint64_t covered[2] = {0, 0},
+             shared[2][kDistances] = {};  // positions that molecules cover, and those for which the same molecule
+                                          // covers the one so many bases further on
+    Totals() : depth(kDepthBins * kDepthBins, 0), cell(kLocusCells, 0), copy(12, 0) {
+        for (int w = 0; w < 2; ++w) {
+            bases[w].assign(24 * kContexts * 8, 0);
+            errors[w].assign(24 * kContexts * 8, 0);
+            plain[w].assign(kPlain, 0);
+        }
+    }
+};
+inline size_t context_cell(bool second, bool rev, int r, int a, int c, int quality) {
+    return (static_cast<size_t>(second * 12 + (rev ? substitution(3 - r, 3 - a) : substitution(r, a))) * kContexts +
+            static_cast<size_t>(c)) *
+               8 +
+           static_cast<size_t>(quality);
+}
+struct WindowEvidence {
+    std::vector<Site> sites;
+    GroupBytes groups;
+    std::map<int64_t, uint32_t> place;  // callable positions by stretch of the genome
+    std::vector<Probe> probe;
+    double het_excess[2][kAxes][2] = {};
+};
+constexpr size_t kWindowBases = 2000000;  // bases of one library held at a time
+constexpr int64_t kIndexCell = 16384,
+                  kShortest = 500;    // cell of the alignment index; no window is cut shorter than kShortest
+constexpr int64_t kPileUp = 1 << 25;  // compressed bytes above which a stretch is shared out between threads
+inline double trials() {
+    return 100000;
+}  // chance may make one shared event in so many positions
+constexpr int64_t kMargin = 1200,
+                  kReach = 500;  // reference fetched around a window; reads are examined this far outside it
+
+// ----------------------------------------------------------------------------------------------------------------
+// evidence of one window
+class Window {
+  public:
+    Window(const Interval& region, const Reference& reference, ReadSet* library, const double (*duplicates)[kEnds],
+           const uint64_t* molecules_per_sample, const Evidence& libraries, int64_t sampling, Totals& totals,
+           WindowEvidence& evidence)
+        : iv(region),
+          ref(reference),
+          sets(library),
+          law(duplicates),
+          every(molecules_per_sample),
+          needed(libraries.need),
+          believed(libraries.believed),
+          error(libraries.error),
+          stride(sampling),
+          tot(totals),
+          out(evidence),
+          s0(std::max(ref.start, iv.start - kReach)),
+          e0(std::min(ref.end(), iv.end + kReach)),
+          wide(static_cast<size_t>(e0 - s0)),
+          length(static_cast<size_t>(iv.end - iv.start)) {
+        for (int w = 0; w < 2; ++w) mol[w] = molecules_of(sets[w], law[w][kSameEnds]);
+    }
+    void examine() {
+        count();
+        classify();
+        contexts();
+        tally();
+        het_unevenness();
+        candidates();
+        lone_errors();
+        for (auto& list : miss) std::vector<Miss>().swap(list);
+        probe();
+        collect();
+    }
+
+  private:
+    const Interval& iv;
+    const Reference& ref;
+    ReadSet* sets;
+    const double (*law)[kEnds];  // the constant c of the duplicate law, by library, for identical and for shifted ends
+    static constexpr int64_t kDrawn = 64;
+    const uint64_t* every;  // matching bases are tallied in one piece of kDrawn bases of the genome in so many, by
+                            // library: short ones, for many of them tell the rates better than a few long ones
+    const std::array<std::array<uint8_t, kDepthBins>, 2>& needed;  // see Evidence
+    const std::array<int, 2>& believed;
+    const std::array<double, 2>& error;
+    const int64_t stride;
+    Totals& tot;
+    WindowEvidence& out;
+    const int64_t s0, e0;
+    const size_t wide, length;
+    Molecules mol[2];
+    Counts counts[2], good[2];  // molecules by allele, from s0; credible mismatches, from iv.start
+    Counter::Shown shown[2];
+    std::vector<int32_t> gap_cover;  // reads with a gap within 10 bases
+    std::vector<int8_t> germline;    // alternative allele the normal carries, -1 none
+    std::vector<uint8_t> shared;     // [position][allele]: more molecules than independent mistakes explain
+    std::vector<uint8_t> repeat, flag, repeat_known,
+        context_known;                   // flag: next to a run of another base; *_known: by stretch
+    std::vector<int16_t> plain_context;  // [position][reverse]
+    struct RunContext {
+        int8_t allele;
+        int16_t context[2];
+    };  // a base whose run lies next to the position, and the context it makes on either strand
+    std::vector<RunContext> run_context;  // two per position with flag 1
+    std::vector<int32_t> run_at;
+    std::vector<int32_t> poorly_mapped;
+    bool any_poor = false;
+    Counter counter;
+    Outline outline;
+    std::vector<uint32_t> code_of[2];                   // covariate codes of the two mates at hand
+    std::vector<std::pair<int64_t, int64_t>> drawn[2];  // stretches where matching bases are tallied, by library
+    struct Miss {
+        int32_t at;
+        uint8_t allele;
+        uint32_t code;
+    };
+    std::vector<Miss> miss[2];
+    std::vector<HetSite> hets;
+    using Levels = std::array<uint32_t, kAxes * kMaxLevels * 2>;
+    std::vector<Levels> het_levels[2];
+    struct Draft {
+        Site site;
+        std::vector<uint32_t> alt[2], ref[2];
+        std::vector<std::array<uint32_t, 4>> vote;
+    };
+    std::vector<Draft> draft;
+    std::vector<uint8_t> chosen;  // candidate alleles of a position, a bit each
+    std::vector<int64_t> probes;  // positions drawn whatever they show
+
+    size_t at(int64_t p) const { return static_cast<size_t>(p - s0); }
+    size_t in(int64_t p) const { return static_cast<size_t>(p - iv.start); }
+    template <class F>
+    void each_molecule(int w, F&& fn) {
+        for (size_t m = 0; m < mol[w].size(); ++m)
+            fn(&mol[w].fragments[static_cast<size_t>(mol[w].first[m])], mol[w].first[m + 1] - mol[w].first[m]);
+    }
+
+    void count() {
+        gap_cover.assign(wide + 1, 0);
+        for (int w = 0; w < 2; ++w) {
+            counts[w].assign(wide, Count{});
+            counter.begin(wide);
+            each_molecule(w, [&](const Fragment* f, int n) { counter.add(sets[w], f, n, s0, e0, ref, counts[w]); });
+            counter.end(s0, ref, counts[w], &shown[w]);
+            for (const Gap& g : sets[w].gaps) {
+                const int64_t p = static_cast<int64_t>(g.key >> 16),
+                              len = g.key & 1 ? 0 : static_cast<int64_t>((g.key >> 1) & 32767);
+                const int64_t a = std::clamp<int64_t>(p - gap_reach(), s0, e0),
+                              b = std::clamp<int64_t>(p + len + gap_reach(), s0, e0);
+                if (b > a) {
+                    ++gap_cover[at(a)];
+                    --gap_cover[at(b)];
+                }
+            }
+        }
+        for (size_t i = 1; i <= wide; ++i) gap_cover[i] += gap_cover[i - 1];
+    }
+
+    // mismatches and gaps of each read: germline ones are none, those on more molecules than chance allows are shared
+    // events, the rest are the read's own
+    void classify() {
+        germline.assign(wide, -1);
+        shared.assign(wide * 4, 0);
+        for (const int32_t i : shown[1].other) {
+            const auto& c = counts[1][static_cast<size_t>(i)];
+            const uint32_t d = total(c);
+            const int rb = ref.at(s0 + i);
+            int8_t& g = germline[static_cast<size_t>(i)];
+            for (int a = 0; a < 4; ++a)
+                if (a != rb && looks_inherited(c[static_cast<size_t>(a)], d, error[1]) &&
+                    (g < 0 || c[static_cast<size_t>(a)] > c[static_cast<size_t>(g)]))
+                    g = static_cast<int8_t>(a);
+        }
+        find_marks();
+        join_copies();
+        for (int w = 0; w < 2; ++w) {
+            double wrong = 1;
+            const double all = 1 + shown[w].molecules;
+            const auto mismatches = [&](auto&& fn) {
+                for (const int32_t i : shown[w].other)
+                    fn(s0 + i, ref.at(s0 + i), counts[w][static_cast<size_t>(i)],
+                       total(counts[w][static_cast<size_t>(i)]));
+            };
+            mismatches([&](int64_t p, int rb, const Count& c, uint32_t d) {
+                for (int a = 0; a < 4; ++a)
+                    if (a != rb && germline[at(p)] != a && c[static_cast<size_t>(a)] < lone_share() * d)
+                        wrong += c[static_cast<size_t>(a)];
+            });
+            const double e = wrong / all / 3;
+            std::unordered_map<uint32_t, uint32_t> limit;
+            mismatches([&](int64_t p, int rb, const Count& c, uint32_t d) {
+                if (c[static_cast<size_t>(rb)] + 2 > d) return;
+                for (int a = 0; a < 4; ++a)
+                    if (a != rb && c[static_cast<size_t>(a)] >= 2) {
+                        auto it = limit.find(d);
+                        if (it == limit.end()) it = limit.emplace(d, chance_limit(d * e, 3 * trials(), d)).first;
+                        if (c[static_cast<size_t>(a)] >= it->second) shared[at(p) * 4 + static_cast<size_t>(a)] = 1;
+                    }
+            });
+        }
+        {
+            std::unordered_map<uint64_t, std::array<int, 2>> seen;
+            double bases = 1, once = 0;
+            for (int w = 0; w < 2; ++w) {
+                for (const Read& r : sets[w].reads) bases += static_cast<double>(r.end - r.start);
+                for (const Gap& g : sets[w].gaps) ++seen[g.key][static_cast<size_t>(w)];
+            }
+            for (const auto& g : seen) once += g.second[0] + g.second[1] == 1;
+            const double e = once / bases / 4;
+            std::unordered_map<uint32_t, uint32_t> limit;
+            for (int w = 0; w < 2; ++w)
+                for (Read& r : sets[w].reads)
+                    for (uint32_t i = r.gap[0]; i < r.gap[1]; ++i) {
+                        Gap& g = sets[w].gaps[i];
+                        const auto& c = seen[g.key];
+                        const int64_t p = static_cast<int64_t>(g.key >> 16);
+                        uint32_t d = 60, dn = 0;
+                        if (p >= s0 && p < e0) {
+                            dn = total(counts[1][at(p)]);
+                            d = dn + total(counts[0][at(p)]);
+                        }
+                        auto it = limit.find(d);
+                        if (it == limit.end())
+                            it = limit.emplace(d, chance_limit(std::max(1u, d) * e, 4 * trials(), d)).first;
+                        g.own = static_cast<uint32_t>(c[0] + c[1]) < it->second;
+                        const bool in_normal = looks_inherited(c[1], dn, 4 * e);
+                        g.shared = !g.own && !in_normal;
+                    }
+        }
+        for (int w = 0; w < 2; ++w)
+            for (Mark& m : sets[w].marks) m.linked = shared[m.what] > 0;
+        share_marks();
+        for (int w = 0; w < 2; ++w)
+            for (Read& r : sets[w].reads) set_common(sets[w], r);
+    }
+    // every mismatch of every read that is not the normal's own allele
+    void find_marks() {
+        for (int w = 0; w < 2; ++w) {
+            ReadSet& s = sets[w];
+            s.marks.clear();
+            for (Read& r : s.reads) {
+                r.mark[0] = static_cast<uint32_t>(s.marks.size());
+                for (uint32_t i = r.diff[0]; i < r.diff[1]; ++i) {
+                    const Diff& d = s.diffs[i];
+                    const int64_t p = r.start + d.ref;
+                    if (d.allele < 0 || p < s0 || p >= e0 || germline[at(p)] == d.allele) continue;
+                    s.marks.push_back(
+                        {d.query, static_cast<uint32_t>(at(p) * 4 + static_cast<size_t>(d.allele)), false});
+                }
+                r.mark[1] = static_cast<uint32_t>(s.marks.size());
+            }
+        }
+    }
+
+    // Two molecules whose ends are shifted by a base and that carry the same allele: copies of one molecule, or two
+    // carriers that met by chance? The odds of meeting by chance are c x (the duplicate law) times the share of other
+    // molecules that carry the allele. The likelier explanation is taken.
+    void join_copies() {
+        struct Carrier {
+            uint32_t what;
+            int32_t molecule;
+            const Fragment* f;
+        };
+        std::vector<Carrier> carrier;
+        std::vector<int32_t> group, owner;
+        for (int w = 0; w < 2; ++w) {
+            ReadSet& s = sets[w];
+            Molecules& m = mol[w];
+            tot.molecules[w] += m.size();
+            for (size_t i = 0; i < m.size(); ++i)
+                tot.bases_over[w] += static_cast<uint64_t>(
+                    std::max<int64_t>(0, m.fragments[static_cast<size_t>(m.first[i])].end() -
+                                             m.fragments[static_cast<size_t>(m.first[i])].start()));
+            for (size_t i = 0; i < m.size(); ++i) {
+                const Fragment& f = m.fragments[static_cast<size_t>(m.first[i])];
+                std::pair<int64_t, int64_t> part[2] = {{f.a->start, f.a->end}, {0, 0}};
+                size_t parts = 1;
+                if (f.b && f.b->start <= f.a->end && f.a->start <= f.b->end)
+                    part[0] = {f.start(), f.end()};
+                else if (f.b)
+                    part[parts++] = {f.b->start, f.b->end};
+                const auto both = [&](int64_t d) {
+                    int64_t n = 0;
+                    for (size_t x = 0; x < parts; ++x)
+                        for (size_t y = 0; y < parts; ++y)
+                            n += std::max<int64_t>(0, std::min({part[x].second, part[y].second - d, iv.end}) -
+                                                          std::max({part[x].first, part[y].first - d, iv.start}));
+                    return static_cast<uint64_t>(n);
+                };
+                tot.covered[w] += both(0);
+                for (size_t k = 0; k < kDistances; ++k) {
+                    const int64_t d = static_cast<int64_t>(distances()[k]);
+                    if (d >= f.end() - f.start()) break;
+                    tot.shared[w][k] += both(d);
+                }
+            }
+            owner.assign(s.reads.size(), -1);
+            for (size_t i = 0; i < m.size(); ++i)
+                for (int32_t q = m.first[i]; q < m.first[i + 1]; ++q)
+                    for (const Read* r : {m.fragments[static_cast<size_t>(q)].a, m.fragments[static_cast<size_t>(q)].b})
+                        if (r) owner[static_cast<size_t>(r - s.reads.data())] = static_cast<int32_t>(i);
+            carrier.clear();
+            for (size_t i = 0; i < s.reads.size(); ++i)
+                if (owner[i] >= 0)
+                    for (uint32_t k = s.reads[i].mark[0]; k < s.reads[i].mark[1]; ++k)
+                        carrier.push_back({s.marks[k].what, owner[i],
+                                           &m.fragments[static_cast<size_t>(m.first[static_cast<size_t>(owner[i])])]});
+            std::sort(carrier.begin(), carrier.end(), [](const Carrier& a, const Carrier& b) {
+                return a.what != b.what ? a.what < b.what
+                                        : by_ends(*a.f, *b.f) || (!by_ends(*b.f, *a.f) && a.molecule < b.molecule);
+            });
+            carrier.erase(std::unique(carrier.begin(), carrier.end(),
+                                      [](const Carrier& a, const Carrier& b) {
+                                          return a.what == b.what && a.molecule == b.molecule;
+                                      }),
+                          carrier.end());
+            group.resize(m.size());
+            std::iota(group.begin(), group.end(), 0);
+            const auto root = [&](int32_t i) {
+                while (group[static_cast<size_t>(i)] != i)
+                    i = group[static_cast<size_t>(i)] = group[static_cast<size_t>(group[static_cast<size_t>(i)])];
+                return i;
+            };
+            bool any = false;
+            for (size_t i = 0, j; i < carrier.size(); i = j) {
+                double thinnest = 1e300;
+                for (j = i; j < carrier.size() && carrier[j].what == carrier[i].what; ++j)
+                    thinnest = std::min(thinnest, carrier[j].f->density);
+                const double k = static_cast<double>(j - i),
+                             share = (k - 1.5) / std::max(1.0, total(counts[w][carrier[i].what / 4]) -
+                                                                   1.0);  // of the others, half a molecule added
+                if (k < 2 || share * thinnest * law[w][kShiftedEnds] >= 1) continue;
+                for (size_t x = i; x < j; ++x)
+                    for (size_t y = x + 1; y < j && carrier[x].f->left && carrier[y].f->left - carrier[x].f->left <= 2; ++y) {
+                        const Fragment &a = *carrier[x].f, &b = *carrier[y].f;
+                        if (shift(a, b) != 1 || share * a.density * law[w][kShiftedEnds] >= 1) continue;
+                        const int32_t p = root(carrier[x].molecule), q = root(carrier[y].molecule);
+                        group[static_cast<size_t>(std::max(p, q))] = std::min(p, q);
+                        any |= p != q;
+                    }
+            }
+            if (!any) continue;
+            std::vector<std::pair<int32_t, int32_t>> order(m.size());
+            for (size_t i = 0; i < m.size(); ++i) order[i] = {root(static_cast<int32_t>(i)), static_cast<int32_t>(i)};
+            std::sort(order.begin(), order.end());
+            Molecules joined;
+            joined.fragments.reserve(m.fragments.size());
+            joined.first.push_back(0);
+            for (size_t i = 0, j; i < order.size(); i = j) {
+                for (j = i; j < order.size() && order[j].first == order[i].first; ++j) {
+                    const int32_t from = m.first[static_cast<size_t>(order[j].second)],
+                                  to = m.first[static_cast<size_t>(order[j].second) + 1];
+                    joined.fragments.insert(joined.fragments.end(), m.fragments.begin() + from,
+                                            m.fragments.begin() + to);
+                }
+                if (j - i > 1) {
+                    for (size_t q = i; q < j; ++q)
+                        counter.add(s, &m.fragments[static_cast<size_t>(m.first[static_cast<size_t>(order[q].second)])],
+                                    m.first[static_cast<size_t>(order[q].second) + 1] -
+                                        m.first[static_cast<size_t>(order[q].second)],
+                                    s0, e0, ref, counts[w], -1);
+                    counter.add(s, &joined.fragments[static_cast<size_t>(joined.first.back())],
+                                static_cast<int>(joined.fragments.size()) - joined.first.back(), s0, e0, ref,
+                                counts[w]);
+                }
+                joined.first.push_back(static_cast<int32_t>(joined.fragments.size()));
+            }
+            counter.end(s0, ref, counts[w], &shown[w], true);
+            tot.joined[w] += m.size() - joined.size();
+            m = std::move(joined);
+        }
+    }
+    // Two molecules that share more mismatches than chance allows carry the same events, even where each event alone is
+    // too rare to stand out. Chance expects overlap * r1 * r2 / 3 shared ones, r being a molecule's other mismatches
+    // per base, or the library's rate if that is higher.
+    void share_marks() {
+        struct Carrier {
+            uint32_t what, molecule;
+        };
+        std::vector<int32_t> owner[2];
+        std::vector<Carrier> carrier;
+        uint32_t offset = 0;
+        struct Span {
+            int64_t start, end;
+            double own;
+        };
+        std::vector<Span> span;
+        double rate[2];
+        for (int w = 0; w < 2; ++w) {
+            owner[w].assign(sets[w].reads.size(), -1);
+            double bases = 1;
+            for (size_t m = 0; m < mol[w].size(); ++m) {
+                const Fragment* f = &mol[w].fragments[static_cast<size_t>(mol[w].first[m])];
+                for (int64_t q = 0; q < mol[w].first[m + 1] - mol[w].first[m]; ++q)
+                    for (const Read* r : {f[q].a, f[q].b})
+                        if (r) owner[w][static_cast<size_t>(r - sets[w].reads.data())] = static_cast<int32_t>(m);
+                span.push_back({f[0].start(), f[0].end(), 0});
+                bases += static_cast<double>(f[0].end() - f[0].start());
+            }
+            std::vector<uint32_t> what;
+            const size_t before = carrier.size();
+            for (size_t i = 0; i < sets[w].reads.size(); ++i)
+                if (owner[w][i] >= 0)
+                    for (uint32_t k = sets[w].reads[i].mark[0]; k < sets[w].reads[i].mark[1]; ++k)
+                        if (!sets[w].marks[k].linked)
+                            carrier.push_back({sets[w].marks[k].what, offset + static_cast<uint32_t>(owner[w][i])});
+            const auto less = [](const Carrier& x, const Carrier& y) {
+                return x.what != y.what ? x.what < y.what : x.molecule < y.molecule;
+            };
+            std::sort(carrier.begin() + static_cast<int64_t>(before), carrier.end(), less);
+            carrier.erase(std::unique(carrier.begin() + static_cast<int64_t>(before), carrier.end(),
+                                      [](const Carrier& x, const Carrier& y) {
+                                          return x.what == y.what && x.molecule == y.molecule;
+                                      }),
+                          carrier.end());
+            for (size_t k = before; k < carrier.size(); ++k) ++span[carrier[k].molecule].own;
+            rate[w] = static_cast<double>(carrier.size() - before) / bases;
+            offset += static_cast<uint32_t>(mol[w].size());
+        }
+        std::sort(carrier.begin(), carrier.end(), [](const Carrier& x, const Carrier& y) {
+            return x.what != y.what ? x.what < y.what : x.molecule < y.molecule;
+        });
+
+        double met = 0, reach = 1;  // pairs of molecules that overlap, per trials() positions: summed overlaps over
+                                    // half a molecule's length
+        for (size_t p = 0; p < wide; ++p) {
+            const double d = total(counts[0][p]) + total(counts[1][p]);
+            met += d * (d - 1) / 2;
+        }
+        for (const Span& s : span) reach += static_cast<double>(s.end - s.start) / static_cast<double>(span.size());
+        met *= 2 / reach * trials() / static_cast<double>(wide);
+        // This is the off-diagonal of the molecule-by-mismatch incidence
+        // matrix times its transpose. Its entries can be far more numerous
+        // than the reads (quadratic in the depth of one repetitive locus).
+        // Traverse one row at a time. Each list is ordered by mismatch; each
+        // column is ordered by molecule, with one entry per distinct carrier.
+        std::vector<size_t> first(span.size() + 1, 0), member(carrier.size());
+        for (const auto& c : carrier) ++first[c.molecule + 1];
+        std::partial_sum(first.begin(), first.end(), first.begin());
+        {
+            auto cursor = first;
+            for (size_t i = 0; i < carrier.size(); ++i) member[cursor[carrier[i].molecule]++] = i;
+        }
+        const uint32_t second = static_cast<uint32_t>(mol[0].size());
+        std::vector<uint32_t> count(span.size(), 0), adjacent;
+        std::vector<uint8_t> linked(carrier.size(), 0);
+        bool any = false;
+        for (size_t a = 0; a < span.size(); ++a) {
+            if (first[a + 1] - first[a] < 2) continue;
+            adjacent.clear();
+            for (size_t i = first[a]; i < first[a + 1]; ++i) {
+                const size_t k = member[i];
+                for (size_t j = k + 1; j < carrier.size() && carrier[j].what == carrier[k].what; ++j) {
+                    const uint32_t b = carrier[j].molecule;
+                    if (!count[b]++) adjacent.push_back(b);
+                }
+            }
+            for (uint32_t b : adjacent) {
+                const double m = static_cast<double>(count[b]);
+                count[b] = 0;
+                if (m < 2) continue;
+                const auto other = [&](size_t x) {
+                    return std::max(rate[x >= second], (span[x].own - m) / static_cast<double>(std::max<int64_t>(
+                                                                               1, span[x].end - span[x].start)));
+                };
+                const double lambda =
+                    static_cast<double>(std::min(span[a].end, span[b].end) - std::max(span[a].start, span[b].start)) *
+                    other(a) * other(b) / 3;
+                double term = std::exp(-lambda), below = term;
+                for (int k = 1; k < static_cast<int>(m); ++k) below += term *= lambda / k;
+                if ((1 - below) * met < 1) {
+                    // Link the shared mismatches of the accepted pair. The
+                    // marks are a union, not an input to the remaining tests.
+                    any = true;
+                    size_t i = first[a], j = first[b];
+                    while (i < first[a + 1] && j < first[b + 1]) {
+                        const size_t x = member[i], y = member[j];
+                        if (carrier[x].what == carrier[y].what) linked[x] = linked[y] = 1;
+                        i += carrier[x].what <= carrier[y].what;
+                        j += carrier[y].what <= carrier[x].what;
+                    }
+                }
+            }
+        }
+        if (!any) return;
+        for (int w = 0; w < 2; ++w)
+            for (size_t i = 0; i < sets[w].reads.size(); ++i)
+                if (owner[w][i] >= 0)
+                    for (uint32_t k = sets[w].reads[i].mark[0]; k < sets[w].reads[i].mark[1]; ++k) {
+                        Mark& m = sets[w].marks[k];
+                        if (!m.linked) {
+                            const uint32_t a = (w ? second : 0u) + static_cast<uint32_t>(owner[w][i]);
+                            const auto begin = member.begin() + static_cast<int64_t>(first[a]);
+                            const auto end = member.begin() + static_cast<int64_t>(first[a + 1]);
+                            const auto it = std::lower_bound(begin, end, m.what, [&](size_t x, uint32_t what) {
+                                return carrier[x].what < what;
+                            });
+                            m.linked = it != end && carrier[*it].what == m.what && linked[*it];
+                        }
+                    }
+    }
+
+    // sequence context of a substitution, in reading direction: next to a run of three or more of the new base, the run
+    // lengths before and after; else two bases on either side
+    int run(int64_t p, int step, int a) const {
+        int n = 0;
+        while (n < 30 && ref.at(p + step * (n + 1)) == a) ++n;
+        return n;
+    }
+    int context(int64_t p, int a, bool rev) {
+        const int left = run(p, -1, a), right = run(p, 1, a), before = rev ? right : left, after = rev ? left : right;
+        if (before >= 3 || after >= 3) return 256 + run_bin(before) * kRuns + run_bin(after);
+        know_contexts(p, p + 1);
+        return plain_context[in(p) * 2 + rev];
+    }
+    void contexts() {
+        repeat.resize(ref.code.size());
+        repeat_known.assign(ref.code.size() / kStretch + 1, 0);
+        flag.resize(length);
+        plain_context.resize(length * 2);
+        run_at.resize(length);
+        run_context.clear();
+        context_known.assign(length / kStretch + 1, 0);
+    }
+    void know_contexts(int64_t from, int64_t to) {
+        for (size_t b = in(from) / kStretch; b <= in(to - 1) / kStretch; ++b)
+            if (!context_known[b]) {
+                context_known[b] = 1;
+                const int64_t first = iv.start + static_cast<int64_t>(b) * kStretch;
+                find_contexts(first, std::min(iv.end, first + kStretch));
+            }
+    }
+    void find_contexts(int64_t from, int64_t to) {
+        for (int64_t p = from; p < to; ++p) {
+            const size_t i = in(p);
+            flag[i] = 0;
+            plain_context[i * 2] = plain_context[i * 2 + 1] = -1;
+            const int rb = ref.at(p), x[4] = {ref.at(p - 2), ref.at(p - 1), ref.at(p + 1), ref.at(p + 2)};
+            if (rb < 0) continue;
+            if (x[0] >= 0 && x[1] >= 0 && x[2] >= 0 && x[3] >= 0) {
+                plain_context[i * 2] = static_cast<int16_t>(((x[0] * 4 + x[1]) * 4 + x[2]) * 4 + x[3]);
+                plain_context[i * 2 + 1] =
+                    static_cast<int16_t>((((3 - x[3]) * 4 + 3 - x[2]) * 4 + 3 - x[1]) * 4 + 3 - x[0]);
+            }
+            const bool left = x[1] >= 0 && x[1] != rb && x[0] == x[1] && ref.at(p - 3) == x[1],
+                       right = x[2] >= 0 && x[2] != rb && x[3] == x[2] && ref.at(p + 3) == x[2];
+            if (!left && !right) continue;
+            flag[i] = 1;
+            run_at[i] = static_cast<int32_t>(run_context.size());
+            const auto entry = [&](bool present, int a) {
+                run_context.push_back(present ? RunContext{static_cast<int8_t>(a),
+                                                           {static_cast<int16_t>(context(p, a, false)),
+                                                            static_cast<int16_t>(context(p, a, true))}}
+                                              : RunContext{-1, {0, 0}});
+            };
+            entry(left, x[1]);
+            entry(right && !(left && x[1] == x[2]), x[2]);
+        }
+    }
+    int repeat_at(int64_t p) {
+        const int64_t i = p - ref.start, b = i / kStretch;
+        if (!repeat_known[static_cast<size_t>(b)]) {
+            repeat_known[static_cast<size_t>(b)] = 1;
+            repeat_classes(ref, b * kStretch, std::min(static_cast<int64_t>(ref.code.size()), (b + 1) * kStretch),
+                           repeat.data() + b * kStretch);
+        }
+        return repeat[static_cast<size_t>(i)];
+    }
+
+    // every mismatch of every molecule, kept for a second look; what covers heterozygous sites; matching bases by kind,
+    // of a sample of the molecules
+    void tally() {
+        hets = het_sites(counts[1], s0, ref, iv.start, iv.end, error[1]);
+        poorly_mapped.assign(length + 1, 0);
+        std::vector<int32_t> fix(length, 0);
+        for (int w = 0; w < 2; ++w) {
+            drawn[w].clear();
+            const int64_t apart = static_cast<int64_t>(every[w]), shift = static_cast<int64_t>(0);
+            for (int64_t t = (iv.start / kDrawn + shift + apart - 1) / apart * apart - shift; t * kDrawn < iv.end;
+                 t += apart) {
+                const int64_t from = std::max(iv.start, t * kDrawn), to = std::min(iv.end, (t + 1) * kDrawn);
+                if (!drawn[w].empty() && drawn[w].back().second == from)
+                    drawn[w].back().second = to;
+                else
+                    drawn[w].emplace_back(from, to);
+            }
+            good[w].assign(length, Count{});
+            het_levels[w].assign(hets.size(), Levels{});
+            const ReadSet& s = sets[w];
+            each_molecule(w, [&](const Fragment* f, int n) {
+                outline.differences(s, f, n, iv.start, iv.end, [&](int64_t p) {
+                    Base o;
+                    if (ref.at(p) < 0 || !molecule_base(s, f, n, p, true, o) || o.allele == ref.at(p)) return;
+                    miss[w].push_back({static_cast<int32_t>(in(p)), static_cast<uint8_t>(o.allele), o.code});
+                    if (level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)])
+                        ++good[w][in(p)][static_cast<size_t>(o.allele)];
+                });
+                if (!hets.empty()) {
+                    int64_t from = INT64_MAX, to = 0;
+                    for (int j = 0; j < n; ++j) {
+                        from = std::min(from, f[j].start());
+                        to = std::max(to, f[j].end());
+                    }
+                    for (auto h = std::lower_bound(hets.begin(), hets.end(), from,
+                                                   [](const HetSite& x, int64_t p) { return x.pos < p; });
+                         h != hets.end() && h->pos < to; ++h) {
+                        Base o;
+                        if (!molecule_base(s, f, n, h->pos, true, o) ||
+                            level(o.code, kBaseQ) < believed[static_cast<size_t>(w)])
+                            continue;
+                        const bool other = o.allele != ref.at(h->pos);
+                        if (!other || o.allele == h->alt)
+                            for (int ax = 0; ax < kAxes; ++ax)
+                                ++het_levels[w][static_cast<size_t>(h - hets.begin())]
+                                            [static_cast<size_t>((ax * kMaxLevels + level(o.code, ax)) * 2 + other)];
+                    }
+                }
+                poor_molecule(s, f, n, fix);
+                exposure(w, f, n);
+            });
+        }
+        if (!any_poor) return;
+        for (size_t i = 1; i < length; ++i) poorly_mapped[i] += poorly_mapped[i - 1];
+        for (size_t i = 0; i < length; ++i) poorly_mapped[i] += fix[i];
+    }
+    // molecules whose mapping quality is below 20 at a position; of two mates that agree the better one counts
+    void poor_molecule(const ReadSet& s, const Fragment* f, int n, std::vector<int32_t>& fix) {
+        bool any = false, all = true;
+        for (int i = 0; i < n; ++i)
+            for (const Read* r : {f[i].a, f[i].b})
+                if (r) (mapping_level(r->mapq) <= 1 ? any : all) = mapping_level(r->mapq) <= 1;
+        if (!any) return;
+        any_poor = true;
+        const auto stretch = [&](int64_t from, int64_t to, int sign) {
+            from = std::max(from, iv.start);
+            to = std::min(to, iv.end);
+            if (from >= to) return;
+            poorly_mapped[in(from)] += sign;
+            poorly_mapped[in(to)] -= sign;
+        };
+        const auto shown_at = [&](int64_t p) {
+            Base o;
+            return molecule_base(s, f, n, p, true, o) && level(o.code, kMapQ) <= 1;
+        };
+        if (all)
+            return outline(
+                s, f, n, iv.start, iv.end, [&](int64_t from, int64_t to) { stretch(from, to, 1); },
+                [&](int64_t p) { fix[in(p)] += shown_at(p) - 1; });
+        if (n > 1)
+            return outline(
+                s, f, n, iv.start, iv.end,
+                [&](int64_t from, int64_t to) {
+                    for (int64_t p = from; p < to; ++p) fix[in(p)] += shown_at(p);
+                },
+                [](int64_t) {});
+        const Read *bad = f->a, *fine = f->b;  // two mates, one of them poorly mapped: where it is alone
+        if (mapping_level(bad->mapq) > 1) std::swap(bad, fine);
+        const auto covers = [&](const Read* r, int64_t p) {
+            return p >= r->start && p < r->end && query_index(s, *r, p) >= 0;
+        };
+        for (uint32_t i = bad->block[0]; i < bad->block[1]; ++i) {
+            const int64_t from = bad->start + s.blocks[i].ref, to = from + s.blocks[i].length;
+            stretch(from, to, 1);
+            for (uint32_t k = fine->block[0]; k < fine->block[1]; ++k)
+                stretch(std::max(from, fine->start + s.blocks[k].ref),
+                        std::min(to, fine->start + s.blocks[k].ref + s.blocks[k].length), -1);
+        }
+        outline.differences(s, f, n, iv.start, iv.end,
+                            [&](int64_t p) { fix[in(p)] += shown_at(p) - (covers(bad, p) && !covers(fine, p)); });
+    }
+    // the matching bases of one molecule, by covariate code and by context
+    void exposure(int w, const Fragment* f, int n) {
+        int64_t left = INT64_MAX, right = 0;
+        for (int i = 0; i < n; ++i) {
+            left = std::min(left, f[i].start());
+            right = std::max(right, f[i].end());
+        }
+        for (auto d = std::upper_bound(drawn[w].begin(), drawn[w].end(), left,
+                                       [](int64_t p, const auto& x) { return p < x.second; });
+             d != drawn[w].end() && d->first < right; ++d)
+            exposure(w, f, n, std::max(left, d->first), std::min(right, d->second));
+    }
+    void exposure(int w, const Fragment* f, int n, int64_t lo, int64_t hi) {
+        const ReadSet& s = sets[w];
+        CodeTable& codes = tot.codes[w];
+        uint32_t recent = UINT32_MAX;  // the last code, base quality aside, and its counters
+        CodeTable::Matches* block = nullptr;
+        const auto one = [&](int64_t p, uint32_t code, bool rev, uint64_t* plain, bool second) {
+            const size_t i = in(p), q = code & 7;
+            const int rb = ref.code[static_cast<size_t>(p - ref.start)];
+            if (code >> 3 != recent) {
+                recent = code >> 3;
+                block = &codes.at(code);
+            }
+            ++(*block)[q][static_cast<size_t>(rb)];
+            const int c = plain_context[i * 2 + rev];
+            if (c >= 0) ++plain[(static_cast<size_t>(rev ? 3 - rb : rb) * 256 + static_cast<size_t>(c)) * 8 + q];
+            if (flag[i])
+                for (int k = 0; k < 2; ++k) {  // next to a run, that context replaces the plain one
+                    const RunContext& x = run_context[static_cast<size_t>(run_at[i] + k)];
+                    if (x.allele < 0) continue;
+                    ++tot.bases[w][context_cell(second, rev, rb, x.allele, x.context[rev], static_cast<int>(q))];
+                    if (c >= 0) --tot.bases[w][context_cell(second, rev, rb, x.allele, c, static_cast<int>(q))];
+                }
+        };
+        const auto plain_of = [&](const Read& r) {
+            return tot.plain[w].data() + (r.second ? kPlain / 2 : 0);
+        };
+        know_contexts(lo, hi);
+        if (n > 1)
+            return outline(
+                s, f, n, lo, hi,
+                [&](int64_t from, int64_t to) {
+                    for (int64_t p = from; p < to; ++p) {
+                        Base o;
+                        if (ref.at(p) >= 0 && molecule_base(s, f, n, p, true, o) && o.allele == ref.at(p))
+                            one(p, o.code, o.read->reverse, plain_of(*o.read), o.read->second);
+                    }
+                },
+                [](int64_t) {});
+        const Read* mate[2] = {f->a, f->b};
+        for (int m = 0; m < 2; ++m)
+            if (mate[m]) {
+                int from = INT32_MAX, to = -1;  // the read's bases there
+                for (uint32_t i = mate[m]->block[0]; i < mate[m]->block[1]; ++i) {
+                    const Block& b = s.blocks[i];
+                    const int64_t p = mate[m]->start + b.ref, x = std::max(lo, p), y = std::min(hi, p + b.length);
+                    if (x >= y) continue;
+                    from = std::min(from, static_cast<int>(b.query + x - p));
+                    to = std::max(to, static_cast<int>(b.query + y - p));
+                }
+                if (to > from) describe(s, *mate[m], code_of[m], from, to);
+            }
+        // the bases of one read, [from, to) of a block, a whole stretch at a time
+        const auto alone = [&](int m, const Block& b, int64_t from, int64_t to) {
+            const Read& r = *mate[m];
+            const int64_t shift = b.query - b.ref - r.start;
+            const uint32_t* k = code_of[m].data();
+            const int8_t* rb = ref.code.data() - ref.start;
+            const int16_t* around = plain_context.data() + r.reverse;
+            uint64_t* plain = plain_of(r);
+            const int flip = r.reverse ? 3 : 0;  // complement: 3 - x == x ^ 3
+            uint32_t d = r.diff[0];
+            while (d < r.diff[1] && r.start + s.diffs[d].ref < from) ++d;
+            for (int64_t p = from; p < to; ++p) {
+                if (d < r.diff[1] && r.start + s.diffs[d].ref == p) {  // not the reference
+                    ++d;
+                    continue;
+                }
+                const int x = rb[p];
+                if (x < 0) continue;
+                const uint32_t c = k[p + shift];
+                const size_t i = in(p);
+                if (flag[i] || around[i * 2] < 0) {
+                    one(p, c, r.reverse, plain, r.second);
+                    continue;
+                }
+                if (c >> 3 != recent) {  // an ordinary matching base
+                    recent = c >> 3;
+                    block = &codes.at(c);
+                }
+                ++(*block)[c & 7][static_cast<size_t>(x)];
+                ++plain[(static_cast<size_t>(x ^ flip) * 256 + static_cast<size_t>(around[i * 2])) * 8 + (c & 7)];
+            }
+        };
+        for (int m = 0; m < 2; ++m)
+            if (mate[m])
+                for (uint32_t i = mate[m]->block[0]; i < mate[m]->block[1]; ++i) {
+                    const Block& b = s.blocks[i];
+                    int64_t from = std::max(lo, mate[m]->start + b.ref);
+                    const int64_t to = std::min(hi, mate[m]->start + b.ref + b.length);
+                    const Read* other = mate[1 - m];
+                    if (other)
+                        for (uint32_t j = other->block[0]; j < other->block[1] && from < to;
+                             ++j) {  // leave out what the mate covers too
+                            const int64_t x = other->start + s.blocks[j].ref, y = x + s.blocks[j].length;
+                            if (y <= from || x >= to) continue;
+                            if (from < x) alone(m, b, from, x);
+                            if (m == 0)
+                                for (int64_t p = std::max(from, x); p < std::min(to, y); ++p)
+                                    both(s, mate, p, one, plain_of);
+                            from = std::max(from, y);
+                        }
+                    if (from < to) alone(m, b, from, to);
+                }
+    }
+    template <class One, class Plain>
+    void both(const ReadSet& s, const Read* const* mate, int64_t p, One&& one,
+              Plain&& plain_of) {  // a position both mates cover
+        Base x, y;
+        const int rb = ref.at(p);
+        const bool a = read_base(s, mate[0], p, x), b = read_base(s, mate[1], p, y);
+        if (rb < 0 || (!a && !b)) return;
+        const int v = a && b ? better_mate(x, y) : b;
+        if (v < 0) return;
+        const Base &o = v ? y : x, &other = v ? x : y;
+        if (o.allele != rb) return;
+        uint32_t c = code_of[v][static_cast<size_t>(o.query)];
+        if (a && b && x.allele == y.allele) c = merge_codes(c, code_of[1 - v][static_cast<size_t>(other.query)]);
+        one(p, c, o.read->reverse, plain_of(*o.read), o.read->second);
+    }
+
+    // germline heterozygous sites: how unevenly the two alleles spread over the levels of each covariate, beyond chance
+    void het_unevenness() {
+        for (int w = 0; w < 2; ++w)
+            for (const Levels& x : het_levels[w]) {
+                const auto cell = [&](int ax, int l, int alt) {
+                    return static_cast<double>(x[static_cast<size_t>((ax * kMaxLevels + l) * 2 + alt)]);
+                };
+                const double k = cell(kStrand, 0, 1) + cell(kStrand, 1, 1),
+                             m = cell(kStrand, 0, 0) + cell(kStrand, 1, 0), t = k + m;
+                if (k < 2 || m < 2) continue;
+                for (int ax = 0; ax < kAxes; ++ax) {
+                    double chi = 0;
+                    int used = 0;
+                    for (int l = 0; l < kLevels[ax]; ++l) {
+                        const double a = cell(ax, l, 1), r = cell(ax, l, 0);
+                        if (a + r <= 0) continue;
+                        ++used;
+                        const double e = k * (a + r) / t;
+                        chi += (a - e) * (a - e) / e;
+                    }
+                    if (used < 2) continue;
+                    const double chance = (used - 1) * m / (t - 1);
+                    out.het_excess[w][ax][0] += chi - chance;
+                    out.het_excess[w][ax][1] += chance * 2 / (1 / k + 1 / m);
+                }
+            }
+    }
+
+    int locus_cell(int64_t p) {
+        const uint32_t d = total(counts[0][at(p)]) + total(counts[1][at(p)]), low = poorly_mapped[in(p)];
+        const int g = gap_cover[at(p)],
+                  gaps = g == 0              ? 0
+                         : g < .05 * 1.0 * d ? 1
+                                             : 2,
+                  mapping = low == 0              ? 0
+                            : low <= .1 * 1.0 * d ? 1
+                            : low * 2 <= d        ? 2
+                                                  : 3;
+        return (repeat_at(p) * 3 + gaps) * 4 + mapping;
+    }
+    int copies_near(int64_t p, const int8_t* haplotype) const {
+        const int64_t a = std::max(ref.start, p - copy_reach()), b = std::min(ref.end(), a + 2 * copy_reach() + 1);
+        return copy_mark(ref.code.data() + (a - ref.start), b - a, haplotype);
+    }
+    int need(int w, int64_t p) const {
+        return needed[static_cast<size_t>(w)][static_cast<size_t>(depth_bin(total(counts[w][at(p)])))];
+    }  // molecules with believed bases that a candidate has
+    // candidates: every allele with enough support in either library; and the callable positions
+    void candidates() {
+        chosen.assign(length, 0);
+        std::vector<uint32_t> callable_here(
+            static_cast<size_t>(((iv.end - 1) >> kPlaceBits) - (iv.start >> kPlaceBits) + 1), 0);
+        for (int64_t p = iv.start; p < iv.end; ++p) {
+            const size_t i = in(p);
+            const int rb = ref.at(p);
+            if (rb < 0) continue;
+            for (int w = 0; w < 2; ++w)
+                tot.matching[w][rb == 1 || rb == 2] += counts[w][at(p)][static_cast<size_t>(rb)];
+            const uint32_t dt = total(counts[0][at(p)]), dn = total(counts[1][at(p)]);
+            if (dt >= callable_depth() && dn >= callable_depth()) {
+                ++tot.callable;
+                ++callable_here[static_cast<size_t>((p >> kPlaceBits) - (iv.start >> kPlaceBits))];
+                ++tot.depth[static_cast<size_t>(depth_bin(dt) * kDepthBins + depth_bin(dn))];
+                ++tot.cell[static_cast<size_t>(locus_cell(p))];
+                if (p % stride == 0) probes.push_back(p);
+                if (p % stride == 0 && p - kHaplotype >= ref.start &&
+                    ref.at(p + kHaplotype) >= 0) {  // how often a random allele finds itself nearby
+                    std::array<int8_t, 2 * kHaplotype + 1> h;
+                    std::copy_n(ref.code.data() + (p - kHaplotype - ref.start), h.size(), h.data());
+                    h[kHaplotype] = static_cast<int8_t>((rb + 1 + (p / stride) % 3) & 3);
+                    ++tot.copy[static_cast<size_t>(repeat_at(p) * 3 + copies_near(p, h.data()))];
+                }
+            }
+            if (total(good[0][i]) + total(good[1][i]) == 0) continue;
+            for (int a = 0; a < 4; ++a) {
+                if (a == rb || (good[0][i][static_cast<size_t>(a)] < static_cast<uint32_t>(need(0, p)) &&
+                                good[1][i][static_cast<size_t>(a)] < static_cast<uint32_t>(need(1, p))))
+                    continue;
+                Draft d;
+                Site& s = d.site;
+                s.pos = static_cast<int32_t>(p);
+                s.ref = static_cast<uint8_t>(rb);
+                s.alt = static_cast<uint8_t>(a);
+                s.cls = static_cast<uint8_t>(pyrimidine_class(rb, a));
+                for (int rev = 0; rev < 2; ++rev) s.ctx[rev] = static_cast<int16_t>(std::max(0, context(p, a, rev)));
+                s.group = static_cast<uint8_t>(std::max(context_group(s.ctx[0]), context_group(s.ctx[1])));
+                s.cell = static_cast<uint8_t>(locus_cell(p));
+                d.vote.assign(2 * kHaplotype + 1, {0, 0, 0, 0});
+                chosen[i] = static_cast<uint8_t>(chosen[i] | 1 << a);
+                draft.push_back(std::move(d));
+            }
+        }
+        for (size_t k = 0; k < callable_here.size(); ++k)
+            if (callable_here[k] > 0) out.place[(iv.start >> kPlaceBits) + static_cast<int64_t>(k)] += callable_here[k];
+    }
+
+    // mismatches that too few molecules repeat to be an event, outside the candidate alleles
+    void lone_errors() {
+        for (int w = 0; w < 2; ++w)
+            for (const Miss& m : miss[w]) {
+                const size_t i = static_cast<size_t>(m.at);
+                const int64_t p = iv.start + m.at;
+                const auto& c = counts[w][at(p)];
+                const uint32_t k = c[m.allele], d = total(c);
+                if (germline[at(p)] == m.allele || (chosen[i] >> m.allele & 1) || (k >= lone_share() * d && k >= 3))
+                    continue;
+                const int rb = ref.at(p);
+                const bool rev = level(m.code, kStrand);
+                ++tot.codes[w].errors[m.code * 12 + static_cast<uint32_t>(substitution(rb, m.allele))];
+                const int x = context(p, m.allele, rev);
+                if (x >= 0)
+                    ++tot.errors[w][context_cell(second_read(m.code), rev, rb, m.allele, x, level(m.code, kBaseQ))];
+            }
+    }
+
+    // all molecules at the candidate sites
+    void probe() {
+        const size_t first = out.probe.size();
+        for (const int64_t p : probes) {
+            Probe x;
+            x.cell = static_cast<uint8_t>(locus_cell(p));
+            out.probe.push_back(x);
+        }
+        if (!probes.empty())
+            for (int w = 0; w < 2; ++w)
+                each_molecule(w, [&](const Fragment* f, int n) {
+                    int64_t from = INT64_MAX, to = 0;
+                    for (int j = 0; j < n; ++j) {
+                        from = std::min(from, f[j].start());
+                        to = std::max(to, f[j].end());
+                    }
+                    for (auto it = std::lower_bound(probes.begin(), probes.end(), from); it != probes.end() && *it < to;
+                         ++it) {
+                        Base o;
+                        if (!molecule_base(sets[w], f, n, *it, true, o)) continue;
+                        Probe& x = out.probe[first + static_cast<size_t>(it - probes.begin())];
+                        for (int ax = 0; ax < kAxes; ++ax) {
+                            uint16_t& c = x.n[static_cast<size_t>(ax)][static_cast<size_t>(level(o.code, ax))];
+                            c = static_cast<uint16_t>(std::min(65535, c + 1));
+                        }
+                    }
+                });
+    }
+    // The same allele can be seen by every molecule in a dense pileup. Store
+    // its quality codes only until that page has been counted and sorted. The
+    // molecule list and the order of additions within each site do not change.
+    void collect() {
+        for (auto first = draft.begin(), last = first; first != draft.end(); first = last) {
+            size_t observations = 0;
+            do {
+                const size_t pos = at(last->site.pos);
+                for (const auto& library : counts) observations += total(library[pos]);
+                ++last;
+            } while (last != draft.end() && observations < 4 * kWindowBases);
+            collect_page(first, last);
+        }
+    }
+    void collect_page(std::vector<Draft>::iterator first, std::vector<Draft>::iterator last) {
+        for (int w = 0; w < 2; ++w)
+            each_molecule(w, [&](const Fragment* f, int n) {
+                const ReadSet& s = sets[w];
+                int64_t from = INT64_MAX, to = 0;
+                for (int j = 0; j < n; ++j) {
+                    from = std::min(from, f[j].start());
+                    to = std::max(to, f[j].end());
+                }
+                auto it = std::lower_bound(first, last, from,
+                                           [](const Draft& d, int64_t p) { return d.site.pos < p; });
+                for (; it != last && it->site.pos < to; ++it) {
+                    Site& q = it->site;
+                    Base o;
+                    if (!molecule_base(s, f, n, q.pos, true, o)) {
+                        if (uint32_t code; lacks_base(s, f, n, q.pos, code)) {
+                            it->ref[w].push_back(code);
+                        }
+                        continue;
+                    }
+                    if (o.allele != q.alt) {  // the reference, or something else: not the allele
+                        q.o[w] += o.allele != q.ref;
+                        it->ref[w].push_back(o.code);
+                        continue;
+                    }
+                    it->alt[w].push_back(o.code);
+                    q.credible[w] += level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)];
+                    if (w == 0) {
+                        ++(o.read->reverse ? q.rev : q.fwd);
+                        ++(o.read->f1r2 ? q.f1r2 : q.f2r1);
+                    }
+                    for (int z = std::max(-kHaplotype, -o.query);
+                         z <= std::min(kHaplotype, o.read->length - 1 - o.query); ++z) {
+                        const int x = s.base(*o.read, o.query + z);
+                        if (x >= 0) ++it->vote[static_cast<size_t>(z + kHaplotype)][static_cast<size_t>(x)];
+                    }
+                }
+            });
+        for (auto it = first; it != last; ++it) {
+            Draft& d = *it;
+            Site& s = d.site;
+            std::array<int8_t, 2 * kHaplotype + 1> h;
+            h.fill(-1);
+            for (int z = 0; z <= 2 * kHaplotype; ++z) {
+                const auto& v = d.vote[static_cast<size_t>(z)];
+                int b = std::max(0, ref.at(s.pos + z - kHaplotype));
+                for (int k = 0; k < 4; ++k)
+                    if (v[static_cast<size_t>(k)] > v[static_cast<size_t>(b)]) b = k;
+                if (v[static_cast<size_t>(b)] > 0) h[static_cast<size_t>(z)] = static_cast<int8_t>(b);
+            }
+            s.copy = static_cast<uint8_t>(copies_near(s.pos, h.data()));
+            for (int w = 0; w < 2; ++w) {
+                s.event[w] = s.credible[w] >= need(w, s.pos);
+                s.k[w] = static_cast<int>(d.alt[w].size());
+                s.r[w] = static_cast<int>(d.ref[w].size());
+                s.at[w][0] = static_cast<uint32_t>(out.groups.size());
+                add_groups(out.groups, d.alt[w]);
+                s.at[w][1] = static_cast<uint32_t>(out.groups.size());
+                add_groups(out.groups, d.ref[w]);
+                s.at[w][2] = static_cast<uint32_t>(out.groups.size());
+            }
+            out.sites.push_back(s);
+            d = Draft{};
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------- the
+// whole callable region compressed bytes that hold the alignments of an interval, as the index has them; 0 if it does
+// not (CRAM)
+inline int64_t stored_bytes(const Alignments& a, const Interval& iv) {
+    const int tid = bam_name2id(a.header.get(), iv.chrom.c_str());
+    if (tid < 0) return 0;
+    const Handle<hts_itr_t> it(sam_itr_queryi(a.index.get(), tid, iv.start, iv.end));
+    int64_t n = 0;
+    if (it && !it->is_cram)
+        for (int i = 0; i < it->n_off; ++i)
+            n += static_cast<int64_t>(it->off[i].v >> 16) - static_cast<int64_t>(it->off[i].u >> 16);
+    return n;
+}
+struct Worker {  // every thread opens its own files
+    Alignments tumour, normal;
+    Handle<faidx_t> fasta;
+    Stream stream[2];
+    ReadSet reads[2];
+    Reference ref;
+    Worker(const std::string& t, const std::string& m, const std::string& f, const Alignments* opened)
+        : tumour(t, f, opened),
+          normal(m, f, opened + 1),
+          fasta(fai_load(f.c_str())),
+          stream{Stream(tumour), Stream(normal)} {
+        if (!fasta) throw std::runtime_error("cannot open reference " + f);
+    }
+    // examines [first, last) of the windows, in order: neighbours are read in one go, a pile-up in as many pieces as it
+    // takes to hold no more than kWindowBases of a library
+    template <class Body>
+    void go(const std::vector<Interval>& window, size_t first, size_t last, Body&& body) {
+        for (size_t i = first, j; i < last; i = j) {
+            for (j = i + 1; j < last && window[j].start - window[j - 1].end < kIndexCell; ++j) {}
+            for (Stream& s : stream) s.seek(window[i].chrom, window[i].start, window[j - 1].end);
+            for (size_t k = i; k < j; ++k)
+                for (int64_t from = window[k].start, to; from < window[k].end; from = to) {
+                    to = window[k].end;
+                    for (Stream& s : stream) to = s.read_until(from, to, std::min(to, from + kShortest), kWindowBases);
+                    const Interval iv{window[k].chrom, from, to};
+                    ref.fetch(fasta.get(), iv.chrom, iv.start - kMargin, iv.end + kMargin);
+                    const bool again = to < window[k].end || k + 1 < j;
+                    for (int l = 0; l < 2; ++l) stream[l].take(iv, ref, reads[l], again);
+                    body(iv);
+                    for (int l = 0; l < 2; ++l) stream[l].give_back(reads[l], again, kWindowBases);
+                }
+        }
+    }
+};
+struct Collected {
+    Evidence evidence;
+    DuplicateLaw law[2][kEnds];
+    double molecules[2] = {0, 0}, joined[2] = {0, 0};  // counted in every window they touch
+    bool barcoded = false;                             // molecules of the tumour carry barcodes: nothing is collected
+};
+// use: gets the evidence. First that of stretches of four million bases spread evenly over the regions, as many as hold
+// `enough` candidate sites, or of everything; that is what a model learns from. Then, part by part, that of the rest of
+// a large genome. Only one part is held at a time.
+template <class F>
+void collect(const std::string& tumour, const std::string& normal, const std::string& fasta,
+             const std::vector<Interval>& regions, [[maybe_unused]] int threads, double enough, F&& use) {
+    const Alignments opened[2] = {Alignments(tumour, fasta), Alignments(normal, fasta)};
+    struct Tiling {  // windows, and tasks of one or more of them: small intervals of one chromosome go together
+        std::vector<Interval> window;
+        std::vector<std::pair<size_t, size_t>> task;
+        std::vector<int64_t> order;  // the largest tasks first, so that no thread is left with one at the end
+        int64_t size() const { return static_cast<int64_t>(task.size()); }
+    };
+    const auto stored = [&](const Interval& iv) {
+        return stored_bytes(opened[0], iv) + stored_bytes(opened[1], iv);
+    };
+    const auto tile = [&](int64_t length, bool weigh) {
+        Tiling t;
+        std::vector<uint8_t> alone;  // a piece of a pile-up is a task of its own
+        for (const Interval& r : regions)
+            for (int64_t s = r.start, e, step = length; s < r.end;
+                 s = e) {  // cut at multiples of the length: whole cells of the alignment index are read
+                for (e = std::min(r.end, (s / step + 1) * step);;
+                     e = std::min(r.end,
+                                  (s / step + 1) * step)) {  // a pile-up in smaller pieces, down to a quarter of a cell
+                    const Interval iv{r.chrom, s, e};
+                    if (weigh && e - s > kIndexCell / 4 && step > kIndexCell / 4 && stored(iv) > kPileUp) {
+                        step = step > kIndexCell ? kIndexCell : kIndexCell / 4;
+                        continue;
+                    }
+                    t.window.push_back(iv);
+                    alone.push_back(step < length);
+                    break;
+                }
+                if (e % length == 0) step = length;
+            }
+        for (size_t i = 0; i < t.window.size();) {
+            size_t j = i;
+            int64_t bp = 0;
+            while (j < t.window.size() && bp < length && (j == i || !(alone[i] || alone[j])) &&
+                   t.window[j].chrom == t.window[i].chrom) {
+                bp += t.window[j].end - t.window[j].start;
+                ++j;
+            }
+            t.task.emplace_back(i, j);
+            i = j;
+        }
+        t.order.resize(t.task.size());
+        std::iota(t.order.begin(), t.order.end(), 0);
+        if (!weigh) return t;
+        std::vector<int64_t> weight;
+        for (const auto& [i, j] : t.task)
+            weight.push_back(stored({t.window[i].chrom, t.window[i].start, t.window[j - 1].end}));
+        std::stable_sort(t.order.begin(), t.order.end(), [&](int64_t a, int64_t b) {
+            return weight[static_cast<size_t>(a)] > weight[static_cast<size_t>(b)];
+        });
+        return t;
+    };
+    int64_t bases = 0;
+    for (const Interval& r : regions) bases += r.end - r.start;
+    const int64_t stride = std::max<int64_t>(
+        1, std::min<int64_t>(bases, 200000000) /
+               20000);  // the chance of a nearby copy is measured at about 20,000 positions, or at one in ten thousand
+    std::string failure;
+    const auto in_parallel = [&](const Tiling& tiles, const std::vector<int64_t>& which, bool look_for_barcodes,
+                                 auto&& make, auto&& body,
+                                 auto&& finish) {  // which: tasks, in the order in which they are begun
+        const int64_t n = static_cast<int64_t>(which.size());
+        const auto open = [&] {
+            auto worker = std::make_unique<Worker>(tumour, normal, fasta, opened);
+            worker->stream[0].look_for_barcodes = look_for_barcodes;
+            return worker;
+        };
+        NOISE_OMP(omp parallel num_threads(std::max(1, threads))) {
+            bool ok = true;
+            const auto guard = [&](auto&& f) {  // the first failure is reported after the loop
+                try {
+                    f();
+                } catch (const std::exception& e) {
+                    ok = false;
+                    NOISE_OMP(omp critical(noise_failure))
+                    if (failure.empty()) failure = e.what();
+                }
+            };
+            std::unique_ptr<Worker> w;
+            auto mine = make();
+            guard([&] { w = open(); });
+            NOISE_OMP(omp for schedule(dynamic, 1))
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t t = which[static_cast<size_t>(i)];
+                if (ok)
+                    guard([&] {
+                        const auto [first, last] = tiles.task[static_cast<size_t>(t)];
+                        w->go(tiles.window, first, last,
+                              [&](const Interval& iv) { body(*w, iv, static_cast<size_t>(t), *mine); });
+                    });
+            }
+            NOISE_OMP(omp critical(noise_finish))
+            finish(std::move(mine));
+        }
+        if (!failure.empty()) throw std::runtime_error(failure);
+        trim_heap_pages();
+    };
+    Collected out;
+    // 1: are fragments with identical coordinates copies? Measured on some hundred stretches of 16 kb
+    const Tiling probe = tile(kIndexCell, false);
+    const int64_t skip = std::max<int64_t>(1, probe.size() / static_cast<int64_t>(300));
+    std::vector<std::array<PairCounts, kEnds>> pairs[2];
+    const size_t stretches = static_cast<size_t>((probe.size() + skip - 1) / skip);
+    for (auto& p : pairs) p.resize(stretches);
+    struct Seen {
+        int64_t span[2] = {0, 0}, bases[2][8] = {}, wrong[2][8] = {};
+        Wrong any[2];
+    };  // by library: positions spanned by reads; by base quality, bases, and mismatches among them that few others
+        // share; the same for all of them
+    std::vector<Seen> seen(stretches);
+    struct Scratch {
+        std::array<Counts, 2> counts;
+        int64_t reads = 0, barcoded = 0;
+    };
+    int64_t reads = 0, barcoded = 0;
+    std::vector<int64_t> probes;
+    for (int64_t t = 0; t < probe.size(); t += skip) probes.push_back(t);
+    in_parallel(
+        probe, probes, true, [] { return std::make_unique<Scratch>(); },
+        [&](Worker& w, const Interval& iv, size_t task, Scratch& mine_) {
+            std::array<Counts, 2>& c = mine_.counts;
+            mine_.reads = w.stream[0].reads;
+            mine_.barcoded = w.stream[0].barcoded;
+            const size_t t = task / static_cast<size_t>(skip);
+            std::vector<Fragment> f[2];
+            Counter counter;
+            for (int l = 0; l < 2; ++l) {
+                f[l] = fragments_of(w.reads[l]);
+                c[static_cast<size_t>(l)].assign(static_cast<size_t>(iv.end - iv.start), Count{});
+                counter.begin(static_cast<size_t>(iv.end - iv.start));
+                for (const Fragment& x : f[l])
+                    counter.add(w.reads[l], &x, 1, iv.start, iv.end, w.ref, c[static_cast<size_t>(l)]);
+                counter.end(iv.start, w.ref, c[static_cast<size_t>(l)]);
+            }
+            Wrong any[2];
+            for (size_t l = 0; l < 2; ++l) {
+                any[l] = wrong_bases(c[l], iv.start, w.ref);
+                seen[t].any[l] += any[l];
+            }
+            const auto het = het_sites(c[1], iv.start, w.ref, iv.start, iv.end, any[1].rate());
+            PairCounts mine[2][kEnds];
+            for (int l = 0; l < 2; ++l) count_pairs(w.reads[l], f[l], het, w.ref, mine[l]);
+            count_shifted(f, mine);
+            compare_libraries(w.reads, f, c.data(), w.ref, iv.start, iv.end, mine);
+            for (int l = 0; l < 2; ++l)
+                for (size_t e = 0; e < kEnds; ++e) pairs[l][t][e] += mine[l][e];
+            Outline outline;
+            for (size_t l = 0; l < 2; ++l) {
+                for (const Read& r : w.reads[l].reads) {
+                    seen[t].span[l] += r.end - r.start;
+                    uint32_t of[256] = {};
+                    for (size_t q = r.phred; q < r.phred + static_cast<size_t>(r.length); ++q)
+                        ++of[w.reads[l].phred[q]];
+                    for (int q = 0; q < 256; ++q)
+                        if (of[q]) seen[t].bases[l][quality_level(q)] += of[q];
+                }
+                for (const Fragment& x : f[l])
+                    outline.differences(w.reads[l], &x, 1, iv.start, iv.end, [&](int64_t p) {
+                        Base b;
+                        if (w.ref.at(p) < 0 || fragment_base(w.reads[l], x.a, x.b, p, false, b) <= 0 ||
+                            b.allele == w.ref.at(p))
+                            return;
+                        const auto& here = c[l][static_cast<size_t>(p - iv.start)];
+                        seen[t].wrong[l][quality_level(b.quality)] +=
+                            here[static_cast<size_t>(b.allele)] < lone_share() * total(here);
+                    });
+            }
+        },
+        [&](std::unique_ptr<Scratch> s) {
+            reads += s->reads;
+            barcoded += s->barcoded;
+        });
+    if (barcoded * 20 >= std::max<int64_t>(1, reads)) {
+        out.barcoded = true;
+        use(out);
+        return;
+    }
+    double c[2][kEnds];
+    PairCounts sum[2][kEnds];
+    for (size_t w = 0; w < 2; ++w)
+        for (size_t e = 0; e < kEnds; ++e) {
+            for (const auto& p : pairs[w]) sum[w][e] += p[e];
+        }
+    const double shared = one_library(sum[0][kSameEnds], sum[1][kSameEnds]);
+    for (int w = 0; w < 2; ++w)
+        for (int e = 0; e < kEnds; ++e) {
+            out.law[w][e] = fit_duplicate_law(sum[w][e], shared, e);
+            c[w][e] = out.law[w][e].c;
+        }
+    // 2: molecules, tables and candidate alleles
+    int64_t probed = 0;
+    Seen all;
+    for (const Seen& x : seen)
+        for (int l = 0; l < 2; ++l) {
+            all.span[l] += x.span[l];
+            all.any[l] += x.any[l];
+            for (int q = 0; q < 8; ++q) {
+                all.bases[l][q] += x.bases[l][q];
+                all.wrong[l][q] += x.wrong[l][q];
+            }
+        }
+    for (int64_t t = 0; t < probe.size(); t += skip)
+        for (size_t i = probe.task[static_cast<size_t>(t)].first; i < probe.task[static_cast<size_t>(t)].second; ++i)
+            probed += probe.window[i].end - probe.window[i].start;
+    // Which bases to believe. Independent mistakes alone may make candidates of one position in fifty: the more bases a
+    // library believes, the more molecules a candidate needs. Taken is the base quality with the best balance: the
+    // share of somatic variants found, over all fractions at the library's mean depth, less the share of positions
+    // examined for mistakes alone.
+    for (size_t l = 0; l < 2; ++l) {
+        Evidence& e = out.evidence;
+        const double any = static_cast<double>(std::accumulate(all.bases[l], all.bases[l] + 8, int64_t{0})),
+                     mean = all.any[l].all / static_cast<double>(std::max<int64_t>(1, probed)), budget = 3 * 50;
+        double share = 0, rate[8], best = -1;  // of the bases of a quality or better: their share, and how many bases
+                                               // of the library are such mistakes
+        int q = 1;
+        for (int b = 7; b >= 1; --b) {
+            share += static_cast<double>(all.bases[l][b]) / std::max(1.0, any);
+            rate[b] =
+                (b < 7 ? rate[b + 1] : 0) + static_cast<double>(all.wrong[l][b]) / std::max(1.0, all.any[l].all) / 3;
+            const int need =
+                static_cast<int>(chance_limit(mean * rate[b], budget, static_cast<uint32_t>(std::max(2.0, mean))));
+            double found = 0;
+            for (double f : kF) found += (1 - fewer(mean * share * f, need)) / static_cast<double>(kGrid);
+            const double balance = found - 3 * (1 - fewer(mean * rate[b], need));
+            if (balance > best) best = balance, q = b;
+        }
+        e.believed[l] = q;
+        e.error[l] = all.any[l].rate();
+        for (int b = 0; b < kDepthBins; ++b)
+            e.need[l][static_cast<size_t>(b)] = static_cast<uint8_t>(std::min<uint32_t>(
+                255, chance_limit(bin_depth(b) * rate[q], budget, static_cast<uint32_t>(bin_depth(b)))));
+    }
+    uint64_t every[2];  // matching bases are plentiful: about 200 million per library tell how often each kind occurs,
+                        // from evenly spread pieces of the genome
+    for (size_t l = 0; l < 2; ++l)
+        every[l] = static_cast<uint64_t>(
+            std::max(1.0, static_cast<double>(all.span[l]) / static_cast<double>(std::max<int64_t>(1, probed)) *
+                              static_cast<double>(bases) / 2e8));
+    const Tiling tiles = tile(6 * kIndexCell, true);
+    const int64_t n = tiles.size();
+    std::vector<WindowEvidence> part(static_cast<size_t>(n));
+    std::vector<std::unique_ptr<Totals>> totals;
+    std::vector<int64_t> now;  // the tasks whose evidence is held
+    const Evidence head = out.evidence;
+    const auto read = [&](const std::vector<int64_t>& which) {
+        std::vector<char> wanted(static_cast<size_t>(n), 0);
+        for (int64_t t : which) wanted[static_cast<size_t>(t)] = 1;
+        std::vector<int64_t> order;
+        for (int64_t t : tiles.order)
+            if (wanted[static_cast<size_t>(t)]) order.push_back(t);
+        in_parallel(
+            tiles, order, false, [] { return std::make_unique<Totals>(); },
+            [&](Worker& w, const Interval& iv, size_t t, Totals& mine) {
+                Window(iv, w.ref, w.reads, c, every, head, stride, mine, part[t]).examine();
+                if (iv.end ==
+                    tiles.window[tiles.task[t].second - 1].end) {  // done: gives back the room it did not need
+                    part[t].groups.shrink_to_fit();
+                    part[t].sites.shrink_to_fit();
+                }
+            },
+            [&](std::unique_ptr<Totals> mine) { totals.push_back(std::move(mine)); });
+        now.insert(now.end(), which.begin(), which.end());
+        double sites = 0;
+        for (int64_t t : which) sites += static_cast<double>(part[static_cast<size_t>(t)].sites.size());
+        return sites;
+    };
+    const auto merge = [&] {
+        std::sort(now.begin(), now.end());
+        out.evidence = head;
+        for (int w = 0; w < 2; ++w) out.molecules[w] = out.joined[w] = 0;
+        for (const auto& t : totals)
+            for (int w = 0; w < 2; ++w) {
+                out.molecules[w] += static_cast<double>(t->molecules[w]);
+                out.joined[w] += static_cast<double>(t->joined[w]);
+            }
+        // merge in a fixed order
+        Evidence& ev = out.evidence;
+        for (size_t w = 0; w < 2; ++w) {
+            double over = 0;
+            for (const auto& t : totals) over += static_cast<double>(t->bases_over[w]);
+            ev.span[w] = over / std::max(1.0, out.molecules[w]);
+            double covered = 0;
+            for (const auto& t : totals) {
+                covered += static_cast<double>(t->covered[w]);
+                for (size_t k = 0; k < kDistances; ++k) ev.shared[w][k] += static_cast<double>(t->shared[w][k]);
+            }
+            for (double& x : ev.shared[w]) x /= std::max(1.0, covered);
+        }
+        std::vector<double> cell(kLocusCells, 0.0), copy(12, 0.0);
+        std::map<uint32_t, std::array<double, 16>> codes[2];
+        std::vector<uint64_t> base_sum[2], plain[2];
+        const auto add = [](auto& to, const auto& from) {
+            for (size_t i = 0; i < from.size(); ++i)
+                to[i] += static_cast<typename std::decay_t<decltype(to)>::value_type>(from[i]);
+        };
+        for (int w = 0; w < 2; ++w) {
+            base_sum[w].assign(24 * kContexts * 8, 0);
+            plain[w].assign(kPlain, 0);
+        }
+        for (const auto& t : totals) {
+            ev.callable += static_cast<double>(t->callable);
+            add(ev.depth, t->depth);
+            add(cell, t->cell);
+            add(copy, t->copy);
+            for (int w = 0; w < 2; ++w) {
+                add(base_sum[w], t->bases[w]);
+                add(plain[w], t->plain[w]);
+                add(ev.lib[w].ctx_errors, t->errors[w]);
+                const CodeTable& k = t->codes[w];
+                for (size_t b = 0; b < k.code.size(); ++b)
+                    for (uint32_t q = 0; q < 8; ++q) {
+                        const auto& m = k.matches[b][q];
+                        if (m[0] || m[1] || m[2] || m[3])
+                            for (size_t a = 0; a < 4; ++a)
+                                codes[w][(k.code[b] << 3) | q][a] += static_cast<double>(m[a]);
+                    }
+                for (const auto& e : k.errors)
+                    codes[w][e.first / 12][4 + e.first % 12] += static_cast<double>(e.second);
+            }
+        }
+        double full[2][2] =
+            {};  // how many times more matching bases there are than were tallied, by library and kind of base
+        for (int w = 0; w < 2; ++w) {
+            double tallied[2] = {0, 0}, all[2] = {0, 0};
+            for (const auto& x : codes[w])
+                for (size_t a = 0; a < 4; ++a) tallied[a == 1 || a == 2] += x.second[a];
+            for (const auto& t : totals)
+                for (int g = 0; g < 2; ++g) all[g] += static_cast<double>(t->matching[w][g]);
+            for (int g = 0; g < 2; ++g) full[w][g] = tallied[g] > 0 ? all[g] / tallied[g] : 1.0;
+            for (auto& x : codes[w])
+                for (size_t a = 0; a < 4; ++a) x.second[a] *= full[w][a == 1 || a == 2];
+        }
+        totals.clear();
+        trim_heap_pages();
+        for (int w = 0; w < 2; ++w) {
+            for (int second = 0; second < 2; ++second)
+                for (int r = 0; r < 4; ++r)
+                    for (int a = 0; a < 4; ++a)
+                        for (int x = 0; x < 256; ++x)
+                            for (int q = 0; q < 8; ++q)
+                                if (a != r)
+                                    base_sum[w][context_cell(second, false, r, a, x, q)] +=
+                                        plain[w][(static_cast<size_t>((second * 4 + r) * 256 + x)) * 8 +
+                                                 static_cast<size_t>(q)];
+            for (size_t i = 0; i < base_sum[w].size(); ++i) {
+                const size_t r = i / (kContexts * 8) % 12 / 3;
+                ev.lib[w].ctx_bases[i] += static_cast<double>(base_sum[w][i]) * full[w][r == 1 || r == 2];
+            }
+        }
+        // every combination of covariates gets a number
+        const int64_t m = static_cast<int64_t>(now.size());
+        std::vector<std::atomic<bool>> occurs(size_t{1} << kCodeBits);
+    NOISE_OMP(omp parallel for schedule(dynamic, 8) num_threads(std::max(1, threads)))
+    for (int64_t i = 0; i < m; ++i) {
+        const WindowEvidence& p = part[static_cast<size_t>(now[static_cast<size_t>(i)])];
+        for (const Site& s : p.sites)
+            for (int w = 0; w < 2; ++w) {
+                GroupReader g(p.groups, s.at[w]);
+                while (g.next())
+                    if (!occurs[g.code].load(std::memory_order_relaxed))
+                        occurs[g.code].store(true, std::memory_order_relaxed);
+            }
+    }
+    for (const auto& of_library : codes)
+        for (const auto& x : of_library) occurs[x.first] = true;
+    std::vector<uint32_t> number(occurs.size(), 0);
+    for (uint32_t kind = 0; kind < occurs.size(); ++kind)
+        if (occurs[kind]) {
+            number[kind] = static_cast<uint32_t>(ev.code.size());
+            ev.code.push_back(kind);
+        }
+    for (int w = 0; w < 2; ++w) {
+        ev.lib[w].count.resize(ev.code.size());
+        for (const auto& x : codes[w]) ev.lib[w].count[number[x.first]] = x.second;
+    }
+    // Consecutive ranks are never farther apart than the original codes.
+    // Keep the observation order (and hence the floating-point sums), but
+    // refer to the smaller rate and lane tables directly throughout fitting.
+    NOISE_OMP(omp parallel for schedule(dynamic, 8) num_threads(std::max(1, threads)))
+    for (int64_t i = 0; i < m; ++i) {
+        WindowEvidence& p = part[static_cast<size_t>(now[static_cast<size_t>(i)])];
+        GroupBytes ranks;
+        ranks.reserve(p.groups.size());
+        for (Site& s : p.sites)
+            for (auto& at : s.at) {
+                GroupReader g(p.groups, at);
+                at[0] = static_cast<uint32_t>(ranks.size());
+                uint32_t last = 0;
+                while (g.next_alt()) {
+                    const uint32_t rank = number[g.code];
+                    append_group(ranks, rank - last, g.n);
+                    last = rank;
+                }
+                at[1] = static_cast<uint32_t>(ranks.size());
+                last = 0;
+                while (g.next()) {
+                    const uint32_t rank = number[g.code];
+                    append_group(ranks, rank - last, g.n);
+                    last = rank;
+                }
+                at[2] = static_cast<uint32_t>(ranks.size());
+            }
+        p.groups = GroupBytes(ranks.begin(), ranks.end());
+    }
+    double cells = 0, any = 0;
+    for (double x : cell) cells += x;
+    for (double x : copy) any += x;
+    for (size_t i = 0; i < kLocusCells; ++i) ev.cell_share[i] = cell[i] / std::max(1.0, cells);
+    for (size_t q = 0; q < 4; ++q) {
+        const double together = copy[q * 3] + copy[q * 3 + 1] + copy[q * 3 + 2];
+        for (size_t j = 0; j < 3; ++j) {
+            const double overall = (copy[j] + copy[3 + j] + copy[6 + j] + copy[9 + j] + 1) / (any + 3);
+            ev.copy_share[q][j] = (copy[q * 3 + j] + 3 * overall) / (together + 3);
+        }
+    }
+    std::map<std::string, int> chrom;
+    std::vector<int64_t> chrom_of(static_cast<size_t>(n));
+    std::map<int64_t, double> place;  // callable positions of every stretch
+    for (int64_t t : now) {
+        const std::string& name = tiles.window[tiles.task[static_cast<size_t>(t)].first].chrom;
+        const auto it = chrom.emplace(name, static_cast<int>(ev.chroms.size()));
+        if (it.second) ev.chroms.push_back(name);
+        chrom_of[static_cast<size_t>(t)] = it.first->second;
+        for (const auto& x : part[static_cast<size_t>(t)].place)
+            place[(chrom_of[static_cast<size_t>(t)] << 20) + x.first] += x.second;
+        for (const Site& s : part[static_cast<size_t>(t)].sites)
+            place[(chrom_of[static_cast<size_t>(t)] << 20) + (s.pos >> kPlaceBits)] += 0;
+    }
+    for (const auto& x : place) {
+        ev.place_key.push_back(x.first);
+        ev.place.push_back(x.second);
+    }
+    size_t sites = 0;
+    for (int64_t t : now) sites += part[static_cast<size_t>(t)].sites.size();
+    ev.sites.reserve(sites);
+    for (int64_t t : now) {
+        WindowEvidence& p = part[static_cast<size_t>(t)];
+        for (Site s : p.sites) {
+            s.chrom = static_cast<int32_t>(chrom_of[static_cast<size_t>(t)]);
+            s.place = static_cast<int32_t>(
+                std::lower_bound(ev.place_key.begin(), ev.place_key.end(),
+                                 (chrom_of[static_cast<size_t>(t)] << 20) + (s.pos >> kPlaceBits)) -
+                ev.place_key.begin());
+            s.part = static_cast<int32_t>(ev.groups.size());
+            ev.sites.push_back(s);
+        }
+        ev.groups.push_back(std::move(p.groups));
+        ev.probe.insert(ev.probe.end(), p.probe.begin(), p.probe.end());
+        for (int w = 0; w < 2; ++w)
+            for (int ax = 0; ax < kAxes; ++ax)
+                for (int j = 0; j < 2; ++j) ev.het_excess[w][ax][j] += p.het_excess[w][ax][j];
+        p = WindowEvidence{};
+    }
+    now.clear();
+    };
+    // stretches of four million bases; the first ones as evenly spread as the multiples of the golden ratio
+    const int64_t kStretch = static_cast<int64_t>(4e6);
+    std::vector<std::vector<int64_t>> stretch;
+    for (int64_t t = 0, length = kStretch; t < n; ++t) {
+        if (length >= kStretch) stretch.emplace_back(), length = 0;
+        stretch.back().push_back(t);
+        for (size_t i = tiles.task[static_cast<size_t>(t)].first; i < tiles.task[static_cast<size_t>(t)].second; ++i)
+            length += tiles.window[i].end - tiles.window[i].start;
+    }
+    std::vector<size_t> spread(stretch.size());
+    std::iota(spread.begin(), spread.end(), 0);
+    const auto place_of = [](size_t i) {
+        return static_cast<uint32_t>(i) * 2654435769u;
+    };
+    std::sort(spread.begin(), spread.end(), [&](size_t a, size_t b) { return place_of(a) < place_of(b); });
+    const auto take = [&](size_t from, size_t to) {
+        std::vector<int64_t> which;
+        for (size_t i = from; i < to; ++i)
+            which.insert(which.end(), stretch[spread[i]].begin(), stretch[spread[i]].end());
+        return read(which);
+    };
+    // as many as are thought to be needed, but at first eight and never more than four times as many as before
+    size_t done = 0;
+    double sites = 0;
+    while (done < spread.size() && sites < enough) {
+        const double wanted =
+            done ? std::min(4.0 * static_cast<double>(done),
+                            std::ceil((enough - sites) / std::max(1.0, sites) * static_cast<double>(done)))
+                 : 8;
+        const size_t to = std::min(spread.size(), done + std::max<size_t>(8, static_cast<size_t>(wanted)));
+        sites += take(done, to);
+        done = to;
+    }
+    merge();
+    trim_heap_pages();
+    use(out);
+    // Empty the large arrays before reading the next section. Use a named
+    // object here: aggregate temporaries can crash GCC 12 in this template.
+    const auto release = [&] {
+        Evidence empty;
+        out.evidence = std::move(empty);
+        trim_heap_pages();
+    };
+    release();
+    std::sort(spread.begin() + static_cast<std::ptrdiff_t>(done), spread.end());
+    const size_t together =
+        std::max<size_t>(8, static_cast<size_t>(enough / 4 / std::max(1.0, sites) * static_cast<double>(done)));
+    for (size_t to; done < spread.size(); done = to) {
+        to = std::min(spread.size(), done + together);
+        take(done, to);
+        merge();
+        trim_heap_pages();
+        use(out);
+        release();
+    }
+}
+
+}  // namespace solvus::noise

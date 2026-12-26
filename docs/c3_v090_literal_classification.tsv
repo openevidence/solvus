@@ -1,0 +1,114 @@
+file	line	name	expr	class	notes
+src/solvus_core/noise_field.hpp	62	kInherited	1e-3	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	91	kCodeBits	22, kMaxLevels = 8	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	109	kRuns	13, kContexts = 256 + kRuns * kRuns, kClasses6 = 6	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	110	kErrorKinds	3 * kClasses6	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	130	kRateSteps	16, kRateBins = 30 * kRateSteps	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	167	kMost	(1u << 10) - 1	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	207	kDepthBins	160	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	239	kDistances	80	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	277	kFewSeen	5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	284	kManyHere	64, kManyThere = 200	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	595	kNeighbours	25	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	842	kGrid	25	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	845	kHalf	20	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	854	kNone	-1e300	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/noise_field.hpp	872	kShares	9	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	874	kNoiseClasses	10, kVersions = 12	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	949	kPlaces	41	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	950	kPlaceStep	.1	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	982	kFaint	24	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	1108	kSpots	12	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	1200	kDeepest	64, kFewest = 5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	1275	kChannels	kClasses6 * ErrorRates::kNeighbours	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	1287	kPartners	7	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	1387	kFine	97	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	1414	kTurns	4	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	2088	kCells	8	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	2212	kDensest	1e-3	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	2974	kTypicalRate	1e-6, kUncommon = .05	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	2975	kAbove	6, kApart = kAbove + kFaint	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	2976	kFaintest	3e-4, kStep = .35	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	2978	kRivals	3	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	3167	kRates	kGrid + 1 + kRivals	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	3271	kMostTurns	300	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_field.hpp	3272	kSettled	.01	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	3328	kLeastSpread	.05	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	3329	kTried	48	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	3965	kNoCopy	.01	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	4060	kTimes	40	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	4363	kCycle	8	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_reads.hpp	476	kFar	int64_t{1} << 62	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/noise_reads.hpp	536	kMostShared	kLevels[kLinked] - 1	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_reads.hpp	1056	kDensityBins	96	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_reads.hpp	1348	kStretch	1024	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/noise_reads.hpp	1352	kFarEnough	64	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_reads.hpp	1376	kHaplotype	24	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_reads.hpp	1483	kWindowBases	2000000	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/noise_reads.hpp	1486	kPileUp	1 << 25	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_reads.hpp	1535	kDrawn	64	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	25	kPrior	10	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	26	kMost	7	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	27	kNone	-1e300	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/indel_model.hpp	33	kShares	17	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	36	kFine	kShares + 4	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	39	kLogStep	.3	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	40	kHalf	.5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	41	kInheritable	.3	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	45	kStep	.55	CLIFF/HEURISTIC	0.5x/1x/2x amp_ind_f1=0.84849/0.82353/0.77419; amp_snv=0.97880 flat; depth_null=0/0
+src/solvus_core/indel_model.hpp	46	kLeans	13, kCopyRatios = 13, kTumourShares = 25, kNormalShares = kLeans + 2	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	51	kNodes	7	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	54	kGroups	4	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	58	kSorts	kLooks + 2, kGood = kLooks, kLike = kLooks + 1	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	59	kParts	5	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	386	kLeakPoints	2 * kFine	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	447	kMore	.02	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	617	kLeast	.02	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	705	kSorted	2 * kLengthClasses, kPairs = 2 * kSorted	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	720	kUsualTilt	.25	CLIFF/HEURISTIC	0.5x/1x/2x amp_ind_f1=0.77419/0.82353/0.82353; amp_snv=0.97880 flat; depth_null=0/0
+src/solvus_core/indel_model.hpp	761	kUsualBirth	1e-4	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	871	kStrange	5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	960	kTimes	4	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	1357	kHopeless	7	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	1414	kFar	10	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/indel_model.hpp	1625	kContrast	30	CLIFF/HEURISTIC	0.5x/1x/2x amp_ind_f1=0.84849/0.82353/0.84849; amp_snv=0.97880 flat; depth_null=0/0
+src/solvus_core/indel_model.hpp	1972	kEnough	1e5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	2054	kAsked	20000	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	2241	kEventBlock	256	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	2445	kUsual	1e-2	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_model.hpp	2513	kMostCopies	20	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_model.hpp	2564	kSample	40000	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	47	kAllLevels	first_level(kLooks)	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_reads.hpp	50	kQualities	5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	52	kSteps	14, kSame = 6, kOther = 13	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_reads.hpp	68	kLeastIntron	30, kWays = 8	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	81	kSpread	64	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_reads.hpp	160	kFlank	5	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	161	kPad	1200	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	162	kReach	150	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	163	kTile	1 << 18	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_reads.hpp	599	kLeastMapping	20	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	768	kLongest	1000	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	828	kLeastClip	10, kFarthest = 250	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	864	kLost	12	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	922	kOften	.02	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	966	kPlenty	12	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	967	kWindow	64	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_reads.hpp	968	kShapes	32	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/indel_reads.hpp	989	kNever	-1e300	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/indel_reads.hpp	1336	kHopeless	20	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/indel_reads.hpp	1406	kSure	.99	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/snv_caller.cpp	59	kSitesToLearnFrom	4e6	INFRA/TILE	Grid/discretization/capacity/numerical-guard constant
+src/solvus_core/snv_caller.cpp	151	kStretch	int64_t{1} << noise::kPlaceBits	INFRA/TILE	Sentinel / tile-size infrastructure constant
+src/solvus_core/indel_caller.cpp	53	kStretchesToLearnFrom	1e6	EMPIRICAL_UNSWEPT	Pair-learned EM prior/regularization scale (inventoried; queued for canonicalization)
+src/solvus_core/noise_field.hpp	4434	bma_m0_eps	1e-3	HARMLESS_FLAT	0.5x/1x/2x amp_snv=0.97880 flat, amp_ind=0.82353 flat, depth_null=0/0
+src/solvus_core/noise_field.hpp	1081	kContrast	0.05	EMPIRICAL_UNSWEPT	Covariate contrast scale in NoiseField::show
+src/solvus_core/noise_field.hpp	4364	kWatch	24	INFRA/TILE	Pre-admission EM warmup cycle count (3 * kCycle)
+src/solvus_core/noise_reads.hpp	1484	kIndexCell	16384	INFRA/TILE	Local paralog hash index cell width
+src/solvus_core/indel_alleles.hpp	33	kMostCells	4000000	INFRA/TILE	DP alignment cell allocation cap
+src/solvus_core/indel_alleles.hpp	37	kSwap	5	EMPIRICAL_UNSWEPT	Banded local realignment mismatch penalty
+src/solvus_core/indel_alleles.hpp	37	kOpen	6	EMPIRICAL_UNSWEPT	Banded local realignment gap-open penalty
+src/solvus_core/indel_alleles.hpp	37	kBase	1	EMPIRICAL_UNSWEPT	Banded local realignment gap-extend penalty
+src/solvus_core/indel_alleles.hpp	192	kLongestUnit	6	INFRA/TILE	Maximum STR repeat motif length (1..6 bp)
+src/solvus_core/indel_alleles.hpp	231	kUnits	5	INFRA/TILE	Repeat-unit class count
+src/solvus_core/indel_alleles.hpp	238	kLengthClasses	8	INFRA/TILE	Indel length stratification bin count

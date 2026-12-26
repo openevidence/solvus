@@ -16,6 +16,8 @@
 #include "solvus_core/math_utils.hpp"
 #include "solvus_core/models.hpp"
 #include "solvus_core/ploidy_hmm.hpp"
+#include "solvus_core/indel_caller.hpp"
+#include "solvus_core/snv_caller.hpp"
 
 namespace py = pybind11;
 
@@ -421,6 +423,67 @@ std::tuple<double, double, double, double, double, double> py_score_somatic_locu
 }
 
 #ifdef SOLVUS_HAVE_HTSLIB
+// Small somatic variants with models learned from the pair itself: single bases first, then insertions and deletions,
+// which are told what the single bases showed. Same tuple layout as the calls of scan_somatic_htslib.
+py::dict py_call_pair(
+    const std::string& tumor_bam,
+    const std::string& normal_bam,
+    const std::string& ref_fasta,
+    const std::vector<std::tuple<std::string, int64_t, int64_t, int32_t>>& iv_tuples,
+    int threads
+) {
+    std::vector<solvus::SnvInterval> ivs;
+    ivs.reserve(iv_tuples.size());
+    for (const auto& t : iv_tuples) ivs.push_back({std::get<0>(t), std::get<1>(t), std::get<2>(t), std::get<3>(t)});
+    solvus::SnvReport rep;
+    solvus::IndelReport ind;
+    std::vector<solvus::SnvCall> found;
+    std::vector<solvus::IndelCall> indels;
+    {
+        py::gil_scoped_release rel;
+        found = solvus::call_snvs(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep);
+        if (!rep.barcoded) indels = solvus::call_indels(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep, ind);
+    }
+    py::list calls;
+    const auto append = [&](const auto& c, const std::string& ref, const std::string& alt, bool is_indel) {
+        calls.append(py::make_tuple(
+            c.chrom, c.pos0 + 1, ref, alt, std::string(c.filter), c.vaf,
+            c.t_dp, c.t_ref, c.t_alt, c.n_dp, c.n_alt, c.log_bf, c.post, c.f1r2, c.f2r1, c.fwd, c.rev, 0, c.segment, is_indel
+        ));
+    };
+    for (const auto& c : found) append(c, std::string(1, c.ref), std::string(1, c.alt), false);
+    for (const auto& c : indels) append(c, c.ref, c.alt, true);
+    py::dict d;
+    d["calls"] = calls;
+    d["iterations"] = rep.iterations;
+    d["callable_bp"] = rep.callable;
+    d["somatic_events"] = rep.somatic;
+    d["private_events_normal"] = rep.private_normal;
+    d["log_evidence_somatic_population"] = rep.log_evidence;
+    d["somatic_population_probability"] = rep.population;
+    d["artifact_sites"] = py::make_tuple(rep.artifacts[0], rep.artifacts[1], rep.artifacts[2]);
+    d["error_sites"] = rep.error_sites;
+    d["error_sites_expected"] = rep.expected_error_sites;
+    d["same_end_pairs"] = py::make_tuple(rep.pairs[0][0], rep.pairs[1][0]);
+    d["same_end_copies"] = py::make_tuple(rep.copies[0][0], rep.copies[1][0]);
+    d["shifted_end_pairs"] = py::make_tuple(rep.pairs[0][1], rep.pairs[1][1]);
+    d["shifted_end_copies"] = py::make_tuple(rep.copies[0][1], rep.copies[1][1]);
+    d["strand_unevenness"] = py::make_tuple(rep.strand_design[0], rep.strand_design[1]);
+    d["allele_fractions"] = rep.fractions;
+    d["somatic_by_fraction"] = rep.found;
+    d["tumor_in_normal"] = rep.tumour_in_normal;
+    d["tumor_in_normal_log_odds"] = rep.tumour_in_normal_odds;
+    py::list lost;
+    for (const auto& v : rep.lost) lost.append(py::make_tuple(v.chrom, v.start, v.end));
+    d["normal_lost_a_copy"] = lost;
+    d["somatic_where_lost"] = rep.somatic_where_lost;
+    d["barcoded"] = rep.barcoded;
+    d["indel_rounds"] = ind.rounds;
+    d["indel_stretches"] = ind.stretches;
+    d["indel_events"] = py::make_tuple(ind.somatic, ind.normal_only, ind.both, ind.tumour_errors);
+    return d;
+}
+
 py::dict py_scan_somatic_htslib(
     const std::string& tumor_bam,
     const std::string& normal_bam,
@@ -428,8 +491,16 @@ py::dict py_scan_somatic_htslib(
     const std::vector<std::tuple<std::string, int64_t, int64_t, int32_t>>& iv_tuples,
     int threads,
     const std::string& germline_vcf = "",
-    const std::string& pon_vcf = ""
+    const std::string& pon_vcf = "",
+    const std::vector<double>& known_somatic = {},
+    double known_tumor_in_normal = 0.0
 ) {
+    solvus::KnownSnvs known;
+    if (!known_somatic.empty()) {
+        if (known_somatic.size() != known.found.size()) throw std::invalid_argument("known_somatic: one number for each allele fraction of the grid");
+        std::copy(known_somatic.begin(), known_somatic.end(), known.found.begin());
+        known.tumor_in_normal = known_tumor_in_normal;
+    }
     std::vector<solvus::Interval> ivs;
     ivs.reserve(iv_tuples.size());
     for (const auto& t : iv_tuples) {
@@ -438,7 +509,9 @@ py::dict py_scan_somatic_htslib(
     solvus::ScanResult sr;
     {
         py::gil_scoped_release rel;
-        sr = solvus::scan_and_call_htslib(tumor_bam, normal_bam, ref_fasta, ivs, threads, germline_vcf, pon_vcf);
+        // The large native call tables from call_pair are now out of scope.
+        solvus::trim_heap_pages();
+        sr = solvus::scan_and_call_htslib(tumor_bam, normal_bam, ref_fasta, ivs, threads, germline_vcf, pon_vcf, known_somatic.empty() ? nullptr : &known);
     }
 
     py::list calls;
@@ -543,6 +616,8 @@ py::tuple py_collapse_microhaplotypes_htslib(
             tumor_bam, normal_bam, ref_fasta, seg_chroms,
             hs, hp, hd, ha, static_cast<std::size_t>(n), threads
         );
+        // The per-worker read lists are no longer live.
+        solvus::trim_heap_pages();
     }
     const py::ssize_t m = static_cast<py::ssize_t>(mr.seg.size());
     py::array_t<int32_t> o_seg(m), o_dp(m), o_alt(m);
@@ -676,8 +751,42 @@ static py::tuple sccnv_chr_parity_sums_cpp(
     return py::make_tuple(d_out, k_out);
 }
 
+// Scatter rows by copy state without first making an observations × weights
+// table. Each output column is accumulated in the input's variant order.
+static py::array_t<double> ordered_clone_counts(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& weights,
+    const py::array_t<py::ssize_t, py::array::c_style>& index,
+    const py::array_t<py::ssize_t, py::array::c_style>& group, py::ssize_t groups) {
+    if (weights.ndim() != 2 || index.ndim() != 1 || group.ndim() != 1 ||
+        index.size() != group.size() || groups < 1 || groups > index.size())
+        throw std::invalid_argument("inconsistent count table dimensions");
+    const py::ssize_t n = index.size(), rows = weights.shape(0), width = weights.shape(1);
+    constexpr auto capacity = std::numeric_limits<py::ssize_t>::max() / static_cast<py::ssize_t>(sizeof(double));
+    if (width < 1 || groups > capacity / width || rows > capacity / width)
+        throw std::invalid_argument("invalid count table size");
+    if (reinterpret_cast<std::uintptr_t>(weights.data()) % alignof(double) ||
+        reinterpret_cast<std::uintptr_t>(index.data()) % alignof(py::ssize_t) ||
+        reinterpret_cast<std::uintptr_t>(group.data()) % alignof(py::ssize_t))
+        throw std::invalid_argument("unaligned count table");
+    py::array_t<double> out({groups, width});
+    double* const sums = out.mutable_data();
+    std::fill_n(sums, groups * width, 0.0);
+    const py::ssize_t *take = index.data(), *state = group.data();
+    const double* input = weights.data();
+    for (py::ssize_t i = 0; i < n; ++i) {
+        const py::ssize_t r = take[i], s = state[i];
+        if (r < 0 || r >= rows || s < 0 || s >= groups)
+            throw std::invalid_argument("count table index out of bounds");
+        const double* w = input + r * width;
+        double* seen = sums + s * width;
+        for (py::ssize_t c = 0; c < width; ++c) seen[c] += w[c];
+    }
+    return out;
+}
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "SOLVUS C++20 collapsed variational Bayes and joint EM core";
+    m.def("_ordered_clone_counts", &ordered_clone_counts);
     m.def("sccnv_column_stats_and_hashes", &sccnv_column_stats_and_hashes_cpp);
     m.def("sccnv_chr_parity_sums", &sccnv_chr_parity_sums_cpp);
 #ifdef SOLVUS_HAVE_HTSLIB
@@ -687,7 +796,11 @@ PYBIND11_MODULE(_core, m) {
     m.def("scan_somatic_htslib", &py_scan_somatic_htslib,
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
           py::arg("intervals"), py::arg("threads") = 4,
-          py::arg("germline_vcf") = "", py::arg("pon_vcf") = "");
+          py::arg("germline_vcf") = "", py::arg("pon_vcf") = "",
+          py::arg("known_somatic") = std::vector<double>{}, py::arg("known_tumor_in_normal") = 0.0);
+    m.def("call_pair", &py_call_pair,
+          py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
+          py::arg("intervals"), py::arg("threads") = 4);
     m.def("collapse_microhaplotypes_htslib", &py_collapse_microhaplotypes_htslib,
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
           py::arg("seg_chroms"), py::arg("het_seg"), py::arg("het_pos"),

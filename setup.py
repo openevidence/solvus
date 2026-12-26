@@ -117,7 +117,7 @@ class SolvusBuildExt(build_ext):
         for ext in self.extensions:
             ext.include_dirs.append(pybind11.get_include())
             ext.include_dirs.append(str(Path(__file__).resolve().parent / "src"))
-            compile_args = ["-std=c++20", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"]
+            compile_args = ["-std=c++20", "-O3", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"]
             link_args: list[str] = []
             if sys.platform == "darwin":
                 compile_args.extend(["-stdlib=libc++", "-mmacosx-version-min=11.0"])
@@ -144,7 +144,7 @@ class SolvusBuildExt(build_ext):
 ext_modules = [
     Extension(
         "solvus._core",
-        sources=["src/solvus_core/bindings.cpp", "src/solvus_core/ploidy_hmm.cpp"],
+        sources=["src/solvus_core/bindings.cpp", "src/solvus_core/ploidy_hmm.cpp", "src/solvus_core/snv_caller.cpp", "src/solvus_core/indel_caller.cpp"],
         depends=sorted(glob.glob("src/solvus_core/*.hpp")),
         language="c++",
     )
