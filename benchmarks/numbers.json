@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "license": "Apache-2.0",
-  "source_sha256": "f5651c08209a5b4f7bce9526169de5d6f89cdb9df952da847a90bbd0a42eca3e",
+  "source_sha256": "b3bb4d9583f2ce212d3c52ad17db001cfc2931ceea850b54ef6a8190d769e8bc",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -13444,5 +13444,82 @@
     },
     "pytest_count": 293,
     "pytest_files": 38
+  },
+  "v014_release": {
+    "base_version": "0.13.0",
+    "base_commit": "9298c23c6d7bdcccc53038f49a0aa5c3a4712e3f",
+    "source_sha256": "b3bb4d9583f2ce212d3c52ad17db001cfc2931ceea850b54ef6a8190d769e8bc",
+    "open_11_sr_snv_mean": {
+      "v013": 0.855494,
+      "v014": 0.855494,
+      "delta_pp": 0.0
+    },
+    "open_11_sr_indel_mean": {
+      "v013": 0.590224,
+      "v014": 0.592228,
+      "delta_pp": 0.2004
+    },
+    "open_11_sr_wall_s": {
+      "v013": 656.47,
+      "v014": 694.87,
+      "speedup": 0.9447
+    },
+    "core_20_wall_s": {
+      "v013": 1293.06,
+      "v014": 1446.8,
+      "speedup": 0.8937
+    },
+    "extra_5_lr_wall_s": {
+      "v013": 885.86,
+      "v014": 1020.6,
+      "speedup": 0.868
+    },
+    "peak_rss_drops_of_25": 25,
+    "sub_gib_core_of_20": 19,
+    "sub_gib_all_of_25": 22,
+    "normal_vs_normal_controls_zero_fp": "21/21",
+    "bgzf_hifi_chr19_l1_eq_l9": {
+      "exact_pass_match": true,
+      "snv": 125,
+      "ind": 158,
+      "sv": 1,
+      "pass_sha": "08d118214550c03a"
+    },
+    "determinism_hg008_hifi_chr20_16t_eq_7t": {
+      "t16_r1": {
+        "pass_sha": "a872dd02b7b44c02",
+        "snv": 265,
+        "ind": 208,
+        "sv": 1,
+        "wall_s": 167.91
+      },
+      "t16_r2": {
+        "pass_sha": "a872dd02b7b44c02",
+        "snv": 265,
+        "ind": 208,
+        "sv": 1,
+        "wall_s": 162.89
+      },
+      "t7": {
+        "pass_sha": "a872dd02b7b44c02",
+        "snv": 265,
+        "ind": 208,
+        "sv": 1,
+        "wall_s": 225.27
+      },
+      "exact_16r1_eq_16r2": true,
+      "exact_16_eq_7": true
+    },
+    "c3_inventory_v014": {
+      "total": 183,
+      "INFRA/TILE": 96,
+      "DERIVED": 34,
+      "CLIFF/HEURISTIC": 27,
+      "HARMLESS_FLAT": 26
+    },
+    "pytest_count": 306,
+    "pytest_files": 41,
+    "compilers_passed": 9,
+    "pysam_only_ok": "PYSAM_ONLY_OK 0.14.0"
   }
 }

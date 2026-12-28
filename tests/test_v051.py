@@ -11,7 +11,7 @@ from solvus import sccnv as sc
 
 
 def test_version_is_051() -> None:
-    assert solvus.__version__ == "0.13.0"
+    assert solvus.__version__ == "0.14.0"
 
 
 def test_class_log_weights_normalized_everywhere() -> None:

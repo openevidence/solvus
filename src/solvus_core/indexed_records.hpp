@@ -52,6 +52,8 @@ public:
     const hts_itr_t* operator->() const noexcept { return it_.get(); }
     void reset(hts_itr_t* it = nullptr) {
         it_.reset(it);
+        tid_ = -1;
+        start_ = -1;
         ordinal_.clear();
     }
     int next(samFile* file, bam1_t* record) {

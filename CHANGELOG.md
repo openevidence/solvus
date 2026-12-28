@@ -2,6 +2,22 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.14.0] - 2026-12-28
+
+### Added
+- Place- and library-level somatic gap-spread law (`src/solvus_core/gap_spread.hpp`, `gap_model.hpp`, `gap_laws.hpp`, `gap_places.hpp`) separating true somatic indels from locus- and library-specific slippage and alignment spread.
+- Reversible sub-GiB pending-window and single-coordinate site-projection streaming (`src/solvus_core/gap_reads.hpp`, `bam_scanner.hpp`, `noise_reads.hpp`) with full 32-bit ULEB128 insertion-string serialization, carried-base journal preservation, and independent per-library FASTA handles for `SEQ='='` decoding.
+- Reproducible multi-thread tie resolution via new strict tie-breaking orders (`seq` per-site order in `gap_model.hpp::how_uneven::seen` and arrival-independent `Pending` pre-sort in `gap_reads.hpp`) (verified identical across `16`, `16`, and `7` threads on `HG008 HiFi chr20` and across `1` vs `4` threads in simulation).
+- 49-point profile map grid search over mixing weight `a` with boundary-repelling `+0.5 * log(a * (1 - a))` prior (`beta(1/2, 1/2)` on the log-odds scale) in `Model::whose_shares` (`src/solvus_core/gap_model.hpp`).
+- Regression suites `tests/test_gap_window_order.py`, `tests/test_reader_boundaries.py`, `tests/test_v014_guards.py` (empty-contig invariance and `1t == 4t` long-read determinism), and extended `tests/test_gaps.py` (`11 / 16 -> 16 / 16` checks passed across the 4 suites; `306 / 306` tests across `41 / 41` files, `0` skips).
+
+### Verified Benchmarks (`0.13.0` -> `0.14.0`, 16-thread warm `AB / BA`)
+- **Peak host memory lowered in `25 of 25` runs** (up to `2.51x` leaner; `22 / 25` runs stay under `1 GiB`, up from `7 / 25` in `0.13.0`, including `19 / 20` core benchmarks; `COLO829 ONT chr20` `-1,245 MiB`, `SEQC2 chr16` `-723 MiB`).
+- **Open 11-dataset Illumina mean:** SNV unchanged at `0.8555` (`+0.00 pp`), indel `0.5902 -> 0.5922` (`+0.20 pp`; `SEQC2 WES +7.75 pp` to `0.8542`, `SEQC2 AmpliSeq +7.26 pp` to `0.9375`, `COLO829 chr20 +1.67 pp`, `GIAB ctDNA 2%/5%/10% +1.22/+0.47/+0.50 pp`, `SEQC2 FFPE +0.39 pp`).
+- **Long-read indels:** `HG008 ONT chr20` `0.1830 -> 0.2041` (`+2.11 pp`), `HG008 HiFi chr20` `0.8465 -> 0.8560` (`+0.95 pp`), `COLO829 ONT chr20` `0.1639 -> 0.1714` (`+0.75 pp`), `HG008 HiFi 15 Mb` `+0.28 pp`, `COLO829 HiFi chr20` `+0.28 pp`, `HG008 HiFi chr19` `+0.25 pp`.
+- **Nulls & invariance:** All `21 / 21` normal-vs-normal controls emit `0 SNV / 0 IND / 0 SV` (clinical `chr16` WGS-normal vs FFPE-normal both orders: live `0.13.0` `0` -> `0`); `HG008 HiFi chr20` verified identical across `16`, `16`, and `7` threads (`265` SNVs, `208` indels, `1` SV); `HG008 HiFi chr19` BGZF `level=1 == level=9` exact (`125` SNVs, `158` indels, `1` SV).
+- **Honest trade-offs:** Runtime is `0.88x` total across all 25 paired runs (`2,179 -> 2,467 s`; range `0.67x` to `1.04x`, `23 / 25` slower, `5` runs below `0.80x`, `HG008 ONT 15 Mb` `49%` slower [`20.8 -> 31.0 s`]; only `COLO829 chr20 25%` [`1.04x`] is faster in both AB/BA run orders, while `SEQC2 WGS chr16` [`1.02x` mean] disagreed across run orders: `108.0 -> 108.6 s` vs `109.5 -> 104.7 s`; `20` core runs `1,293.1 -> 1,446.8 s` [`0.89x`], `5` extra long-read runs `885.9 -> 1,020.6 s` [`0.87x`]). Indel F1 rises on `13 / 21` sets (up to `+7.75 pp` on `SEQC2 WES` and `+7.26 pp` on `SEQC2 AmpliSeq`) and falls on `8 / 21` (largest dip `-8.95 pp` on `COLO829 chr22`, `0` lost and `+17` extra calls; without `SEQC2 WES` and `SEQC2 AmpliSeq`, the remaining `9` Illumina sets average `-1.42 pp`; false-call counts rise on `15 / 21` sets and fall on `5`, dropping on `SEQC2 WES -8`, `HG008 ONT chr20 -7`, `SEQC2 AmpliSeq -4`, `SEQC2 FFPE -3`, and `GIAB ctDNA 1% -3`). Per-dataset dips: `HG008 ONT full chr19 (all truth alleles)` SNV (`0.8384 -> 0.8297`, `-0.87 pp`), `HG008 ONT full chr19 (all truth alleles)` indel (`0.0591 -> 0.0469`, `-1.22 pp`), `HG008 ONT 15 Mb` indel (`0.3721 -> 0.3556`, `-1.65 pp`), `HG008 Illumina full chr20` indel (`0.8880 -> 0.8807`, `-0.73 pp`), `HCC1395 PacBio HiFi chr20` indel (`0.3842 -> 0.3677`, `-1.65 pp`), `COLO829 PacBio HiFi chr20` SNV (`0.8985 -> 0.8976`, `-0.09 pp`), `SEQC2 WGS chr16 (Illumina)` indel (`0.6197 -> 0.5833`, `-3.64 pp`), `COLO829 chr22 (Illumina)` indel (`0.3000 -> 0.2105`, `-8.95 pp`), `COLO829 chr20 (25% tumor-file retention; 54.4% tumor reads, reused normal)` indel (`0.3448 -> 0.3077`, `-3.71 pp`), `GIAB ctDNA 1% VAF` indel (`0.4129 -> 0.4053`, `-0.76 pp`).
+
 ## [0.13.0] - 2026-12-28
 
 ### Added & Changed

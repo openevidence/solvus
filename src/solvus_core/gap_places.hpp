@@ -3,6 +3,7 @@
 // and how far the molecule can be trusted at every repeat. And where on the chromosome it lies: how much of each inherited
 // copy the tumour has kept there.
 #include "solvus_core/gap_laws.hpp"
+#include <span>
 
 namespace solvus::gap {
 
@@ -96,29 +97,66 @@ class Trust {
 
 // ---------------------------------------------------------------------------------------------------- places
 constexpr int kAlleles = 24;  // strings of a window that are looked at as alleles
+constexpr double kWorthACopy = .15;  // least share of the molecules that may be all there are of an inherited allele
 
 struct Group {  // molecules that tell the same
     uint32_t text = 0;
     uint8_t library : 1 = 0, copy : 2 = 0, reverse : 1 = 0, votes : 2 = 0, inside : 1 = 0;
-    uint8_t kin = 0;
+    uint8_t kin = 0, bases = 0;  // bases: number of the string that its changed ones come from, 0: none
     float n = 0;
 };
 struct Shares {  // the tumour's share of the first copy: at most two values and the logarithm of their chance
     int n = 0;
     double at[2] = {.5, .5}, log_weight[2] = {0, 0};
 };
+// One exact edge between an allele and one observed or inferred string.
+// Edges can move when a new column is added. Only store offsets across
+// mutations; views are borrowed by individual likelihood evaluations.
+struct EditView {
+    int8_t n;
+    uint8_t events;
+    float spread;
+    std::span<const Change> change;
+};
+
+struct EditMap {
+    struct Edge {
+        size_t start;
+        float spread;
+        int8_t n;
+        uint8_t events;
+    };
+    std::vector<Edge> edges;
+    std::vector<Change> edits;
+    Edge record(const Difference& d) {
+        const Edge e{edits.size(), d.spread, d.n, d.events};
+        if (d.n > 0) edits.insert(edits.end(), d.change.begin(), d.change.begin() + d.n);
+        return e;
+    }
+    void push_back(const Difference& d) { edges.push_back(record(d)); }
+    EditView operator[](size_t index) const {
+        const Edge& e = edges[index];
+        auto shown = std::span<const Change>(edits).subspan(e.start, static_cast<size_t>(std::max<int>(0, e.n)));
+        return {e.n, e.events, e.spread, shown};
+    }
+};
+
 struct Site {
     const Window* window = nullptr;
     double weight = 1;
     std::vector<std::string> text;     // what is left of the molecules' strings without changed bases, the reference first
     std::vector<int> left_of;          // of every string of the window: which of these is left of it
+    std::vector<int> bases_of;         // and the string of the window whose changed bases it has, -1: none
+    std::vector<int> with_bases;       // such strings
+    std::vector<uint8_t> run;          // for each of them and every allele: how long the allele's repeats are with those bases
     std::vector<int> commonest[2];     // of each: the window's string behind most of its molecules; of the tumour's
     std::vector<Text> allele;          // strings that may be alleles
     std::vector<int> text_of;          // which of the texts each is
     std::vector<int> allele_of;        // which allele each text is, -1: none
-    std::vector<Difference> difference;  // from every allele to every text
+    EditMap difference;  // from every allele to every text
     std::vector<int> fresh;            // alleles that may be new in the tumour
     int middle[2][3] = {{0, 0, 0}, {0, 0, 0}};  // allele nearest to what most molecules of a library and copy show
+    int either[2][2] = {{-1, -1}, {-1, -1}};    // the two that together are nearest to the molecules of a library without a label, -1: one is enough
     std::vector<Group> group;          // in order of library and strand
     int first[5] = {0, 0, 0, 0, 0};    // tumour forward and reverse, normal forward and reverse
     std::vector<uint8_t> tier;         // of every group: trust at each repeat of each allele, then at each change outside of them
@@ -129,10 +167,19 @@ struct Site {
     double normal_share = .5;          // of the first copy in the normal
     bool lost = false;                 // whether the normal has lost one of the two copies here
 
-    const Difference& from(int a, int text_number) const { return difference[static_cast<size_t>(a) * text.size() + static_cast<size_t>(text_number)]; }
-    const Difference& between(int a, int b) const { return from(a, text_of[static_cast<size_t>(b)]); }
+    EditView from(int a, int text_number) const { return difference[static_cast<size_t>(a) * text.size() + static_cast<size_t>(text_number)]; }
+    EditView between(int a, int b) const { return from(a, text_of[static_cast<size_t>(b)]); }
     bool no_labels() const { return !depth[0][1] && !depth[0][2] && !depth[1][1] && !depth[1][2]; }
-    const uint8_t* trust(size_t g, int a) const { return &tier[g * tiers + tier_at[static_cast<size_t>(a)]]; }
+    const uint8_t* trust(size_t g, int a) const { return tier.data() + (g * tiers + tier_at[static_cast<size_t>(a)]); }
+    // A changed base at its edge may join a repeat to another one: how many copies of the unit molecules of a group come from.
+    // A repeat that is a part of a longer one then has no errors of its own
+    static constexpr uint8_t kPartOfAnother = 128;
+    uint8_t copies(const Group& g, int a, size_t r) const { return g.bases ? run[(g.bases - 1U) * tiers + tier_at[static_cast<size_t>(a)] + r] : allele[static_cast<size_t>(a)].repeats[r].copies; }
+    int most_copies(int a, size_t r) const {  // with the changed bases of any
+        int n = allele[static_cast<size_t>(a)].repeats[r].copies;
+        for (size_t b = 0; b < with_bases.size(); ++b) n = std::max(n, run[b * tiers + tier_at[static_cast<size_t>(a)] + r] & ~kPartOfAnother);
+        return n;
+    }
 };
 
 class Preparer {
@@ -155,10 +202,21 @@ class Preparer {
         const Window& w = *s.window;
         s.tier_at.clear();
         s.tiers = 0;
-        for (const Text& a : s.allele) {
+        for (size_t a = 0; a < s.allele.size(); ++a) {
             s.tier_at.push_back(s.tiers);
-            s.tiers += a.repeats.size() + kMostChanges;
+            int plain = 0;
+            for (size_t t = 0; t < s.text.size(); ++t) {
+                const auto& d = s.from(static_cast<int>(a), static_cast<int>(t));
+                for (int j = plain; j < d.n; ++j)
+                    if (d.change[static_cast<size_t>(j)].repeat < 0) plain = j + 1;
+            }
+            // Other changes use a repeat's own slot. The unused suffix of
+            // each row is zero for every molecule, including in its sort key.
+            s.tiers += s.allele[a].repeats.size() + static_cast<size_t>(plain);
         }
+        // An empty key still needs an address for the comparison view.
+        if (!s.tiers) s.tiers = 1;
+        with_bases(s);
         struct One {
             Group g;
             uint32_t number;
@@ -167,31 +225,37 @@ class Preparer {
         std::vector<uint8_t> tier(w.molecule.size() * s.tiers, 0);
         for (size_t i = 0; i < w.molecule.size(); ++i) {
             const Molecule& m = w.molecule[i];
-            one[i].g = {static_cast<uint32_t>(s.left_of[m.text]), m.library, m.copy, m.reverse, m.votes, m.inside, static_cast<uint8_t>(kin_of(m.look)), static_cast<float>(m.n)};
+            const auto bases = std::find(s.with_bases.begin(), s.with_bases.end(), s.bases_of[m.text]);
+            one[i].g = {static_cast<uint32_t>(s.left_of[m.text]), m.library, m.copy, m.reverse, m.votes, m.inside, static_cast<uint8_t>(kin_of(m.look)), static_cast<uint8_t>(bases == s.with_bases.end() ? 0 : bases - s.with_bases.begin() + 1), static_cast<float>(m.n)};
             one[i].number = static_cast<uint32_t>(i);
             for (size_t a = 0; a < s.allele.size(); ++a) {
-                uint8_t* t = &tier[i * s.tiers + s.tier_at[a]];
-                const Difference& d = s.from(static_cast<int>(a), s.left_of[m.text]);
+                uint8_t* t = tier.data() + (i * s.tiers + s.tier_at[a]);
+                const EditView& d = s.from(static_cast<int>(a), s.left_of[m.text]);
                 if (d.n < 0) continue;  // nothing in common: no place of the one is known in the other
                 lowest_qualities(s.allele[a], d, &w.quality[m.quality], [&](size_t slot, int kind, int q) { t[slot] = static_cast<uint8_t>(trust.tier(m.library, kind, q, m.look)); });
             }
         }
-        const auto key = [&](const One& x) { return std::make_tuple(x.g.library, x.g.reverse, x.g.copy, x.g.votes, x.g.text, x.g.kin, x.g.inside); };
+        const auto key = [&](const One& x) { return std::make_tuple(x.g.library, x.g.reverse, x.g.copy, x.g.votes, x.g.text, x.g.kin, x.g.inside, x.g.bases); };
         const auto tiers_of = [&](const One& x) { return std::string_view(reinterpret_cast<const char*>(&tier[x.number * s.tiers]), s.tiers); };
         std::sort(one.begin(), one.end(), [&](const One& a, const One& b) {
             const auto x = key(a), y = key(b);
             return x != y ? x < y : tiers_of(a) != tiers_of(b) ? tiers_of(a) < tiers_of(b) : a.number < b.number;
         });
-        s.group.clear();
-        s.tier.clear();
+        size_t count = 0;
         for (size_t i = 0; i < one.size(); ++i) {
-            if (i && key(one[i]) == key(one[i - 1]) && tiers_of(one[i]) == tiers_of(one[i - 1])) {
-                s.group.back().n += one[i].g.n;
-                continue;
+            if (count && key(one[i]) == key(one[count - 1]) && tiers_of(one[i]) == tiers_of(one[count - 1]))
+                one[count - 1].g.n += one[i].g.n;
+            else {
+                one[count] = one[i];
+                ++count;
             }
-            s.group.push_back(one[i].g);
-            const uint8_t* t = &tier[one[i].number * s.tiers];
-            s.tier.insert(s.tier.end(), t, t + s.tiers);
+        }
+        s.group.resize(count);
+        s.tier.resize(count * s.tiers);
+        for (size_t i = 0; i < count; ++i) {
+            s.group[i] = one[i].g;
+            const uint8_t* from = tier.data() + one[i].number * s.tiers;
+            std::copy_n(from, s.tiers, s.tier.data() + i * s.tiers);
         }
         for (int b = 0; b < 5; ++b) s.first[b] = static_cast<int>(std::partition_point(s.group.begin(), s.group.end(), [&](const Group& g) { return g.library * 2 + g.reverse < b; }) - s.group.begin());
     }
@@ -206,7 +270,7 @@ class Preparer {
                 int n = 0, near = 0;
                 for (const Molecule& m : w.molecule) {
                     if (m.library != l || m.copy != c) continue;
-                    const Difference& d = s.from(a, s.left_of[m.text]);
+                    const EditView& d = s.from(a, s.left_of[m.text]);
                     n += m.n;
                     if (!d.n || (d.n == 1 && std::abs(d.change[0].size) <= unit_of(s.allele[static_cast<size_t>(a)], d.change[0]))) near += m.n;
                 }
@@ -219,7 +283,7 @@ class Preparer {
     // The lowest quality at every repeat of the allele as a molecule shows it, and at each change outside of repeats. f(slot,
     // kind, quality)
     template <class F>
-    static void lowest_qualities(const Text& a, const Difference& d, const uint8_t* quality, F&& f) {
+    static void lowest_qualities(const Text& a, const EditView& d, const uint8_t* quality, F&& f) {
         int length = a.size();
         for (int j = 0; j < d.n; ++j) length += d.change[static_cast<size_t>(j)].size;
         const auto lowest = [&](int from, int to) {  // from the base in front of `from` to the one at `to`
@@ -228,29 +292,72 @@ class Preparer {
             return q;
         };
         for (size_t k = 0; k < a.repeats.size(); ++k) {
-            const Repeat& r = a.repeats[k];
-            int from = r.from, to = r.to;
-            for (int j = 0; j < d.n; ++j) {
-                const Change& x = d.change[static_cast<size_t>(j)];
-                if (x.size > 0) {
-                    if (x.at < r.from) from += x.size;
-                    if (x.at <= r.to) to += x.size;
-                } else if (x.size < 0) {
-                    from -= std::clamp(r.from - x.at, 0, -x.size);
-                    to -= std::clamp(r.to - x.at, 0, -x.size);
-                }
-            }
-            f(k, r.kind, lowest(from, std::max(from, to)));
+            const auto [from, to] = moved(a.repeats[k], d);
+            f(k, a.repeats[k].kind, lowest(from, to));
         }
         for (int j = 0; j < d.n; ++j) {
             const Change& x = d.change[static_cast<size_t>(j)];
             if (x.repeat < 0) f(a.repeats.size() + static_cast<size_t>(j), kPlain, x.size ? lowest(x.shown, x.shown + std::max<int>(0, x.size)) : lowest(x.shown + 1, x.shown));
         }
     }
+    static std::pair<int, int> moved(const Repeat& r, const EditView& d) {  // where the repeat lies in the other string
+        int from = r.from, to = r.to;
+        for (int j = 0; j < d.n; ++j) {
+            const Change& x = d.change[static_cast<size_t>(j)];
+            if (x.size > 0) {
+                if (x.at < r.from) from += x.size;
+                if (x.at <= r.to) to += x.size;
+            } else if (x.size < 0) {
+                from -= std::clamp(r.from - x.at, 0, -x.size);
+                to -= std::clamp(r.to - x.at, 0, -x.size);
+            }
+        }
+        return {from, std::max(from, to)};
+    }
     static int unit_of(const Text& a, const Change& x) { return x.repeat < 0 ? 1 : a.repeats[static_cast<size_t>(x.repeat)].unit; }
 
   private:
     Comparer compare_;
+
+    // How long every repeat of every allele is with the changed bases of each string that has some
+    static void with_bases(Site& s) {
+        const Window& w = *s.window;
+        s.with_bases.clear();
+        for (const Molecule& m : w.molecule)
+            if (const int b = s.bases_of[m.text]; b >= 0 && std::find(s.with_bases.begin(), s.with_bases.end(), b) == s.with_bases.end() && s.with_bases.size() < 200) s.with_bases.push_back(b);
+        std::sort(s.with_bases.begin(), s.with_bases.end());
+        s.run.assign(s.with_bases.size() * s.tiers, 0);
+        for (size_t b = 0; b < s.with_bases.size(); ++b) {
+            const Text raw(w.text[static_cast<size_t>(s.with_bases[b])]);
+            for (size_t a = 0; a < s.allele.size(); ++a) {
+                const Text& t = s.allele[a];
+                const EditView d = s.from(static_cast<int>(a), s.left_of[static_cast<size_t>(s.with_bases[b])]);
+                uint8_t* run = &s.run[b * s.tiers + s.tier_at[a]];
+                std::vector<int> within(t.repeats.size(), -1);
+                for (size_t r = 0; r < t.repeats.size(); ++r) {
+                    const Repeat& x = t.repeats[r];
+                    run[r] = x.copies;
+                    if (d.n < 0) continue;
+                    const auto [from, to] = moved(x, d);
+                    int most = 0;
+                    for (size_t k = 0; k < raw.repeats.size(); ++k) {
+                        const Repeat& y = raw.repeats[k];
+                        if (const int common = std::min(to, y.to) - std::max(from, y.from); y.unit == x.unit && y.context[0] == x.context[0] && common > most) {
+                            most = common;
+                            within[r] = static_cast<int>(k);
+                        }
+                    }
+                    int gone = 0;
+                    for (int j = 0; j < d.n; ++j)
+                        if (const Change& c = d.change[static_cast<size_t>(j)]; c.repeat == static_cast<int>(r)) gone += c.size;
+                    run[r] = static_cast<uint8_t>(std::clamp((within[r] < 0 ? kLeastCopies - 1 : raw.repeats[static_cast<size_t>(within[r])].copies) - gone / x.unit, 1, kCopies - 1));
+                }
+                for (size_t r = 0; r < within.size(); ++r)
+                    for (size_t o = 0; o < within.size() && within[r] >= 0; ++o)
+                        if (o != r && within[o] == within[r] && (t.repeats[o].copies > t.repeats[r].copies || (t.repeats[o].copies == t.repeats[r].copies && o < r))) run[r] |= Site::kPartOfAnother;
+            }
+        }
+    }
 
     // Whether a gap is new is asked of strings freed from changed bases. A base differs because something else has changed
     // beside the gap or because it was misread, which its quality tells; neither speaks for or against the gap. Every string
@@ -270,9 +377,11 @@ class Preparer {
             Text raw;
             int freed;
             double log_p;
+            int number;
         };
         std::vector<Known> known;
         s.left_of.assign(n, 0);
+        s.bases_of.assign(n, -1);
         const auto add = [&](std::string t) {
             for (size_t k = 0; k < s.text.size(); ++k)
                 if (s.text[k] == t) return static_cast<int>(k);
@@ -301,6 +410,7 @@ class Preparer {
                 }
                 double best = 1e300;
                 std::string freed_best = shown;
+                const Known* from = nullptr;
                 for (const Known& k : known) {
                     const bool same = k.raw.s.size() == shown.size();
                     if ((same ? 0 : 4) - k.log_p >= best) continue;  // a gap costs four at the least
@@ -315,6 +425,7 @@ class Preparer {
                     if (same && other == 1) {
                         if (cost < best) {
                             best = cost;
+                            from = &k;
                             freed_best = s.text[static_cast<size_t>(k.freed)];
                         }
                         continue;
@@ -329,12 +440,18 @@ class Preparer {
                     }
                     if (cost < best) {
                         best = cost;
+                        from = &k;
                         freed_best = freed(k.raw, d, shown, s.text[static_cast<size_t>(k.freed)]);
                     }
                 }
                 s.left_of[b] = add(std::move(freed_best));
+                // they are its own if it is likelier to be an allele than another one with misread bases
+                if (molecules >= 2 && -std::log((molecules + .5) / (all + 1.)) < best)
+                    s.bases_of[b] = s.text[static_cast<size_t>(s.left_of[b])] == shown ? -1 : static_cast<int>(b);
+                else if (from && from->number && s.text[static_cast<size_t>(from->freed)] != from->raw.s)
+                    s.bases_of[b] = from->number;
             }
-            if (!b || (molecules >= 2 && known.size() < 16)) known.push_back({Text(shown), s.left_of[b], std::log((molecules + .5) / (all + 1.))});
+            if (!b || (molecules >= 2 && known.size() < 16)) known.push_back({Text(shown), s.left_of[b], std::log((molecules + .5) / (all + 1.)), static_cast<int>(b)});
         }
         for (int l = 0; l < 2; ++l) {
             s.commonest[l].assign(s.text.size(), -1);
@@ -346,7 +463,7 @@ class Preparer {
         }
     }
 
-    static double distance(const Text& a, const Difference& d) {
+    static double distance(const Text& a, const EditView& d) {
         if (d.n < 0) return 8;
         double s = 0;
         for (int j = 0; j < d.n; ++j) {
@@ -375,13 +492,14 @@ class Preparer {
         const auto make = [&](std::string t) {  // a string that no molecule shows: one more column in the table of differences
             for (size_t k = 0; k < s.text.size(); ++k)
                 if (s.text[k] == t) return static_cast<int>(k);
-            std::vector<Difference> wider;
+            std::vector<EditMap::Edge> wider;
+            wider.reserve(s.allele.size() * (s.text.size() + 1));
             for (size_t a = 0; a < s.allele.size(); ++a) {
-                const auto row = s.difference.begin() + static_cast<ptrdiff_t>(a * s.text.size());
+                const auto row = s.difference.edges.begin() + static_cast<ptrdiff_t>(a * s.text.size());
                 wider.insert(wider.end(), row, row + static_cast<ptrdiff_t>(s.text.size()));
-                wider.push_back(compare_(s.allele[a], t));
+                wider.push_back(s.difference.record(compare_(s.allele[a], t)));
             }
-            s.difference = std::move(wider);
+            s.difference.edges = std::move(wider);
             s.text.push_back(std::move(t));
             s.allele_of.push_back(-1);
             s.commonest[0].push_back(-1);
@@ -435,6 +553,7 @@ class Preparer {
                 middle = static_cast<int>(before);
             }
         }
+        for (size_t l = 0; l < 2; ++l) two_middles(s, commonest([l](const auto& c) { return c[l * 3]; }), s.either[l], [&](std::string x) { return put(make(std::move(x))); });
         // may be new: what two molecules of the tumour or more show, and what most of them show in one of the copies
         std::vector<std::pair<int, int>> v;
         for (size_t a = 0; a < s.allele.size(); ++a) {
@@ -442,10 +561,60 @@ class Preparer {
             int n = c[0] + c[1] + c[2];
             for (int k = 0; k < 3; ++k)
                 if (s.middle[0][k] == static_cast<int>(a) && s.depth[0][k] >= 3) n = std::max(n, 2);
+            if (s.either[0][0] == static_cast<int>(a) || s.either[0][1] == static_cast<int>(a)) n = std::max(n, 2);
             if (n >= 2) v.push_back({-n, static_cast<int>(a)});
         }
         std::stable_sort(v.begin(), v.end());
         for (size_t i = 0; i < v.size() && i < 8; ++i) s.fresh.push_back(v[i].second);
+    }
+
+    // Molecules without a label come from two copies, and in a long repeat hardly two of them may show the same: the two alleles
+    // that are together the nearest to all, each to a part of them that is worth a copy
+    template <class Put>
+    static void two_middles(Site& s, const std::vector<std::pair<int, int>>& texts, int (&two)[2], Put&& put) {
+        two[0] = two[1] = -1;
+        if (texts.size() < 3) return;  // these are alleles anyhow
+        std::vector<std::vector<double>> far;
+        double all = 0;
+        for (const auto& x : texts) all -= x.first;
+        const auto measure = [&] {
+            for (size_t a = far.size(); a < s.allele.size(); ++a) {
+                far.emplace_back();
+                for (const auto& x : texts) far.back().push_back(distance(s.allele[a], s.from(static_cast<int>(a), x.second)));
+            }
+        };
+        const auto cost = [&](size_t a, size_t b) {
+            double sum = 0, nearer = 0;  // to the first
+            for (size_t i = 0; i < texts.size(); ++i) {
+                const double x = far[a][i], y = far[b][i];
+                sum -= texts[i].first * std::min(x, y);
+                nearer -= x < y ? texts[i].first : x > y ? 0 : .5 * texts[i].first;
+            }
+            return std::min(nearer, all - nearer) < kWorthACopy * all ? 1e300 : sum;
+        };
+        double least = 1e299;
+        measure();
+        for (size_t a = 0; a < s.allele.size(); ++a)
+            for (size_t b = a + 1; b < s.allele.size(); ++b)
+                if (const double x = cost(a, b); x < least) {
+                    least = x;
+                    two[0] = static_cast<int>(a);
+                    two[1] = static_cast<int>(b);
+                }
+        if (two[0] < 0) return;
+        for (int it = 0; it < 4; ++it) {  // and what most of either part show, even if none shows all of it
+            const auto mine = static_cast<size_t>(two[it % 2]), other = static_cast<size_t>(two[1 - it % 2]);
+            std::vector<std::pair<int, int>> part;
+            for (size_t i = 0; i < texts.size(); ++i)
+                if (far[mine][i] < far[other][i]) part.push_back(texts[i]);
+            const size_t before = s.allele.size();
+            if (!put(majority(s, static_cast<int>(mine), part)) || s.allele.size() == before) continue;
+            measure();
+            if (const double x = cost(before, other); x < least) {
+                least = x;
+                two[it % 2] = static_cast<int>(before);
+            }
+        }
     }
 
     // What more than half of the molecules show in every repeat and between them, starting from one allele
@@ -454,7 +623,7 @@ class Preparer {
         std::map<std::pair<int, int>, std::map<std::pair<int, std::string>, int>> shown;  // repeat, or -1 and the place outside; size and bases
         int all = 0;
         for (const auto& [minus, t] : texts) {
-            const Difference& d = s.from(a, t);
+            const EditView& d = s.from(a, t);
             if (d.n < 0) continue;
             all -= minus;
             for (int j = 0; j < d.n; ++j) {

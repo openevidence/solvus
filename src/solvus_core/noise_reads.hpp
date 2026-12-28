@@ -9,8 +9,10 @@
 // with one constant c per library. No duplicate flags, no assay type: shotgun libraries come out near 1, amplicon
 // panels near 0. Where heterozygous sites are few, the other library steps in: its fragments are never copies of this
 // one's molecules, so the rate at which they land on the same coordinates is the rate of coincidences.
+#include <htslib/hts.h>
 #include <htslib/faidx.h>
 #include <htslib/sam.h>
+#include <type_traits>
 #include "solvus_core/indexed_records.hpp"
 
 #include <atomic>
@@ -602,15 +604,37 @@ class Stream {
     // Holds every read that starts before `to` and reaches beyond `from`; gives up when those held span more than
     // `most` positions, but not before `least`. Returns up to where all reads are held.
     int64_t read_until(int64_t from, int64_t to, int64_t least, size_t most) {
-        while (more && next->core.pos < to && (held.spanned <= most || next->core.pos < least)) {
-            if (bam_endpos(next.get()) > from) add_read(next.get(), held, library, from - kMargin, stop, survey);
+        // The last read may cross the budget. A cohort starting together can
+        // fit iff it fits with its longest span last. The sum except this
+        // longest span never decreases as the cohort grows.
+        int64_t last = -1;
+        size_t span = 0, longest = 0;
+        const auto count = [&](int64_t start, int64_t end) {
+            const auto n = static_cast<size_t>(end - start);
+            span += n;
+            longest = start == last ? std::max(longest, n) : n;
+            last = start;
+        };
+        // A partner may have ended the previous window earlier. Held reads
+        // are in file order; expired ones do not count in the new window.
+        for (const Read& r : held.reads)
+            if (r.end > from) count(r.start, r.end);
+        for (;;) {
+            if (last >= least && span - longest > most) return std::min(to, last);
+            if (!more || next->core.pos >= to) return to;
+            const int64_t p = next->core.pos;
+            if (p != last && p >= least && span > most) return p;
+            const int64_t end = bam_endpos(next.get());
+            if (end > from) {
+                add_read(next.get(), held, library, from - kMargin, stop, survey);
+                count(p, end);
+            }
             if (look_for_barcodes) {
                 ++reads;
                 barcoded += has_barcode(next.get());
             }
             more = advance();
         }
-        return more ? std::min<int64_t>(to, std::max<int64_t>(least, next->core.pos)) : to;
     }
     // Borrow the one full pile-up until the caller is done with the window.
     void take(const Interval& iv, const Reference& ref, ReadSet& out, bool again) {
@@ -1629,8 +1653,26 @@ inline uint32_t chance_limit(double lambda, double trials, uint32_t depth) {
 // ----------------------------------------------------------------------------------------------------------------
 // tallies of one thread
 struct CodeTable {                                           // molecules by covariate code
-    using Matches = std::array<std::array<uint32_t, 4>, 8>;  // [base quality][base]: the eight qualities of a code lie
-                                                             // next to each other; of a sample of the molecules
+    // Adjacent base qualities and bases; most rows never need a carry.
+    struct Matches {
+        std::array<uint8_t, 8 * 4> digit{};
+        using Extra = std::array<uint32_t, 8 * 4>;
+        std::unique_ptr<Extra> carry;
+        void add(size_t q, size_t base) {
+            const size_t i = 4 * q + base;
+            if (++digit[i]) return;
+            if (!carry) carry = std::make_unique<Extra>();
+            (*carry)[i] += 256;
+        }
+        std::array<uint32_t, 4> operator[](size_t q) const {
+            std::array<uint32_t, 4> result;
+            for (size_t b = 0; b < 4; ++b) {
+                const size_t i = 4 * q + b;
+                result[b] = digit[i] + (carry ? (*carry)[i] : 0);
+            }
+            return result;
+        }
+    };
     // The subscript omits quality. Split its remaining address bits in
     // half and allocate a leaf only when it acquires an actual count.
     static constexpr unsigned digits = kCodeBits - 3, low = digits / 2;
@@ -1686,7 +1728,52 @@ inline size_t context_cell(bool second, bool rev, int r, int a, int c, int quali
                8 +
            static_cast<size_t>(quality);
 }
+// While other tasks are being read, store the complete integer record in
+// the same variable-length alphabet as the molecule groups. Only the
+// collector can write it, and the rank assignment reads it just once.
+struct SiteJournal {
+    GroupBytes stream;
+    size_t records = 0;
+
+    template<class Record, class Visit>
+    static void fields(Record& s, Visit visit) {
+        visit(s.chrom); visit(s.pos); visit(s.place); visit(s.part);
+        visit(s.ref); visit(s.alt); visit(s.other); visit(s.cls); visit(s.group); visit(s.cell); visit(s.copy);
+        for (int i = 0; i != 2; ++i) {
+            visit(s.ctx[i]); visit(s.k[i]); visit(s.r[i]); visit(s.o[i]); visit(s.credible[i]);
+            for (auto& off : s.at[i]) visit(off);
+            visit(s.event[i]);
+        }
+        visit(s.fwd); visit(s.rev); visit(s.f1r2); visit(s.f2r1);
+    }
+
+    void seal(std::vector<Site>& sites) {
+        records += sites.size();
+        for (const Site& s : sites)
+            fields(s, [&](auto value) { append_number(stream, static_cast<uint32_t>(value)); });
+        std::vector<Site>().swap(sites);
+        stream.shrink_to_fit();
+    }
+
+    void open(std::vector<Site>& sites) {
+        size_t pos = 0;
+        sites.resize(records);
+        // The input is our own just-written stream, never a user file.
+        for (Site& s : sites) fields(s, [&](auto& value) {
+            uint32_t b = stream[pos++], x = b & 127u;
+            for (int shift = 7; b >= 128; shift += 7) {
+                b = stream[pos++];
+                x |= (b & 127u) << shift;
+            }
+            value = static_cast<std::remove_reference_t<decltype(value)>>(x);
+        });
+        GroupBytes().swap(stream);
+        records = 0;
+    }
+};
+
 struct WindowEvidence {
+    SiteJournal journal;
     std::vector<Site> sites;
     GroupBytes groups;
     std::map<int64_t, uint32_t> place;  // callable positions by stretch of the genome
@@ -1754,7 +1841,10 @@ class Window {
     const int64_t s0, e0;
     const size_t wide, length;
     Molecules mol[2];
-    Counts counts[2], good[2];  // molecules by allele, from s0; credible mismatches, from iv.start
+    Counts counts[2];
+    // Credible mismatch support is compared only with byte-valued needs.
+    using Credible = std::array<uint8_t, 4>;
+    std::vector<Credible> good[2];
     Counter::Shown shown[2];
     std::vector<int32_t> gap_cover;  // reads with a gap within 10 bases
     std::vector<int8_t> germline;    // alternative allele the normal carries, -1 none
@@ -2283,7 +2373,7 @@ class Window {
                 for (int64_t t = t_lo; t < t_hi; ++t)
                     if (t % apart == 0) add_seg(t * kDrawn, (t + 1) * kDrawn);
             }
-            good[w].assign(length, Count{});
+            good[w].assign(length, Credible{});
             het_levels[w].assign(hets.size(), Levels{});
             const ReadSet& s = sets[w];
             each_molecule(w, [&](const Fragment* f, int n) {
@@ -2291,8 +2381,10 @@ class Window {
                     Base o;
                     if (ref.at(p) < 0 || !molecule_base(s, f, n, p, true, o) || o.allele == ref.at(p)) return;
                     miss[w].push_back({static_cast<int32_t>(in(p)), static_cast<uint8_t>(o.allele), o.code});
-                    if (level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)])
-                        ++good[w][in(p)][static_cast<size_t>(o.allele)];
+                    if (level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)]) {
+                        auto& x = good[w][in(p)][static_cast<size_t>(o.allele)];
+                        if (x < UINT8_MAX) ++x;
+                    }
                 });
                 if (!hets.empty()) {
                     int64_t from = INT64_MAX, to = 0;
@@ -2391,7 +2483,7 @@ class Window {
                 recent = code >> 3;
                 block = &codes.at(code);
             }
-            ++(*block)[q][static_cast<size_t>(rb)];
+            block->add(q, static_cast<size_t>(rb));
             const int c = plain_context[i * 2 + rev];
             if (c >= 0) ++plain[(static_cast<size_t>(rev ? 3 - rb : rb) * 256 + static_cast<size_t>(c)) * 8 + q];
             if (flag[i])
@@ -2458,7 +2550,7 @@ class Window {
                     recent = c >> 3;
                     block = &codes.at(c);
                 }
-                ++(*block)[c & 7][static_cast<size_t>(x)];
+                block->add(c & 7, static_cast<size_t>(x));
                 ++plain[(static_cast<size_t>(x ^ flip) * 256 + static_cast<size_t>(around[i * 2])) * 8 + (c & 7)];
             }
         };
@@ -2577,7 +2669,7 @@ class Window {
                     }
                 }
             }
-            if (total(good[0][i]) + total(good[1][i]) == 0) continue;
+            if (good[0][i] == Credible{} && good[1][i] == Credible{}) continue;
             for (int a = 0; a < 4; ++a) {
                 if (a == rb || (good[0][i][static_cast<size_t>(a)] < static_cast<uint32_t>(need(0, p)) &&
                                 good[1][i][static_cast<size_t>(a)] < static_cast<uint32_t>(need(1, p))))
@@ -2867,7 +2959,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
             std::unique_ptr<Worker> w;
             auto mine = make();
             guard([&] { w = open(); });
-            NOISE_OMP(omp for schedule(dynamic, 1))
+            NOISE_OMP(omp for schedule(dynamic, 1) nowait)
             for (int64_t i = 0; i < n; ++i) {
                 const int64_t t = which[static_cast<size_t>(i)];
                 if (ok)
@@ -2877,8 +2969,9 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                               [&](const Interval& iv) { body(*w, iv, static_cast<size_t>(t), *mine); });
                     });
             }
+            w.reset();
             NOISE_OMP(omp critical(noise_finish))
-            finish(std::move(mine));
+            guard([&] { finish(std::move(mine)); });
         }
         if (!failure.empty()) throw std::runtime_error(failure);
         trim_heap_pages();
@@ -3028,7 +3121,41 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
     const Tiling tiles = tile(6 * kIndexCell, true);
     const int64_t n = tiles.size();
     std::vector<WindowEvidence> part(static_cast<size_t>(n));
-    std::vector<std::unique_ptr<Totals>> totals;
+    // Release each reader and its counters as soon as it has finished its work.
+    // Integer evidence can be added in arrival order, before conversion to the
+    // floating point values used in the model. Context corrections use unsigned
+    // modular subtraction, just as within a single reader.
+    std::unique_ptr<Totals> bank;
+    using CodeCounts = std::unordered_map<uint32_t, std::array<uint64_t, 16>>;
+    CodeCounts codes[2];
+    const auto add = [](auto& to, const auto& from) {
+        for (size_t i = 0; i < from.size(); ++i) to[i] += from[i];
+    };
+    const auto combine = [&](const Totals& t) {
+        if (!bank) bank = std::make_unique<Totals>();
+        bank->callable += t.callable;
+        add(bank->depth, t.depth);
+        add(bank->cell, t.cell);
+        add(bank->copy, t.copy);
+        for (int w = 0; w < 2; ++w) {
+            bank->molecules[w] += t.molecules[w];
+            bank->joined[w] += t.joined[w];
+            bank->bases_over[w] += t.bases_over[w];
+            bank->covered[w] += t.covered[w];
+            for (size_t i = 0; i < 2; ++i) bank->matching[w][i] += t.matching[w][i];
+            for (size_t i = 0; i < kDistances; ++i) bank->shared[w][i] += t.shared[w][i];
+            add(bank->bases[w], t.bases[w]);
+            add(bank->plain[w], t.plain[w]);
+            add(bank->errors[w], t.errors[w]);
+            const CodeTable& k = t.codes[w];
+            for (size_t b = 0; b < k.code.size(); ++b)
+                for (uint32_t q = 0; q < 8; ++q) {
+                    const auto& m = k.matches[b][q];
+                    if (m[0] || m[1] || m[2] || m[3]) add(codes[w][(k.code[b] << 3) | q], m);
+                }
+            for (const auto& e : k.errors) codes[w][e.first / 12][4 + e.first % 12] += e.second;
+        }
+    };
     std::vector<int64_t> now;  // the tasks whose evidence is held
     const Evidence head = out.evidence;
     const auto read = [&](const std::vector<int64_t>& which) {
@@ -3044,85 +3171,46 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                 if (iv.end ==
                     tiles.window[tiles.task[t].second - 1].end) {  // done: gives back the room it did not need
                     part[t].groups.shrink_to_fit();
-                    part[t].sites.shrink_to_fit();
+                    part[t].journal.seal(part[t].sites);
                 }
             },
             [&](std::unique_ptr<Totals> mine) {
                 for (auto& table : mine->codes) table.release_index();
-                totals.push_back(std::move(mine));
+                combine(*mine);
             });
         now.insert(now.end(), which.begin(), which.end());
         double sites = 0;
-        for (int64_t t : which) sites += static_cast<double>(part[static_cast<size_t>(t)].sites.size());
+        for (int64_t t : which) sites += static_cast<double>(part[static_cast<size_t>(t)].journal.records);
         return sites;
     };
     const auto merge = [&] {
         std::sort(now.begin(), now.end());
         out.evidence = head;
-        for (int w = 0; w < 2; ++w) out.molecules[w] = out.joined[w] = 0;
-        for (const auto& t : totals)
-            for (int w = 0; w < 2; ++w) {
-                out.molecules[w] += static_cast<double>(t->molecules[w]);
-                out.joined[w] += static_cast<double>(t->joined[w]);
-            }
-        // merge in a fixed order
         Evidence& ev = out.evidence;
-        for (size_t w = 0; w < 2; ++w) {
-            double over = 0;
-            for (const auto& t : totals) over += static_cast<double>(t->bases_over[w]);
-            ev.span[w] = over / std::max(1.0, out.molecules[w]);
-            double covered = 0;
-            for (const auto& t : totals) {
-                covered += static_cast<double>(t->covered[w]);
-                for (size_t k = 0; k < kDistances; ++k) ev.shared[w][k] += static_cast<double>(t->shared[w][k]);
-            }
-            for (double& x : ev.shared[w]) x /= std::max(1.0, covered);
-        }
-        std::vector<double> cell(kLocusCells, 0.0), copy(12, 0.0);
-        std::map<uint32_t, std::array<double, 16>> codes[2];
-        std::vector<uint64_t> base_sum[2], plain[2];
-        const auto add = [](auto& to, const auto& from) {
-            for (size_t i = 0; i < from.size(); ++i)
-                to[i] += static_cast<typename std::decay_t<decltype(to)>::value_type>(from[i]);
-        };
+        auto t = std::move(bank);
+        if (!t) t = std::make_unique<Totals>();
+        auto& base_sum = t->bases;
+        const auto& plain = t->plain;
+        ev.callable = static_cast<double>(t->callable);
+        add(ev.depth, t->depth);
+        const auto& cell = t->cell;
+        const auto& copy = t->copy;
         for (int w = 0; w < 2; ++w) {
-            base_sum[w].assign(24 * kContexts * 8, 0);
-            plain[w].assign(kPlain, 0);
+            out.molecules[w] = static_cast<double>(t->molecules[w]);
+            out.joined[w] = static_cast<double>(t->joined[w]);
+            ev.span[w] = static_cast<double>(t->bases_over[w]) / std::max(1.0, out.molecules[w]);
+            for (size_t i = 0; i < kDistances; ++i)
+                ev.shared[w][i] = static_cast<double>(t->shared[w][i]) / std::max(1.0, static_cast<double>(t->covered[w]));
+            add(ev.lib[w].ctx_errors, t->errors[w]);
         }
-        for (const auto& t : totals) {
-            ev.callable += static_cast<double>(t->callable);
-            add(ev.depth, t->depth);
-            add(cell, t->cell);
-            add(copy, t->copy);
-            for (int w = 0; w < 2; ++w) {
-                add(base_sum[w], t->bases[w]);
-                add(plain[w], t->plain[w]);
-                add(ev.lib[w].ctx_errors, t->errors[w]);
-                const CodeTable& k = t->codes[w];
-                for (size_t b = 0; b < k.code.size(); ++b)
-                    for (uint32_t q = 0; q < 8; ++q) {
-                        const auto& m = k.matches[b][q];
-                        if (m[0] || m[1] || m[2] || m[3])
-                            for (size_t a = 0; a < 4; ++a)
-                                codes[w][(k.code[b] << 3) | q][a] += static_cast<double>(m[a]);
-                    }
-                for (const auto& e : k.errors)
-                    codes[w][e.first / 12][4 + e.first % 12] += static_cast<double>(e.second);
-            }
-        }
-        double full[2][2] =
-            {};  // how many times more matching bases there are than were tallied, by library and kind of base
+        double full[2][2] = {};
         for (int w = 0; w < 2; ++w) {
-            double tallied[2] = {0, 0}, all[2] = {0, 0};
+            uint64_t tallied[2] = {};
             for (const auto& x : codes[w])
                 for (size_t a = 0; a < 4; ++a) tallied[a == 1 || a == 2] += x.second[a];
-            for (const auto& t : totals)
-                for (int g = 0; g < 2; ++g) all[g] += static_cast<double>(t->matching[w][g]);
-            for (int g = 0; g < 2; ++g) full[w][g] = tallied[g] > 0 ? all[g] / tallied[g] : 1.0;
-            for (auto& x : codes[w])
-                for (size_t a = 0; a < 4; ++a) x.second[a] *= full[w][a == 1 || a == 2];
+            for (int g = 0; g < 2; ++g)
+                full[w][g] = tallied[g] ? static_cast<double>(t->matching[w][g]) / static_cast<double>(tallied[g]) : 1.0;
         }
-        totals.clear();
         trim_heap_pages();
         for (int w = 0; w < 2; ++w) {
             for (int second = 0; second < 2; ++second)
@@ -3144,7 +3232,8 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         std::vector<std::atomic<bool>> occurs(size_t{1} << kCodeBits);
     NOISE_OMP(omp parallel for schedule(dynamic, 8) num_threads(std::max(1, threads)))
     for (int64_t i = 0; i < m; ++i) {
-        const WindowEvidence& p = part[static_cast<size_t>(now[static_cast<size_t>(i)])];
+        WindowEvidence& p = part[static_cast<size_t>(now[static_cast<size_t>(i)])];
+        p.journal.open(p.sites);
         for (const Site& s : p.sites)
             for (int w = 0; w < 2; ++w) {
                 GroupReader g(p.groups, s.at[w]);
@@ -3163,7 +3252,12 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         }
     for (int w = 0; w < 2; ++w) {
         ev.lib[w].count.resize(ev.code.size());
-        for (const auto& x : codes[w]) ev.lib[w].count[number[x.first]] = x.second;
+        for (const auto& x : codes[w]) {
+            auto& bin = ev.lib[w].count[number[x.first]];
+            for (size_t a = 0; a < 4; ++a) bin[a] = static_cast<double>(x.second[a]) * full[w][a == 1 || a == 2];
+            for (size_t a = 4; a < 16; ++a) bin[a] = static_cast<double>(x.second[a]);
+        }
+        CodeCounts().swap(codes[w]);
     }
     // Consecutive ranks are never farther apart than the original codes.
     // Keep the observation order (and hence the floating-point sums), but

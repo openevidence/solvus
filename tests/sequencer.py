@@ -110,11 +110,11 @@ def some_edit(rng, ref, p, gap):
     return Edit(p, n, "") if rng.random() < 0.5 else Edit(p, 0, "".join("ACGT"[b] for b in rng.integers(0, 4, n)))
 
 
-def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, share=0.5, in_normal=0.0, read=150, insert=(380, 60), error=1e-3, stutter=0.12, extra=(), het=1e-3, kept=(1.0, 1.0), long=0, old=(), damaged=(0.0, 0.0)):
+def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, share=0.5, in_normal=0.0, read=150, insert=(380, 60), error=1e-3, stutter=0.12, extra=(), het=1e-3, kept=(1.0, 1.0), long=0, old=(), slips=(1.0, 1.0), damaged=(0.0, 0.0)):
     """share: of the tumour's molecules, those with a planted variant; in_normal: of the normal's molecules, those of the tumour;
     kept: of the molecules of the second copy, those that the tumour and the normal still have; long: bases of a molecule that is
-    read from one end to the other, 0: pairs of reads; old: inherited edits to plant, and on which copy each is, 2 for both;
-    damaged: of the C on one strand of a molecule, those read as T"""
+    read from one end to the other, 0: pairs of reads; old: inherited edits to plant, and on which copy each is, 2 for both; slips:
+    how many times as often repeats stutter in either library; damaged: of the C on one strand of a molecule, those read as T"""
     rng = np.random.default_rng(seed)
     ref, where, born, taken = person(rng, size, repeats, het)
     planted = [left_most(ref, e) for e in extra]
@@ -152,9 +152,10 @@ def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, shar
                 f, u, c = where[k]
                 if whole and any(e.at - u * c <= f <= e.at + e.out for e in edits if is_long(e)):
                     continue
-                if f + u * c < end and rng.random() < fails[k]:
+                if f + u * c < end and rng.random() < min(0.6, slips[library] * fails[k]):
                     up = rng.random() < 0.3
-                    edits.append(Edit(f, 0, ref[f : f + u]) if up else Edit(f, u, ""))
+                    beside = f + u * any(e.at == f for e in edits)  # what else has changed in this repeat
+                    edits.append(Edit(beside, 0, ref[f : f + u]) if up else Edit(beside, u, ""))
             edits.sort(key=lambda e: e.at)
             size_ = bases + whole + sum(len(e.into) - e.out for e in edits)
             parts = [(0, size_)] if long else [(0, min(read, size_)), (max(0, size_ - read), min(read, size_))]
@@ -254,8 +255,9 @@ def mirrored(s: Sample) -> Sample:
     return out
 
 
-def write(s: Sample, folder: Path, name="s", order=None, quality=37, mapping=60) -> tuple[str, str, str]:
-    """tumour, normal, reference. order: seed for other names and another order of reads that start together"""
+def write(s: Sample, folder: Path, name="s", order=None, quality=37, mapping=60, shared_names=False) -> tuple[str, str, str]:
+    """tumour, normal, reference. order: seed for other names and another order of reads that start together; shared_names: each
+    library counts its molecules from 0, so that both use the same names"""
     import pysam
 
     folder.mkdir(parents=True, exist_ok=True)
@@ -263,6 +265,10 @@ def write(s: Sample, folder: Path, name="s", order=None, quality=37, mapping=60)
     fasta.write_text(">chr1\n" + "\n".join(s.ref[i : i + 100] for i in range(0, len(s.ref), 100)) + "\n")
     pysam.faidx(str(fasta))
     names = np.arange(len(s.molecules)) if order is None else np.random.default_rng(order).permutation(len(s.molecules))
+    if shared_names:
+        for library in (0, 1):
+            mine = [i for i, m in enumerate(s.molecules) if m.library == library]
+            names[mine] = np.arange(len(mine))
     paths = []
     for library, tag in enumerate(("tumor", "normal")):
         header = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(s.ref)}], "RG": [{"ID": "a", "SM": tag}]})

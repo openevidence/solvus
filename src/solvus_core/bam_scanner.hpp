@@ -1644,6 +1644,68 @@ struct ReadView {
     }
 };
 
+// One owner for all payload bytes of a rolling cache or realignment pool.
+// Each record starts at a CIGAR word boundary. The original byte charge
+// includes a CachedRead per record, so even with up to three extra pad
+// bytes, all of the payload fits in that same physical bound.
+struct ReadTape {
+    std::unique_ptr<uint32_t[]> arena;
+    size_t allocated = 0, used = 0;
+    static_assert(sizeof(CachedRead) >= alignof(uint32_t));
+    static constexpr size_t align(size_t n) {
+        return (n + sizeof(uint32_t) - 1) / sizeof(uint32_t) * sizeof(uint32_t);
+    }
+    void clear() noexcept { used = 0; }
+    static void assign(CachedRead& r, size_t start) noexcept {
+        r.cigar_off = static_cast<uint32_t>(start / sizeof(uint32_t));
+        r.seq_off = static_cast<uint32_t>(start + sizeof(uint32_t) * r.n_cigar);
+        r.qual_off = r.seq_off + (static_cast<uint32_t>(r.qlen) + 1) / 2;
+        r.qn_off = r.qual_off + (r.has_qual ? static_cast<uint32_t>(r.qlen) : 0);
+    }
+    void put(size_t limit, CachedRead& r, const uint32_t* cigar,
+             const uint8_t* seq, const uint8_t* qual, const char* name) {
+        if (!arena || limit > allocated) {
+            if (used || limit > UINT32_MAX) throw std::length_error("read tape capacity");
+            // Do not zero or touch any page until it is first used.
+            arena.reset(new uint32_t[align(limit) / sizeof(uint32_t)]);
+            allocated = limit;
+        }
+        const auto start = align(used);
+        const size_t length = static_cast<size_t>(r.qlen);
+        const size_t size = sizeof(uint32_t) * r.n_cigar + (length + 1) / 2 +
+                            (r.has_qual ? length : 0) + r.qn_len;
+        if (start > limit || size > limit - start) throw std::length_error("read tape overflow");
+        assign(r, start);
+        auto* data = reinterpret_cast<uint8_t*>(arena.get());
+        if (r.n_cigar) std::memcpy(arena.get() + r.cigar_off, cigar, sizeof(uint32_t) * r.n_cigar);
+        if (r.qlen) std::memcpy(data + r.seq_off, seq, r.qual_off - r.seq_off);
+        if (r.has_qual && r.qlen) std::memcpy(data + r.qual_off, qual, static_cast<size_t>(r.qlen));
+        if (r.qn_len) std::memcpy(data + r.qn_off, name, r.qn_len);
+        used = static_cast<size_t>(r.qn_off) + r.qn_len;
+    }
+    // The retained entries are visited in their original order, so a move
+    // can only go towards the beginning and cannot destroy a future entry.
+    size_t keep(CachedRead& r) noexcept {
+        const auto from = static_cast<size_t>(r.cigar_off) * sizeof(uint32_t);
+        const auto n = static_cast<size_t>(r.qn_off) + r.qn_len - from;
+        const auto to = align(used);
+        if (to != from && n) {
+            auto* data = reinterpret_cast<uint8_t*>(arena.get());
+            std::memmove(data + to, data + from, n);
+            assign(r, to);
+        }
+        used = to + n;
+        return n;
+    }
+    void view(const CachedRead& r, ReadView& rv) const noexcept {
+        const auto* data = reinterpret_cast<const uint8_t*>(arena.get());
+        rv.cigar = arena.get() + r.cigar_off;
+        rv.seq = data + r.seq_off;
+        rv.qual = r.has_qual ? data + r.qual_off : nullptr;
+        rv.qname = reinterpret_cast<const char*>(data + r.qn_off);
+    }
+};
+
 struct ChunkReadCache {
     int64_t start0 = 0;
     int64_t end0 = 0;
@@ -1653,10 +1715,7 @@ struct ChunkReadCache {
     std::size_t approx_bytes = 0;
     std::vector<CachedRead> reads;
     std::vector<int64_t> max_rend;
-    std::vector<uint32_t> cigars;
-    std::vector<uint8_t> seqs;
-    std::vector<uint8_t> quals;
-    std::vector<char> qnames;
+    ReadTape tape;
 
     void reset(int64_t s0, int64_t e0) noexcept {
         start0 = s0;
@@ -1667,10 +1726,7 @@ struct ChunkReadCache {
         approx_bytes = 0;
         reads.clear();
         max_rend.clear();
-        cigars.clear();
-        seqs.clear();
-        quals.clear();
-        qnames.clear();
+        tape.clear();
     }
 
     inline void note_dropped(int64_t rend) noexcept {
@@ -1685,41 +1741,29 @@ struct ChunkReadCache {
                 active = false;
                 truncated = true;
                 end0 = cur_end0;
-                reads.clear(); max_rend.clear(); cigars.clear(); seqs.clear(); quals.clear(); qnames.clear();
+                reads.clear(); max_rend.clear(); tape.clear();
                 approx_bytes = 0;
             }
             return;
         }
         // The retained reads are a subsequence in the same order as their
         // payload spans. Compact each vector leftward without a second cache.
-        size_t nr = 0, nc = 0, ns = 0, nq = 0, nn = 0;
-        const auto keep = [](auto& data, size_t& dest, uint32_t& offset, size_t n) {
-            if (n && dest != offset)
-                std::memmove(data.data() + dest, data.data() + offset, n * sizeof(data.front()));
-            offset = static_cast<uint32_t>(dest);
-            dest += n;
-        };
+        size_t nr = 0, payload = 0;
+        tape.clear();
         const auto start = std::upper_bound(max_rend.begin(), max_rend.end(), keep_after);
         for (size_t i = static_cast<size_t>(start - max_rend.begin()); i < reads.size(); ++i) {
             CachedRead cr = reads[i];
             if (cr.rend <= keep_after) continue;
-            keep(cigars, nc, cr.cigar_off, cr.n_cigar);
-            keep(seqs, ns, cr.seq_off, (static_cast<size_t>(cr.qlen) + 1) / 2);
-            keep(quals, nq, cr.qual_off, cr.has_qual ? cr.qlen : 0);
-            keep(qnames, nn, cr.qn_off, cr.qn_len);
+            payload += tape.keep(cr);
             reads[nr] = cr;
             max_rend[nr] = nr ? std::max(max_rend[nr - 1], cr.rend) : cr.rend;
             ++nr;
         }
         reads.resize(nr);
         max_rend.resize(nr);
-        cigars.resize(nc);
-        seqs.resize(ns);
-        quals.resize(nq);
-        qnames.resize(nn);
         start0 = std::max(start0, keep_after);
         end0 = cur_end0;
-        approx_bytes = nr * (sizeof(CachedRead) + sizeof(int64_t)) + nc * sizeof(uint32_t) + ns + nq + nn;
+        approx_bytes = nr * (sizeof(CachedRead) + sizeof(int64_t)) + payload;
     }
 
     inline bool covers(int64_t lo, int64_t hi) const noexcept {
@@ -1737,14 +1781,14 @@ struct ChunkReadCache {
         if (!reads.empty() && pos < reads.back().pos) {
             truncated = true;
             note_dropped(std::max(max_rend.back(), rend));
-            reads.clear(); max_rend.clear(); cigars.clear(); seqs.clear(); quals.clear(); qnames.clear();
+            reads.clear(); max_rend.clear(); tape.clear();
             approx_bytes = 0;
             return;
         }
         if (n_cigar > 65535u || qn_len > 65535u || qlen < 0) {
             truncated = true;
             note_dropped(max_rend.empty() ? rend : std::max(max_rend.back(), rend));
-            reads.clear(); max_rend.clear(); cigars.clear(); seqs.clear(); quals.clear(); qnames.clear();
+            reads.clear(); max_rend.clear(); tape.clear();
             approx_bytes = 0;
             return;
         }
@@ -1756,8 +1800,8 @@ struct ChunkReadCache {
         if (approx_bytes + add_bytes > kMaxTileCacheBytes) {
             truncated = true;
             note_dropped(max_rend.empty() ? rend : std::max(max_rend.back(), rend));
-            reads.clear(); max_rend.clear(); cigars.clear(); seqs.clear(); quals.clear(); qnames.clear();
-            reads.shrink_to_fit(); max_rend.shrink_to_fit(); cigars.shrink_to_fit(); seqs.shrink_to_fit(); quals.shrink_to_fit(); qnames.shrink_to_fit();
+            reads.clear(); max_rend.clear(); tape.clear();
+            reads.shrink_to_fit(); max_rend.shrink_to_fit(); tape = ReadTape{};
             approx_bytes = 0;
             return;
         }
@@ -1765,10 +1809,6 @@ struct ChunkReadCache {
         cr.pos = pos;
         cr.rend = rend;
         cr.mih = mih;
-        cr.cigar_off = static_cast<uint32_t>(cigars.size());
-        cr.seq_off = static_cast<uint32_t>(seqs.size());
-        cr.qual_off = static_cast<uint32_t>(quals.size());
-        cr.qn_off = static_cast<uint32_t>(qnames.size());
         cr.qlen = qlen;
         cr.n_cigar = static_cast<uint16_t>(n_cigar);
         cr.flag = flag;
@@ -1777,23 +1817,17 @@ struct ChunkReadCache {
         cr.has_mi = static_cast<uint8_t>(has_mi);
         cr.mi_strand = mi_strand;
         cr.has_qual = static_cast<uint8_t>(has_qual);
+        tape.put(kMaxTileCacheBytes, cr, cigar, seq, qual, qn);
         reads.push_back(cr);
         int64_t mr = max_rend.empty() ? rend : std::max(max_rend.back(), rend);
         max_rend.push_back(mr);
-        if (n_cigar > 0) append_pod(cigars, cigar, n_cigar);
-        if (seq_bytes > 0) append_pod(seqs, seq, seq_bytes);
-        if (qual_bytes > 0) append_pod(quals, qual, qual_bytes);
-        if (qn_len > 0) append_pod(qnames, qn, qn_len);
         approx_bytes += add_bytes;
     }
 
     inline ReadView view(std::size_t i) const noexcept {
         const CachedRead& cr = reads[i];
         ReadView rv;
-        rv.cigar = cigars.data() + cr.cigar_off;
-        rv.seq = seqs.data() + cr.seq_off;
-        rv.qual = cr.has_qual ? (quals.data() + cr.qual_off) : nullptr;
-        rv.qname = qnames.data() + cr.qn_off;
+        tape.view(cr, rv);
         rv.raw_bam = nullptr;
         rv.pos = cr.pos;
         rv.rend = cr.rend;
@@ -2023,17 +2057,14 @@ inline void for_each_read_window(
 // and record accounting before sharing, are unchanged.
 struct RealignPool {
     std::vector<CachedRead> reads;
-    std::vector<uint32_t> cigars;
-    std::vector<uint8_t> seqs;
-    std::vector<uint8_t> quals;
-    std::vector<char> qnames;
+    ReadTape tape;
     std::vector<uint32_t> hits, saved;
     std::map<int64_t, std::pair<std::size_t, std::size_t>> ranges;
     std::size_t charged = 0, max_bytes = kMaxTileCacheBytes;
     bool overflowed = false;
 
     void clear() noexcept {
-        reads.clear(); cigars.clear(); seqs.clear(); quals.clear(); qnames.clear();
+        reads.clear(); tape.clear();
         hits.clear(); saved.clear(); ranges.clear();
         charged = 0;
         overflowed = false;
@@ -2066,16 +2097,8 @@ struct RealignPool {
             if (!saved[i]) {
                 const CachedRead& cr = src.reads[i];
                 CachedRead copy = cr;
-                const auto save = [](auto& dst, const auto& from, uint32_t& offset, size_t n) {
-                    const auto begin = offset;
-                    offset = static_cast<uint32_t>(dst.size());
-                    if (n) append_pod(dst, from.data() + begin, n);
-                };
-                const auto length = static_cast<size_t>(cr.qlen);
-                save(cigars, src.cigars, copy.cigar_off, cr.n_cigar);
-                save(seqs, src.seqs, copy.seq_off, (length + 1) / 2);
-                save(quals, src.quals, copy.qual_off, cr.has_qual ? length : 0);
-                save(qnames, src.qnames, copy.qn_off, cr.qn_len);
+                const auto record = src.view(i);
+                tape.put(max_bytes, copy, record.cigar, record.seq, record.qual, record.qname);
                 reads.push_back(copy);
                 saved[i] = static_cast<uint32_t>(reads.size());
             }
@@ -2087,10 +2110,7 @@ struct RealignPool {
     inline ReadView view(std::size_t i) const noexcept {
         const CachedRead& cr = reads[hits[i]];
         ReadView rv;
-        rv.cigar = cigars.data() + cr.cigar_off;
-        rv.seq = seqs.data() + cr.seq_off;
-        rv.qual = cr.has_qual ? (quals.data() + cr.qual_off) : nullptr;
-        rv.qname = qnames.data() + cr.qn_off;
+        tape.view(cr, rv);
         rv.raw_bam = nullptr;
         rv.pos = cr.pos;
         rv.rend = cr.rend;
@@ -2441,6 +2461,50 @@ struct CalNormalSlot {
     int32_t d_ov_cnt;
 };
 
+// Low bytes are usually the whole count. Allocate a high plane on the
+// first carry and keep the old 16-bit saturating semantics at every depth.
+struct BaseRing {
+    std::vector<uint8_t> low, high;
+    void reset(size_t slots) {
+        low.assign(4 * slots, 0);
+        high.clear();
+    }
+    inline void add(size_t i) {
+        if (++low[i]) return;
+        if (high.empty()) high.assign(low.size(), 0);
+        if (++high[i] == 0) low[i] = high[i] = 255;
+    }
+    inline uint32_t operator[](size_t i) const {
+        return low[i] + (high.empty() ? 0u : static_cast<uint32_t>(high[i]) << 8);
+    }
+    inline void clear_four(size_t start) {
+        std::memset(low.data() + start, 0, 4);
+        if (!high.empty()) std::memset(high.data() + start, 0, 4);
+    }
+    void expand(size_t first, size_t slots) {
+        const size_t old = low.size() / 4;
+        for (auto* v : {&low, &high}) {
+            if (v->empty()) continue;
+            std::vector<uint8_t> next(4 * slots);
+            size_t pos = first;
+            while (pos < first + old) {
+                const size_t src = pos & (old - 1), dst = pos & (slots - 1);
+                const size_t n = std::min({old - src, slots - dst, first + old - pos});
+                std::memcpy(next.data() + dst * 4, v->data() + src * 4, 4 * n);
+                pos += n;
+            }
+            v->swap(next);
+        }
+    }
+};
+
+// The only observable indel values here are zero through four, the clip
+// tests need zero, one and at least two, and membership needs one bit.
+struct PositionMarks {
+    uint16_t indel : 3, deletion : 3, candidate : 1;
+    uint16_t t_left : 2, t_right : 2, n_left : 2, n_right : 2;
+};
+
 struct ThreadScratch {
     void release_calibration() {
         std::vector<CalTumorSlot>().swap(cal_t_ring);
@@ -2461,13 +2525,16 @@ struct ThreadScratch {
     std::vector<uint32_t> cal_t_packed;
     std::vector<uint16_t> feat_ev_buf;
     // Chunk-wide compact indel/clip/germline arrays (~7 MB)
-    std::vector<uint16_t> p_t_indel, p_t_long_del, p_t_rclip, p_t_lclip;
-    std::vector<uint16_t> p_n_indel, p_n_rclip, p_n_lclip;
+    // Only positivity, the two-observation clip test, and the
+    // four-observation tumor indel test consume these counters.
+    std::vector<PositionMarks> event;
+    std::vector<uint16_t> p_n_indel;
     std::vector<uint8_t> is_germ_alt;
     // L2-resident Pass-1 tiled ring arrays
-    std::vector<uint16_t> r_t_cnt, r_t_clean, r_t_hq_alt;
+    BaseRing r_t_cnt, r_t_clean;
+    std::vector<uint8_t> r_t_hq_alt;
     std::vector<int32_t> r_t_dref_hi;
-    std::vector<uint16_t> r_n_cnt, r_n_clean;
+    BaseRing r_n_cnt, r_n_clean;
     std::vector<int32_t> r_n_dref_hi;
     std::vector<int32_t> snv_id, ind_id;
     ChunkReadCache t_win, n_win;
@@ -5465,32 +5532,37 @@ inline void accumulate_cov_obs(LocusCounts& lc, const CollapsedObs& o, bool is_a
     }
 }
 
-struct GermIndelEntry {
-    int64_t pos0 = 0;
-    int32_t slen = 0; // +len for INS, -len for DEL
-    uint16_t n_allele = 0;
-    uint16_t n_dp = 0;
+// Each normal tile already forms a disjoint sorted run. The offset fits 21 bits,
+// the signed length code fits 11, followed by the original two 16-bit counts.
+struct NormalIndelTile {
+    static constexpr int64_t width = 2000000;
+    static constexpr unsigned bits = 11;
+    static_assert(width <= int64_t{1} << (32 - bits));
+    static_assert(1000 + 500 < 1 << bits);
+    int64_t start = 0, end = 0;
+    std::vector<uint64_t> words;
+
+    static constexpr uint64_t key(int64_t offset, uint32_t code) noexcept {
+        return ((static_cast<uint64_t>(offset) << bits) | code) << 32;
+    }
 };
 
 struct NormalContigData {
-    std::vector<GermIndelEntry> germ_indels;
+    std::vector<NormalIndelTile> tiles;
 };
 
-// Smooth, monotone, allele-specific normal indel masking weight in [0, 1]:
-// 0% normal support for exact (pos0, slen) -> 1.0 (unmasked); >= 50% germline het -> 0.0 (masked).
 inline double germ_indel_keep_weight(const NormalContigData* npd, int64_t anc_pos, int32_t slen) noexcept {
-    if (!npd || npd->germ_indels.empty()) return 1.0;
-    const auto& v = npd->germ_indels;
-    auto it = std::lower_bound(v.begin(), v.end(), anc_pos,
-        [](const GermIndelEntry& e, int64_t p) { return e.pos0 < p; });
-    for (; it != v.end() && it->pos0 == anc_pos; ++it) {
-        if (it->slen == slen) {
-            if (it->n_dp < 4u) return 1.0;
-            const double frac = static_cast<double>(it->n_allele) / static_cast<double>(it->n_dp);
-            return std::clamp(1.0 - 2.0 * frac, 0.0, 1.0);
-        }
-    }
-    return 1.0;
+    if (!npd || slen == 0 || slen < -500 || slen > 500) return 1.0;
+    const auto& v = npd->tiles;
+    const auto at = std::lower_bound(v.begin(), v.end(), anc_pos,
+        [](const NormalIndelTile& tile, int64_t p) { return tile.end <= p; });
+    if (at == v.end() || anc_pos < at->start) return 1.0;
+    const uint32_t code = static_cast<uint32_t>(slen > 0 ? slen : 1000 - slen);
+    const uint64_t key = NormalIndelTile::key(anc_pos - at->start, code);
+    const auto i = std::lower_bound(at->words.begin(), at->words.end(), key);
+    if (i == at->words.end() || (*i >> 32) != (key >> 32)) return 1.0;
+    const double frac = static_cast<double>((*i >> 16) & 0xffffu) / static_cast<double>(*i & 0xffffu);
+    return std::clamp(1.0 - 2.0 * frac, 0.0, 1.0);
 }
 
 // Fast CIGAR-only parallel tile scan of Normal BAM for allele-specific germline indels (zero faidx/seq/qual decoding!).
@@ -5499,7 +5571,7 @@ inline void prescan_normal_indel_tile(
     const std::string& chrom,
     int64_t t_lo,
     int64_t t_hi,
-    std::vector<GermIndelEntry>& out
+    std::vector<uint64_t>& out
 ) {
     if (!h.nf || !h.ni || !h.nh || t_hi <= t_lo) return;
     const int ntid = sam_hdr_name2tid(h.nh.get(), chrom.c_str());
@@ -5555,6 +5627,7 @@ inline void prescan_normal_indel_tile(
     }
     if (!ind_keys.empty()) {
         std::sort(ind_keys.begin(), ind_keys.end());
+        size_t used = 0;
         // Single linear prefix-sum sweep over dp_diff advancing only to sorted indel anchor positions!
         int64_t cur_u = -1;
         int32_t cur_dp = 0;
@@ -5569,11 +5642,13 @@ inline void prescan_normal_indel_tile(
             if (dp_u >= 4u) {
                 const uint16_t cnt = static_cast<uint16_t>(std::min<std::size_t>(j - i, 65535u));
                 const uint16_t code = static_cast<uint16_t>(key & 0xFFFFu);
-                const int32_t slen = (code >= 1000u) ? -static_cast<int32_t>(code - 1000u) : static_cast<int32_t>(code);
-                out.push_back({t_lo + u, slen, cnt, dp_u});
+                ind_keys[used++] = NormalIndelTile::key(u, code) | (static_cast<uint64_t>(cnt) << 16) | dp_u;
             }
             i = j;
         }
+        ind_keys.resize(used);
+        ind_keys.shrink_to_fit();
+        out = std::move(ind_keys);
     }
 }
 
@@ -6338,34 +6413,21 @@ inline void process_chunk(
         db.acgt_bases = acgt;
     }
 
-    // Compact chunk-wide indel/clip/germline arrays
-    sc.p_t_indel.assign(Lextu, 0);
-    if (!h.score_snvs) sc.p_t_long_del.assign(Lextu, 0);
-    sc.p_t_rclip.assign(Lextu, 0);
-    sc.p_t_lclip.assign(Lclipu, 0);
-    uint16_t* __restrict__ t_indel = sc.p_t_indel.data();
-    uint16_t* __restrict__ t_long_del = h.score_snvs ? nullptr : sc.p_t_long_del.data();
-    std::vector<uint16_t>& t_rclip = sc.p_t_rclip;
-    std::vector<uint16_t>& t_lclip = sc.p_t_lclip;
-
+    sc.event.assign(Lclipu, PositionMarks{});
+    auto& marks = sc.event;
     uint16_t* __restrict__ n_indel = nullptr;
-    std::vector<uint16_t>& n_rclip = sc.p_n_rclip;
-    std::vector<uint16_t>& n_lclip = sc.p_n_lclip;
     if (has_normal) {
         sc.p_n_indel.assign(Lextu, 0);
-        n_rclip.assign(Lextu, 0);
-        n_lclip.assign(Lclipu, 0);
         n_indel = sc.p_n_indel.data();
     }
     sc.is_germ_alt.assign(Lu, 255);
     std::vector<uint8_t>& is_germ_alt = sc.is_germ_alt;
-    std::vector<uint8_t> ind_is_cand(Lextu, 0);
     std::vector<int64_t> lclip_cands;
     // L2-resident power-of-two Pass-1 sliding ring buffers (dynamically resized for long reads)
     constexpr std::size_t kInitP1Ring = 16384;
     std::size_t t_rsz = kInitP1Ring, t_rmask = t_rsz - 1;
-    sc.r_t_cnt.assign(t_rsz * 4, 0);
-    sc.r_t_clean.assign(t_rsz * 4, 0);
+    sc.r_t_cnt.reset(t_rsz);
+    sc.r_t_clean.reset(t_rsz);
     sc.r_t_hq_alt.assign(t_rsz, 0);
     sc.r_t_dref_hi.assign(t_rsz, 0);
     int64_t t_flush = 0;
@@ -6374,8 +6436,8 @@ inline void process_chunk(
     std::size_t n_rsz = has_normal ? kInitP1Ring : 0;
     std::size_t n_rmask = (n_rsz > 0) ? (n_rsz - 1) : 0;
     if (has_normal) {
-        sc.r_n_cnt.assign(n_rsz * 4, 0);
-        sc.r_n_clean.assign(n_rsz * 4, 0);
+        sc.r_n_cnt.reset(n_rsz);
+        sc.r_n_clean.reset(n_rsz);
         sc.r_n_dref_hi.assign(n_rsz, 0);
     }
     int64_t n_flush = 0;
@@ -6388,17 +6450,17 @@ inline void process_chunk(
         std::size_t nsz = t_rsz;
         while (static_cast<int64_t>(nsz) <= need_off - t_flush + 2) nsz <<= 1;
         std::size_t nm = nsz - 1;
-        std::vector<uint16_t> nc(nsz * 4, 0), ncl(nsz * 4, 0), nhq(nsz, 0);
+        sc.r_t_cnt.expand(t_flush, nsz);
+        sc.r_t_clean.expand(t_flush, nsz);
+        std::vector<uint8_t> nhq(nsz, 0);
         std::vector<int32_t> ndr(nsz, 0);
         for (int64_t off = t_flush; off < t_flush + static_cast<int64_t>(t_rsz); ++off) {
             std::size_t os = static_cast<std::size_t>(off) & t_rmask;
             std::size_t ns = static_cast<std::size_t>(off) & nm;
-            std::memcpy(&nc[ns * 4], &sc.r_t_cnt[os * 4], 8);
-            std::memcpy(&ncl[ns * 4], &sc.r_t_clean[os * 4], 8);
             nhq[ns] = sc.r_t_hq_alt[os];
             ndr[ns] = sc.r_t_dref_hi[os];
         }
-        sc.r_t_cnt.swap(nc); sc.r_t_clean.swap(ncl); sc.r_t_hq_alt.swap(nhq); sc.r_t_dref_hi.swap(ndr);
+        sc.r_t_hq_alt.swap(nhq); sc.r_t_dref_hi.swap(ndr);
         t_rsz = nsz; t_rmask = nm;
     };
     auto grow_n_ring = [&](int64_t need_off) {
@@ -6406,16 +6468,15 @@ inline void process_chunk(
         std::size_t nsz = n_rsz;
         while (static_cast<int64_t>(nsz) <= need_off - n_flush + 2) nsz <<= 1;
         std::size_t nm = nsz - 1;
-        std::vector<uint16_t> nc(nsz * 4, 0), ncl(nsz * 4, 0);
+        sc.r_n_cnt.expand(n_flush, nsz);
+        sc.r_n_clean.expand(n_flush, nsz);
         std::vector<int32_t> ndr(nsz, 0);
         for (int64_t off = n_flush; off < n_flush + static_cast<int64_t>(n_rsz); ++off) {
             std::size_t os = static_cast<std::size_t>(off) & n_rmask;
             std::size_t ns = static_cast<std::size_t>(off) & nm;
-            std::memcpy(&nc[ns * 4], &sc.r_n_cnt[os * 4], 8);
-            std::memcpy(&ncl[ns * 4], &sc.r_n_clean[os * 4], 8);
             ndr[ns] = sc.r_n_dref_hi[os];
         }
-        sc.r_n_cnt.swap(nc); sc.r_n_clean.swap(ncl); sc.r_n_dref_hi.swap(ndr);
+        sc.r_n_dref_hi.swap(ndr);
         n_rsz = nsz; n_rmask = nm;
     };
 
@@ -6714,9 +6775,9 @@ inline void process_chunk(
             ? (rstart + bam_cigar_oplen(cigar[0]))
             : bam_endpos(b);
         grow_t_ring(std::min(L, rend_est - iv.start0));
-        uint16_t* __restrict__ t_cnt = sc.r_t_cnt.data();
-        uint16_t* __restrict__ t_clean = sc.r_t_clean.data();
-        uint16_t* __restrict__ t_hq = sc.r_t_hq_alt.data();
+        auto& t_cnt = sc.r_t_cnt;
+        auto& t_clean = sc.r_t_clean;
+        uint8_t* __restrict__ t_hq = sc.r_t_hq_alt.data();
         int32_t* __restrict__ t_dr = sc.r_t_dref_hi.data();
         const bool mq30_q = has_qual && (mq >= 30);
         const bool mq1_q = has_qual && (mq >= 1);
@@ -6739,13 +6800,13 @@ inline void process_chunk(
                         const int64_t off = rp + kk - iv.start0;
                         const std::size_t sl = static_cast<std::size_t>(off) & t_rmask;
                         const std::size_t idx4 = sl * 4 + static_cast<std::size_t>(qb);
-                        if (t_cnt[idx4] < 65535) ++t_cnt[idx4];
+                        t_cnt.add(idx4);
                         const uint8_t qr = qual[qidx];
                         const int bq = (qr == 0xff) ? 0 : static_cast<int>(qr);
-                        if (bq >= 20 && t_clean[idx4] < 65535) ++t_clean[idx4];
+                        if (bq >= 20) t_clean.add(idx4);
                         if (bq >= 8) {
                             const int8_t rb = ref_idx_p[ref_off0 + off];
-                            if (rb >= 0 && qb != rb && t_hq[sl] < 65535) ++t_hq[sl];
+                            if (rb >= 0 && qb != rb && t_hq[sl] < 2) ++t_hq[sl];
                         }
                     };
                     if (k_e - k_s >= 8) {
@@ -6805,12 +6866,12 @@ inline void process_chunk(
                         const int64_t off = rp + k - iv.start0;
                         const std::size_t sl = static_cast<std::size_t>(off) & t_rmask;
                         const std::size_t idx4 = sl * 4 + static_cast<std::size_t>(qb);
-                        if (t_cnt[idx4] < 65535) ++t_cnt[idx4];
+                        t_cnt.add(idx4);
                         const uint8_t qr = qual[qidx];
                         const int bq = (qr == 0xff) ? 0 : static_cast<int>(qr);
                         if (bq >= 8) {
                             const int8_t rb = ref_idx_p[ref_off0 + off];
-                            if (rb >= 0 && qb != rb && t_hq[sl] < 65535) ++t_hq[sl];
+                            if (rb >= 0 && qb != rb && t_hq[sl] < 2) ++t_hq[sl];
                         }
                     }
                 } else {
@@ -6820,21 +6881,21 @@ inline void process_chunk(
                         if (qb < 0) continue;
                         const std::size_t sl = static_cast<std::size_t>(rp + k - iv.start0) & t_rmask;
                         const std::size_t idx4 = sl * 4 + static_cast<std::size_t>(qb);
-                        if (t_cnt[idx4] < 65535) ++t_cnt[idx4];
+                        t_cnt.add(idx4);
                     }
                 }
                 rp += ln; qp += ln;
             } else if (op == BAM_CINS) {
                 const int64_t anc = rp - 1;
-                if (mq >= 5 && anc >= iv.start0 && anc < iv.start0 + Lext && t_indel[anc - iv.start0] < 65535) {
-                    ++t_indel[anc - iv.start0];
+                if (mq >= 5 && anc >= iv.start0 && anc < iv.start0 + Lext && marks[anc - iv.start0].indel < 4) {
+                    ++marks[anc - iv.start0].indel;
                 }
                 qp += ln;
             } else if (op == BAM_CDEL) {
                 const int64_t anc = rp - 1;
                 if (mq >= 5 && anc >= iv.start0 && anc < iv.start0 + Lext) {
-                    if (t_indel[anc - iv.start0] < 65535) ++t_indel[anc - iv.start0];
-                    if (t_long_del && ln > kLongestPairedGap && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
+                    if (marks[anc - iv.start0].indel < 4) ++marks[anc - iv.start0].indel;
+                    if (!h.score_snvs && ln > kLongestPairedGap && marks[anc - iv.start0].deletion < 4) ++marks[anc - iv.start0].deletion;
                     if (ln > kLongestPairedGap && ln <= kMaxSvDelLen) has_sv_cigar_del = true;
                 }
                 rp += ln;
@@ -6843,11 +6904,11 @@ inline void process_chunk(
                     const bool is_lead = (ci == 0) || (ci == 1 && bam_cigar_op(cigar[0]) == BAM_CHARD_CLIP);
                     const bool is_trail = (ci + 1 == nc) || (ci + 2 == nc && bam_cigar_op(cigar[ci + 1]) == BAM_CHARD_CLIP);
                     if (mq >= 5) {
-                        if (is_lead && rp >= iv.start0 && rp < iv.start0 + Lclip && t_lclip[static_cast<std::size_t>(rp - iv.start0)] < 65535) {
-                            ++t_lclip[static_cast<std::size_t>(rp - iv.start0)];
+                        if (is_lead && rp >= iv.start0 && rp < iv.start0 + Lclip && marks[static_cast<std::size_t>(rp - iv.start0)].t_left < 2) {
+                            ++marks[static_cast<std::size_t>(rp - iv.start0)].t_left;
                         }
-                        if (is_trail && rp - 1 >= iv.start0 && rp - 1 < iv.start0 + Lext && t_rclip[static_cast<std::size_t>(rp - 1 - iv.start0)] < 65535) {
-                            ++t_rclip[static_cast<std::size_t>(rp - 1 - iv.start0)];
+                        if (is_trail && rp - 1 >= iv.start0 && rp - 1 < iv.start0 + Lext && marks[static_cast<std::size_t>(rp - 1 - iv.start0)].t_right < 2) {
+                            ++marks[static_cast<std::size_t>(rp - 1 - iv.start0)].t_right;
                         }
                     }
                     if (is_lead || is_trail) has_sv_clip = true;
@@ -6938,8 +6999,8 @@ inline void process_chunk(
             : bam_endpos(b);
         if (do_cal && mq >= 25 && rstart < iv.end0) cal_st.add_normal_read(b, mq, rend_est);
         grow_n_ring(std::min(L, rend_est - iv.start0));
-        uint16_t* __restrict__ n_cnt = sc.r_n_cnt.data();
-        uint16_t* __restrict__ n_clean = sc.r_n_clean.data();
+        auto& n_cnt = sc.r_n_cnt;
+        auto& n_clean = sc.r_n_clean;
         int32_t* __restrict__ n_dr = sc.r_n_dref_hi.data();
         const bool raw_mq5 = (raw_mq >= 5);
         const bool mq30 = (mq >= 30);
@@ -6964,8 +7025,8 @@ inline void process_chunk(
                             if (qb < 0) return;
                             const std::size_t sl = static_cast<std::size_t>(rp + kk - iv.start0) & n_rmask;
                             const std::size_t idx4 = sl * 4 + static_cast<std::size_t>(qb);
-                            if (n_cnt[idx4] < 65535) ++n_cnt[idx4];
-                            if (bq >= 20 && n_clean[idx4] < 65535) ++n_clean[idx4];
+                            n_cnt.add(idx4);
+                            if (bq >= 20) n_clean.add(idx4);
                         };
                         if (k_e - k_s >= 8) {
                             if ((qp + k) & 1) { n_sc(k); ++k; }
@@ -7026,7 +7087,7 @@ inline void process_chunk(
                             if (qb < 0) continue;
                             const std::size_t sl = static_cast<std::size_t>(rp + k - iv.start0) & n_rmask;
                             const std::size_t idx4 = sl * 4 + static_cast<std::size_t>(qb);
-                            if (n_cnt[idx4] < 65535) ++n_cnt[idx4];
+                            n_cnt.add(idx4);
                         }
                     } else {
                         for (int64_t k = k_s; k < k_e; ++k) {
@@ -7035,7 +7096,7 @@ inline void process_chunk(
                             if (qb < 0) continue;
                             const std::size_t sl = static_cast<std::size_t>(rp + k - iv.start0) & n_rmask;
                             const std::size_t idx4 = sl * 4 + static_cast<std::size_t>(qb);
-                            if (n_cnt[idx4] < 65535) ++n_cnt[idx4];
+                            n_cnt.add(idx4);
                         }
                     }
                 }
@@ -7056,11 +7117,11 @@ inline void process_chunk(
                 if (ln >= kMinClipLen && raw_mq5) {
                     const bool is_lead = (ci == 0) || (ci == 1 && bam_cigar_op(cigar[0]) == BAM_CHARD_CLIP);
                     const bool is_trail = (ci + 1 == nc) || (ci + 2 == nc && bam_cigar_op(cigar[ci + 1]) == BAM_CHARD_CLIP);
-                    if (is_lead && rp >= iv.start0 && rp < iv.start0 + Lclip && n_lclip[static_cast<std::size_t>(rp - iv.start0)] < 65535) {
-                        ++n_lclip[static_cast<std::size_t>(rp - iv.start0)];
+                    if (is_lead && rp >= iv.start0 && rp < iv.start0 + Lclip && marks[static_cast<std::size_t>(rp - iv.start0)].n_left < 2) {
+                        ++marks[static_cast<std::size_t>(rp - iv.start0)].n_left;
                     }
-                    if (is_trail && rp - 1 >= iv.start0 && rp - 1 < iv.start0 + Lext && n_rclip[static_cast<std::size_t>(rp - 1 - iv.start0)] < 65535) {
-                        ++n_rclip[static_cast<std::size_t>(rp - 1 - iv.start0)];
+                    if (is_trail && rp - 1 >= iv.start0 && rp - 1 < iv.start0 + Lext && marks[static_cast<std::size_t>(rp - 1 - iv.start0)].n_right < 2) {
+                        ++marks[static_cast<std::size_t>(rp - 1 - iv.start0)].n_right;
                     }
                 }
                 qp += ln;
@@ -7593,7 +7654,7 @@ inline void process_chunk(
                         ri.t_alt_raw += t_raw_cnt[static_cast<std::size_t>(a)];
                         ri.n_nearby_indel = std::max(ri.n_nearby_indel, std::max(n_near_anc, nearby_n_indel(nk.pos0)));
                         const int64_t noff = nk.pos0 - iv.start0;
-                        const bool canon_in_cands = (noff >= 0 && noff < Lext && ind_is_cand[static_cast<std::size_t>(noff)] != 0);
+                        const bool canon_in_cands = (noff >= 0 && noff < Lext && marks[static_cast<std::size_t>(noff)].candidate != 0);
                         const bool copy_ref = !ri.has_ref_obs && (anc == nk.pos0 || !canon_in_cands);
                         if (copy_ref) ri.has_ref_obs = true;
                         for (const auto& o : t_column) {
@@ -7754,7 +7815,7 @@ inline void process_chunk(
             // of a reference-depth difference sequence across coverage gaps.
             const int64_t germ_lim = std::min({L, n_frontier - iv.start0,
                                                n_flush + static_cast<int64_t>(n_rsz)});
-            const uint16_t* n_cnt_p = sc.r_n_cnt.data();
+            const auto& n_cnt_p = sc.r_n_cnt;
             const int32_t* n_dr_p = sc.r_n_dref_hi.data();
             for (; n_germ_done < germ_lim; ++n_germ_done) {
                 const std::size_t sl = static_cast<std::size_t>(n_germ_done) & n_rmask;
@@ -7782,12 +7843,12 @@ inline void process_chunk(
         tile_ind.clear();
         tile_lclip.clear();
         {
-            uint16_t* t_cnt_p = sc.r_t_cnt.data();
-            uint16_t* t_cl_p = sc.r_t_clean.data();
-            uint16_t* t_hq_p = sc.r_t_hq_alt.data();
+            auto& t_cnt_p = sc.r_t_cnt;
+            auto& t_cl_p = sc.r_t_clean;
+            uint8_t* t_hq_p = sc.r_t_hq_alt.data();
             int32_t* t_dr_p = sc.r_t_dref_hi.data();
-            uint16_t* n_cnt_p = has_normal ? sc.r_n_cnt.data() : nullptr;
-            uint16_t* n_cl_p = has_normal ? sc.r_n_clean.data() : nullptr;
+            auto& n_cnt_p = sc.r_n_cnt;
+            auto& n_cl_p = sc.r_n_clean;
             int32_t* n_dr_p = has_normal ? sc.r_n_dref_hi.data() : nullptr;
             const int64_t off_end_L = tile_e_L - iv.start0;
             for (; t_flush < off_end_L; ++t_flush) {
@@ -7824,7 +7885,7 @@ inline void process_chunk(
                         out.log_tn_sum += fast_log_pos(tdp_c) - fast_log_pos(ndp_c);
                         ++out.log_tn_cnt;
                     }
-                    if (has_normal && t_indel[t_flush] == 0 && n_indel[t_flush] == 0) {
+                    if (has_normal && marks[t_flush].indel == 0 && n_indel[t_flush] == 0) {
                         const uint32_t nref_cl = sat16(n_cl_p[ns4 + rb] + add_n);
                         int best_a = -1; uint32_t nalt = 0, noth = 0;
                         for (int a = 0; a < 4; ++a) {
@@ -7850,28 +7911,28 @@ inline void process_chunk(
                             tile_snv.push_back(iv.start0 + t_flush);
                         }
                     }
-                    const uint32_t ti_q = t_long_del ? static_cast<uint32_t>(t_long_del[t_flush]) : static_cast<uint32_t>(t_indel[t_flush]);
-                    if (ti_q + static_cast<uint32_t>(t_rclip[static_cast<std::size_t>(t_flush)]) >= 2u) {
+                    const uint32_t ti_q = !h.score_snvs ? static_cast<uint32_t>(marks[t_flush].deletion) : static_cast<uint32_t>(marks[t_flush].indel);
+                    if (ti_q + static_cast<uint32_t>(marks[static_cast<std::size_t>(t_flush)].t_right) >= 2u) {
                         const uint32_t ni_c = has_normal ? static_cast<uint32_t>(n_indel[t_flush]) : 0u;
                         if (!(has_normal && ndp_c >= 15u && ni_c * 10u >= ndp_c * 3u && ti_q < 4u)) {
-                            ind_is_cand[static_cast<std::size_t>(t_flush)] = 1;
+                            marks[static_cast<std::size_t>(t_flush)].candidate = 1;
                             tile_ind.push_back(iv.start0 + t_flush);
                         }
                     }
                 } else {
-                    const uint32_t ti_q = t_long_del ? static_cast<uint32_t>(t_long_del[t_flush]) : static_cast<uint32_t>(t_indel[t_flush]);
-                    if (ti_q + static_cast<uint32_t>(t_rclip[static_cast<std::size_t>(t_flush)]) >= 2u) {
-                        ind_is_cand[static_cast<std::size_t>(t_flush)] = 1;
+                    const uint32_t ti_q = !h.score_snvs ? static_cast<uint32_t>(marks[t_flush].deletion) : static_cast<uint32_t>(marks[t_flush].indel);
+                    if (ti_q + static_cast<uint32_t>(marks[static_cast<std::size_t>(t_flush)].t_right) >= 2u) {
+                        marks[static_cast<std::size_t>(t_flush)].candidate = 1;
                         tile_ind.push_back(iv.start0 + t_flush);
                     }
                 }
-                std::memset(&t_cnt_p[ts4], 0, 8);
-                std::memset(&t_cl_p[ts4], 0, 8);
+                t_cnt_p.clear_four(ts4);
+                t_cl_p.clear_four(ts4);
                 t_hq_p[ts] = 0;
                 t_dr_p[ts] = 0;
                 if (has_normal) {
-                    std::memset(&n_cnt_p[ns4], 0, 8);
-                    std::memset(&n_cl_p[ns4], 0, 8);
+                    n_cnt_p.clear_four(ns4);
+                    n_cl_p.clear_four(ns4);
                     n_dr_p[ns] = 0;
                     ++n_flush;
                 }
@@ -7879,14 +7940,14 @@ inline void process_chunk(
         }
         for (int64_t g = std::max(tile_s, iv.end0); g < tile_e_Lext; ++g) {
             const std::size_t u = static_cast<std::size_t>(g - iv.start0);
-            const uint32_t ti_q = t_long_del ? static_cast<uint32_t>(t_long_del[u]) : static_cast<uint32_t>(t_indel[u]);
-            if (ti_q + static_cast<uint32_t>(t_rclip[u]) >= 2u) {
-                ind_is_cand[u] = 1;
+            const uint32_t ti_q = !h.score_snvs ? static_cast<uint32_t>(marks[u].deletion) : static_cast<uint32_t>(marks[u].indel);
+            if (ti_q + static_cast<uint32_t>(marks[u].t_right) >= 2u) {
+                marks[u].candidate = 1;
                 tile_ind.push_back(g);
             }
         }
         for (int64_t g = tile_s; g < tile_e; ++g) {
-            if (t_lclip[static_cast<std::size_t>(g - iv.start0)] >= 2) {
+            if (marks[static_cast<std::size_t>(g - iv.start0)].t_left >= 2) {
                 tile_lclip.push_back(g);
                 lclip_cands.push_back(g);
             }
@@ -7967,8 +8028,28 @@ inline void process_chunk(
     n_itr.reset();
     if (do_cal) cal_st.finish();
     if (n_saw_mi_out) *n_saw_mi_out = local_n_saw_mi;
+    // A cache remains useful while other genomic chunks are scheduled.
     sc.t_win.active = false;
     sc.n_win.active = false;
+
+    // Rings enlarged to span a long alignment need not remain live on
+    // every shorter interval. Yield cache pages to the indexed fallback.
+    if (t_rsz > kInitP1Ring) {
+        sc.r_t_cnt = BaseRing{};
+        sc.r_t_clean = BaseRing{};
+        std::vector<uint8_t>().swap(sc.r_t_hq_alt);
+        std::vector<int32_t>().swap(sc.r_t_dref_hi);
+    }
+    if (n_rsz > kInitP1Ring) {
+        sc.r_n_cnt = BaseRing{};
+        sc.r_n_clean = BaseRing{};
+        std::vector<int32_t>().swap(sc.r_n_dref_hi);
+    }
+    if (!def_snv_cands.empty() || !def_ind_cands.empty() || !def_lclip_cands.empty()) {
+        sc.t_win = ChunkReadCache{};
+        sc.n_win = ChunkReadCache{};
+    }
+    if (do_cal) sc.release_calibration();
 
     // Process any deferred ultra-deep tiles in bounded sub-batches using indexed htslib streaming
     // so ultra-deep/centromeric chunks never hold chunk-wide per-locus RawReadObs vectors simultaneously.
@@ -8062,16 +8143,16 @@ inline void process_chunk(
             bool keep = false;
             std::vector<CollapsedObs> t_collapsed;
         };
-        auto has_unseen_clip = [](const std::vector<uint16_t>& cnt, int64_t base, int64_t lo, int64_t hi,
+        auto has_unseen_clip = [](const auto& cnt, int64_t base, int64_t lo, int64_t hi,
                                   const auto& already_seen) -> bool {
-            int64_t sz = static_cast<int64_t>(cnt.size());
+
             for (int64_t p = lo; p <= hi; ++p) {
                 int64_t o = p - base;
-                if (o >= 0 && o < sz && cnt[static_cast<size_t>(o)] > 0 && !already_seen(p, o)) return true;
+                if (o >= 0 && cnt(o) && !already_seen(p, o)) return true;
             }
             return false;
         };
-        auto seen_ind = [&](int64_t, int64_t o) { return ind_is_cand[static_cast<std::size_t>(o)] != 0; };
+        auto seen_ind = [&](int64_t, int64_t o) { return marks[static_cast<std::size_t>(o)].candidate != 0; };
         auto seen_lc = [&](int64_t p, int64_t) { return std::binary_search(lclip_cands.begin(), lclip_cands.end(), p); };
 
         std::vector<AugTask> tasks;
@@ -8084,7 +8165,7 @@ inline void process_chunk(
             int idiff = std::abs(static_cast<int>(nk.alt.size()) - static_cast<int>(nk.ref.size()));
             bool need_ref = !ri.has_ref_obs;
             int64_t noff = nk.pos0 - iv.start0;
-            if (need_ref && noff >= 0 && noff < Lext && ind_is_cand[static_cast<std::size_t>(noff)] != 0) {
+            if (need_ref && noff >= 0 && noff < Lext && marks[static_cast<std::size_t>(noff)].candidate != 0) {
                 auto sit = saved_ind_obs.find(nk.pos0);
                 if (sit != saved_ind_obs.end()) {
                     const auto& so = sit->second;
@@ -8123,9 +8204,9 @@ inline void process_chunk(
             const bool allow_split = ri.is_del || (idiff >= kMinClipIndelLen);
             const int64_t rbp_lo = ri.is_del ? (nk.pos0 + idiff + 1) : (nk.pos0 + 1);
             const int64_t rbp_hi = rbp_lo + mhom;
-            bool t_has_rc = allow_split && has_unseen_clip(t_rclip, iv.start0, nk.pos0, nk.pos0 + mhom, seen_ind);
-            bool t_has_lc = allow_split && has_unseen_clip(t_lclip, iv.start0, rbp_lo, rbp_hi, seen_lc);
-            bool t_has_lone_ind = (noff >= 0 && noff < Lext && t_indel[static_cast<std::size_t>(noff)] > 0 && ind_is_cand[static_cast<std::size_t>(noff)] == 0);
+            bool t_has_rc = allow_split && has_unseen_clip([&](int64_t off) { return off < Lext && marks[off].t_right; }, iv.start0, nk.pos0, nk.pos0 + mhom, seen_ind);
+            bool t_has_lc = allow_split && has_unseen_clip([&](int64_t off) { return off < Lclip && marks[off].t_left; }, iv.start0, rbp_lo, rbp_hi, seen_lc);
+            bool t_has_lone_ind = (noff >= 0 && noff < Lext && marks[static_cast<std::size_t>(noff)].indel > 0 && marks[static_cast<std::size_t>(noff)].candidate == 0);
             if (ri.t_alt_raw == 1 && !t_has_rc && !t_has_lc && !t_has_lone_ind) {
                 ri.t_obs.release();
                 ri.n_obs.release();
@@ -8440,9 +8521,9 @@ inline void process_chunk(
             if (has_normal && h.nf && h.ni) {
                 int64_t noff = tk.nk->pos0 - iv.start0;
                 const bool allow_split = tk.ri->is_del || (tk.idiff >= kMinClipIndelLen);
-                bool n_has_rc = allow_split && has_unseen_clip(n_rclip, iv.start0, tk.nk->pos0, tk.nk->pos0 + tk.mhom, seen_ind);
-                bool n_has_lc = allow_split && has_unseen_clip(n_lclip, iv.start0, tk.rbp_lo, tk.rbp_hi, seen_lc);
-                bool n_has_lone_ind = (noff >= 0 && noff < Lext && n_indel[static_cast<std::size_t>(noff)] > 0 && ind_is_cand[static_cast<std::size_t>(noff)] == 0);
+                bool n_has_rc = allow_split && has_unseen_clip([&](int64_t off) { return off < Lext && marks[off].n_right; }, iv.start0, tk.nk->pos0, tk.nk->pos0 + tk.mhom, seen_ind);
+                bool n_has_lc = allow_split && has_unseen_clip([&](int64_t off) { return off < Lclip && marks[off].n_left; }, iv.start0, tk.rbp_lo, tk.rbp_hi, seen_lc);
+                bool n_has_lone_ind = (noff >= 0 && noff < Lext && n_indel[static_cast<std::size_t>(noff)] > 0 && marks[static_cast<std::size_t>(noff)].candidate == 0);
                 tk.do_left = tk.need_ref || n_has_rc || n_has_lone_ind;
                 tk.need_cigar = n_has_lone_ind;
                 tk.do_right = n_has_lc;
@@ -8776,7 +8857,7 @@ inline ScanResult scan_and_call_htslib(
             by_chr[ivc.chrom].emplace_back(std::max<int64_t>(0, ivc.start0 - 200), ivc.end0 + 200);
         }
         struct PreTile { std::string chrom; int64_t lo; int64_t hi; };
-        constexpr int64_t kPreTileBp = 2000000;
+        constexpr int64_t kPreTileBp = NormalIndelTile::width;
         std::vector<PreTile> tiles;
         for (auto& kv : by_chr) {
             auto& v = kv.second;
@@ -8794,7 +8875,7 @@ inline ScanResult scan_and_call_htslib(
             emit_tiles(cur_lo, cur_hi);
             norm_prescan[kv.first] = NormalContigData{};
         }
-        std::vector<std::vector<GermIndelEntry>> tile_outs(tiles.size());
+        std::vector<std::vector<uint64_t>> tile_outs(tiles.size());
         std::string pre_err;
 #ifdef _OPENMP
         const int pre_thr = std::max(1, std::min<int>(n_threads, static_cast<int>(tiles.size())));
@@ -8832,15 +8913,8 @@ inline ScanResult scan_and_call_htslib(
 #endif
         if (!pre_err.empty()) throw std::runtime_error(pre_err);
         for (std::size_t ti = 0; ti < tiles.size(); ++ti) {
-            auto& dst = norm_prescan[tiles[ti].chrom].germ_indels;
-            auto& src = tile_outs[ti];
-            dst.insert(dst.end(), src.begin(), src.end());
-        }
-        for (auto& kv : norm_prescan) {
-            auto& gi = kv.second.germ_indels;
-            std::sort(gi.begin(), gi.end(), [](const auto& a, const auto& b_o) {
-                return (a.pos0 != b_o.pos0) ? (a.pos0 < b_o.pos0) : (a.slen < b_o.slen);
-            });
+            const auto& tile = tiles[ti];
+            norm_prescan.at(tile.chrom).tiles.push_back({tile.lo, tile.hi, std::move(tile_outs[ti])});
         }
     }
     auto get_npd = [&](const std::string& chrom) -> const NormalContigData* {
@@ -9037,7 +9111,7 @@ inline ScanResult scan_and_call_htslib(
             }
         }
         #pragma omp single
-        { if (cal_reusable) trim_heap_pages(); }
+        { trim_heap_pages(); }
         const int n_rem = static_cast<int>(rem_chunks.size());
         const int schedule_block = total_bp / n_chunks < kTileBp ? 32 : 1;
         #pragma omp for schedule(dynamic, schedule_block)

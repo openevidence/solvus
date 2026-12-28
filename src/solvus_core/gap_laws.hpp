@@ -2,7 +2,7 @@
 // The laws by which molecules err, places differ between people and tumours change them.
 //
 // A molecule shows an inherited allele with odds against every change: those of the kind of repeat, its copies and the
-// molecule's trust. That some places err more than others needs no law of its own: such errors are found in both libraries.
+// molecule's trust. How far single places stray from that is told by gap_spread.hpp.
 #include <memory>
 
 #include "solvus_core/gap_reads.hpp"
@@ -252,8 +252,8 @@ struct Laws {
     double junk[2][kKin], junk_errors = .1;         // share of the molecules that do not belong here, by looks, and their errors per base
     double looks[2][kKin], strange[2][kKin];        // how common each look is among all molecules, and among those
     double born[kKinds][kCopies], turnover[kKinds][kCopies];  // how often an inherited copy differs from the reference; expected changes
-    double favour[kKinds];                          // new gaps in each kind against inherited ones
-    Table<double> slip{{kKinds, kCopies, kSteps}, 0.};  // odds of every change on average over molecules, libraries and strands
+    double favour[kKinds][kCopies];                 // new gaps against inherited ones
+    Table<double> usual{{2, kKinds, kCopies, kSteps}, 0.};  // how often molecules of a library show every change, on average over them and both strands
     double both_alike = .5;                         // chance that a person's two copies carry the same change
     Sizes inherited, fresh;
     double wrong_label[3] = {.02, .01, .003}, no_labels = .01;
@@ -262,14 +262,14 @@ struct Laws {
     double leak = 0;                                // share of the tumour's DNA in the normal, as the single bases tell
     double spliced = 0;                             // molecules without an intron for every long deletion, if new ones were as common as inherited ones
     double mistake[kElsewhere][kMistakes];          // places with such a gap for every position of the genome, by how many reads there belong to no one place and by how often molecules show it
-    double share[kShares], alike[3][kShares];       // how common each share is among new alleles; rate of what looks new in both libraries, in repeats and outside
+    double share[kShares], alike[2][kShares];       // how common each share is among new alleles; rate of what looks new in both libraries, in repeats and outside
 
     Laws() {
         for (auto& a : junk) std::fill(a, a + kKin, 1e-3);
         for (auto& a : looks) std::fill(a, a + kKin, 1. / kKin);
         for (auto& a : strange) std::fill(a, a + kKin, 1. / kKin);
         for (int c = 0; c < kKinds; ++c) {
-            favour[c] = 1;
+            std::fill(favour[c], favour[c] + kCopies, 1.);
             for (int n = 0; n < kCopies; ++n) born[c][n] = c == kPlain ? 1e-4 : std::min(.6, 3e-4 * std::exp(.4 * (n - 2)));
         }
         std::fill(share, share + kShares, 1. / kShares);
@@ -282,10 +282,10 @@ struct Laws {
         for (int c = 0; c < kKinds; ++c)
             for (int n = 0; n < kCopies; ++n) turnover[c][n] = .5 * (1 / ((1 - born[c][n]) * (1 - born[c][n])) - 1);
     }
-    double fresh_rate(int kind, int copies) const { return favour[kind] * turnover[kind][copies]; }
+    double fresh_rate(int kind, int copies) const { return favour[kind][copies] * turnover[kind][copies]; }
 
     void tabulate() {  // odds of the average molecule, and the sums over all changes
-        std::fill(slip.v.begin(), slip.v.end(), 0.);
+        std::fill(usual.v.begin(), usual.v.end(), 0.);
         for (int w = 0; w < 2; ++w)
             for (int x = 0; x < kContexts; ++x)
                 for (int n = 0; n < kCopies; ++n) {
@@ -295,12 +295,12 @@ struct Laws {
                         double sum = 0;
                         for (int q = 0; q < kTiers; ++q) sum += u[q] * static_cast<double>(odds(w, x, n, q)[k]);
                         average[k] = static_cast<float>(sum);
-                        slip(x / 2, n)[k] += .25 * sum;
                     }
                     for (int q = 0; q <= kTiers; ++q) {
                         double sum = 0;
                         for (int k = 0; k < kSteps; ++k) sum += k == kSame ? 0 : static_cast<double>(odds(w, x, n, q)[k]);
                         *log_all(w, x, n, q) = static_cast<float>(std::log1p(sum));
+                        for (int k = 0; k < kSteps && q == kAverage; ++k) usual(w, x / 2, n)[k] += .5 * static_cast<double>(average[k]) / (1 + sum);
                     }
                 }
     }
@@ -324,6 +324,11 @@ struct Counts {
         split += o.split;
         unlabelled += o.unlabelled;
         return *this;
+    }
+    Counts as_the_normal() const {  // as if the tumour's molecules had erred as those of the normal do
+        Counts c = *this;
+        for (std::vector<int64_t>* v : {&c.changed.v, &c.same.v}) std::copy(v->begin() + static_cast<ptrdiff_t>(v->size() / 2), v->end(), v->begin());
+        return c;
     }
 };
 
@@ -433,10 +438,18 @@ class Learner {
 
     using Curve = std::array<double, kCopies>;
     static constexpr double kLikeOthers = .05, kLikeKind = .2;  // how strongly a curve is drawn to another one, at every number of copies
+    static constexpr double kBend = 11;                         // and how little it bends away from it
+    static double cost(const Curve& u, const Curve& start, double pull) {  // of being away: a logarithm of likelihood
+        double sum = 0;
+        for (size_t n = 0; n < kCopies; ++n) {
+            sum += pull * std::pow(u[n] - start[n], 2);
+            if (n && n + 1 < kCopies) sum += kBend * std::pow(u[n - 1] - start[n - 1] - 2 * (u[n] - start[n]) + u[n + 1] - start[n + 1], 2);
+        }
+        return .5 * sum;
+    }
     // Logarithm of a rate over the copies: what was seen and the chances for it, on a curve that runs alongside `start`: it
     // bends away from it slowly
     static Curve curve(const double* seen, const double* chances, const Curve& start, double pull) {
-        constexpr double kBend = 11;
         double m[kCopies][5];  // the equations of a step, a band about the diagonal and the right side
         Curve u = start;
         const auto away = [&](int n) { return u[static_cast<size_t>(n)] - start[static_cast<size_t>(n)]; };

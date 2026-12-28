@@ -1,0 +1,184 @@
+file	line	symbol	value	class	note
+python/solvus/ploidy.py	58	_CONC_MIN	2.0	DERIVED	Beta(1,1) unimodality boundary for diploid heterozygous BAF
+python/solvus/ploidy.py	59	_CONC_MAX	5000.0	INFRA/TILE	Upper quadrature bound (Binomial limit); 0.5x/2.0x sweep 30/30 pass
+python/solvus/ploidy.py	60	_CONC_NODES	15	INFRA/TILE	Log-spaced Beta-Binomial concentration interpolation nodes
+python/solvus/ploidy.py	61	_CONC_FINE	240	INFRA/TILE	Fine quadrature grid for learned BAF concentration law
+python/solvus/ploidy.py	65	_MAD_DF	0.3675	DERIVED	Exact asymptotic MAD variance factor for Gaussian log-ratio noise
+python/solvus/ploidy.py	66	_DIFF_MAD_DF	_MAD_DF/(1+0.5*_MAD_DF)	DERIVED	Derived adjacent-difference MAD variance factor
+python/solvus/sccnv.py	22	_WHOLE_COPIES	[1.0, 3.0, 4.0]	DERIVED	Canonical whole-chromosome aneuploid copy states
+python/solvus/sccnv.py	24	_P_IMBALANCED	0.05	CLIFF/HEURISTIC	Prior share of imbalanced cells in scCNV ARD mixture; 0.5x 30/30 pass, 2.0x 29/30
+python/solvus/sccnv.py	26	_KAPPA_NODES	15	INFRA/TILE	Log-spaced scCNV per-cell overdispersion spline nodes
+python/solvus/sccnv.py	27	_KAPPA_FINE	120	INFRA/TILE	Fine quadrature grid for learned scCNV dispersion law
+python/solvus/somatic.py	32	_LONGEST_GAP	900	INFRA/TILE	Unified <=900 bp phased gap vs >900 bp SV merge boundary
+src/solvus_core/bam_scanner.hpp	47	kLongestPairedGap	900	INFRA/TILE	Unified <=900 bp paired gap vs >900 bp SV boundary
+src/solvus_core/bam_scanner.hpp	49	kNoiseTiles	8	INFRA/TILE	Per-bucket spatial noise-dispersion tiles; 0.5x/2.0x sweep delta 0.00000, 0 null FPs
+src/solvus_core/bam_scanner.hpp	53	kNormalKappaShare	0.6	HARMLESS_FLAT	Normal relative error concentration share; 0.5x/2.0x sweep delta 0.00000, 0 null FPs
+src/solvus_core/bam_scanner.hpp	4105	kKappaGrid	65	INFRA/TILE	Log-kappa quadrature grid size (0.25 step over search interval)
+src/solvus_core/bam_scanner.hpp	5538	width	2000000	INFRA/TILE	NormalIndelTile genomic span (2 Mb) for bounded normal-gap ring buffer
+src/solvus_core/bam_scanner.hpp	5539	bits	11	INFRA/TILE	Bit shift for 2048-bp sub-buckets inside NormalIndelTile
+src/solvus_core/bam_scanner.hpp	8860	kPreTileBp	NormalIndelTile::width	INFRA/TILE	Pre-tile streaming buffer span matching NormalIndelTile::width
+src/solvus_core/bindings.cpp	795	M_MMAP_THRESHOLD	524288	INFRA/TILE	glibc mallopt(M_MMAP_THRESHOLD, 512 KiB) arena ceiling
+src/solvus_core/gap_clips.hpp	84	lanes	16	INFRA/TILE	AVX-512F 16-lane SIMD width for edit-distance anti-diagonal
+src/solvus_core/gap_copies.hpp	40	kAll	kShares	DERIVED	Exact index for all-copy phasing state = kShares
+src/solvus_core/gap_copies.hpp	40	kBlind	kAll+2	DERIVED	Exact index for blind phasing state
+src/solvus_core/gap_copies.hpp	40	kNone	kAll+1	DERIVED	Exact index for unphased/no-copy state
+src/solvus_core/gap_copies.hpp	40	kStates	kAll+3	DERIVED	Exact total phasing state count
+src/solvus_core/gap_copies.hpp	40	kWeights	24	INFRA/TILE	Fixed discrete mixture quadrature grid size for phasing copy weights
+src/solvus_core/gap_laws.hpp	20	kNo	-1e300	INFRA/TILE	Log-zero sentinel
+src/solvus_core/gap_laws.hpp	77	kMostUnits	8	INFRA/TILE	Max tracked repeat-unit slip magnitude
+src/solvus_core/gap_laws.hpp	77	kPartGained	2 * kSame + 2	DERIVED	Non-unit insertion step index
+src/solvus_core/gap_laws.hpp	77	kPartLost	2 * kSame + 1	DERIVED	Non-unit deletion step index
+src/solvus_core/gap_laws.hpp	77	kSame	kMostUnits + 1	DERIVED	Zero-change step index
+src/solvus_core/gap_laws.hpp	77	kSteps	2 * kSame + 3	DERIVED	Total slip-step states
+src/solvus_core/gap_laws.hpp	81	kTail	1.7	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.07594, max_null_fp=0
+src/solvus_core/gap_laws.hpp	100	kAny	1000	INFRA/TILE	Unified gap-size table span covering up to kLongestGap=900 bp
+src/solvus_core/gap_laws.hpp	100	kShort	60	INFRA/TILE	Initial short-gap length range for seed rate estimation
+src/solvus_core/gap_laws.hpp	100	kWhole	40	INFRA/TILE	Length threshold separating exact per-length counts from smooth tail law
+src/solvus_core/gap_laws.hpp	213	kAverage	kTiers	DERIVED	Average-tier slot index
+src/solvus_core/gap_laws.hpp	213	kTiers	16	INFRA/TILE	Quality-tier quantization levels
+src/solvus_core/gap_laws.hpp	240	kShares	16	INFRA/TILE	Discrete somatic VAF grid size
+src/solvus_core/gap_laws.hpp	241	kShare	{.01..0.997}	INFRA/TILE	16-point somatic VAF quadrature grid
+src/solvus_core/gap_laws.hpp	243	kMistakes	8	INFRA/TILE	Fixed 8-point logarithmic error-rate grid count
+src/solvus_core/gap_laws.hpp	244	kMistake	{1e-5..3e-2}	INFRA/TILE	Quadrature grid over long-gap chimeric/misalignment error rates
+src/solvus_core/gap_laws.hpp	245	kKin	8 * 5	INFRA/TILE	40 repeat-kinship buckets
+src/solvus_core/gap_laws.hpp	311	kPart	1 << 20	DERIVED	Lookup-table scale factor (2^20)
+src/solvus_core/gap_laws.hpp	440	kLikeKind	.2	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_laws.hpp	440	kLikeOthers	.05	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_laws.hpp	441	kBend	11	CLIFF/HEURISTIC	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null (v0.14.0): max |dF1|=0.04604, max null FP=0
+src/solvus_core/gap_laws.hpp	464	kTurn	{1, -2, 1}	DERIVED	Exact discrete second-difference stencil
+src/solvus_core/gap_model.hpp	99	kChangedBase	1e-3	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_model.hpp	100	kCopiesDiffer	2.5	CLIFF/HEURISTIC	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null (v0.14.0): max |dF1|=0.01119, max null FP=0
+src/solvus_core/gap_model.hpp	170	kNearby	0.02	HARMLESS_FLAT	Spot 0.5x/2.0x swept in v0.12.0
+src/solvus_core/gap_model.hpp	289	kConfigs	4	DERIVED	4 diploid/somatic haplotype configurations
+src/solvus_core/gap_model.hpp	807	kPlaceLikeAll	10	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.04886, max_null_fp=0
+src/solvus_core/gap_model.hpp	1005	kAsKnown	3	CLIFF/HEURISTIC	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0274, max null FP=0
+src/solvus_core/gap_model.hpp	1005	kUnstablePrior	1e-4	HARMLESS_FLAT	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0000, max null FP=0
+src/solvus_core/gap_model.hpp	1005	kUnstableRate	0.5	HARMLESS_FLAT	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0092, max null FP=0
+src/solvus_core/gap_model.hpp	1005	kUnstableScale	4.8	HARMLESS_FLAT	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0000, max null FP=0
+src/solvus_core/gap_model.hpp	1005	kUnstableShape	8	HARMLESS_FLAT	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0000, max null FP=0
+src/solvus_core/gap_model.hpp	1118	kFirst	2	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_model.hpp	1118	kRounds	7	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.05714, max_null_fp=0
+src/solvus_core/gap_model.hpp	1595	kMostPlanted	60	INFRA/TILE	Per-window planted-indel calibration cap
+src/solvus_core/gap_model.hpp	1696	kAlike	1e5	HARMLESS_FLAT	Spot 0.5x/2.0x swept in v0.12.0
+src/solvus_core/gap_model.hpp	1696	kFew	1e8	HARMLESS_FLAT	Spot 0.5x/2.0x swept in v0.12.0
+src/solvus_core/gap_model.hpp	1718	kMostSeen	3000	INFRA/TILE	Deterministic subsample cap for site dispersion estimation
+src/solvus_core/gap_model.hpp	1921	kCauses	3	DERIVED	Three generative cause classes
+src/solvus_core/gap_places.hpp	15	kCells	kQualityLevels * kLooks	DERIVED	Product of quality levels and read-look bins
+src/solvus_core/gap_places.hpp	99	kAlleles	24	INFRA/TILE	Max candidate alleles tracked per locus
+src/solvus_core/gap_places.hpp	100	kWorthACopy	0.15	CLIFF/HEURISTIC	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0183, max null FP=0
+src/solvus_core/gap_places.hpp	176	kPartOfAnother	128	INFRA/TILE	High-bit flag marking sub-window nested inside a longer gap window
+src/solvus_core/gap_places.hpp	904	kLevels	41	INFRA/TILE	Discretized haplotype share grid size
+src/solvus_core/gap_places.hpp	905	kWrong	1e-3	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_places.hpp	918	bad_	.01	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.03702, max_null_fp=0
+src/solvus_core/gap_places.hpp	921	kMissing	11	INFRA/TILE	Discretized haplotype-loss grid count
+src/solvus_core/gap_reads.hpp	31	kMargin	1000	INFRA/TILE	Reference fetch margin around 200 kb tile
+src/solvus_core/gap_reads.hpp	31	kTile	200000	INFRA/TILE	Pure genomic-coordinate tile span (200 kb)
+src/solvus_core/gap_reads.hpp	32	kAnchor	5	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.17544, max_null_fp=0
+src/solvus_core/gap_reads.hpp	33	kFar	10	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_reads.hpp	34	kLongestPlace	600	INFRA/TILE	Maximum local repeat-window span (bp)
+src/solvus_core/gap_reads.hpp	35	kLongestGap	900	INFRA/TILE	Unified small/mid-size gap ceiling (900 bp); deletions >900 bp hand off seamlessly to bam_scanner SV
+src/solvus_core/gap_reads.hpp	36	kBeside	10	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.04524, max_null_fp=0
+src/solvus_core/gap_reads.hpp	37	kLeastMapping	5	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.06162, max_null_fp=0
+src/solvus_core/gap_reads.hpp	38	kLooks	8 * 4 * 5	INFRA/TILE	Read-covariate bin count (8*4*5=160)
+src/solvus_core/gap_reads.hpp	39	kElsewhere	7	INFRA/TILE	Per-window secondary-alignment summary slot count
+src/solvus_core/gap_reads.hpp	40	kQualityLevels	34	INFRA/TILE	Phred quality bin count
+src/solvus_core/gap_reads.hpp	77	kStates	4	DERIVED	Stratified site classes in Sampler
+src/solvus_core/gap_reads.hpp	124	kSorts	kStates * kKinds * kCopies	DERIVED	Total reservoir strata
+src/solvus_core/gap_reads.hpp	145	kQualities	8	INFRA/TILE	Quantized base-quality bin count for gap likelihood tables
+src/solvus_core/gap_reads.hpp	159	kSize	1 << 21	INFRA/TILE	2 MiB pooled page size for tile buffers
+src/solvus_core/gap_reads.hpp	341	kRounds	5	INFRA/TILE	Local haplotype phasing EM iteration cap
+src/solvus_core/gap_reads.hpp	362	kSeen	10 / 2 << 3	INFRA/TILE	Packed read-tag bit threshold (seen)
+src/solvus_core/gap_reads.hpp	362	kSure	30 / 2 << 3	INFRA/TILE	Packed read-tag bit threshold (confident)
+src/solvus_core/gap_reads.hpp	382	kEncoded	1	INFRA/TILE	Bit flag marking compact encoded Read layout
+src/solvus_core/gap_reads.hpp	384	kDirectory	sizeof(uint64_t) + sizeof(uint32_t)	INFRA/TILE	Serialized byte header per pending-window directory entry
+src/solvus_core/gap_reads.hpp	802	kMore	100	INFRA/TILE	Extra read-fetch flank beyond locus
+src/solvus_core/gap_reads.hpp	1022	kLinks	16	INFRA/TILE	Max phasing-link neighbors per read
+src/solvus_core/gap_reads.hpp	2275	kKept	60000	INFRA/TILE	Maximum sampled calibration windows
+src/solvus_core/gap_spread.hpp	28	kMore	kShares + 1	DERIVED	Number of excess-spread mixture states (zero + kShares positive fractions)
+src/solvus_core/gap_spread.hpp	29	kClasses	3	DERIVED	Three gap-spread length/repeat classes
+src/solvus_core/gap_spread.hpp	118	kAsKnown	100	CLIFF/HEURISTIC	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0460, max null FP=0
+src/solvus_core/gap_spread.hpp	118	kFar	30	HARMLESS_FLAT	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0000, max null FP=0
+src/solvus_core/gap_spread.hpp	118	kKnownWithin	1	CLIFF/HEURISTIC	0.5x/2x sweep on HG008 HiFi 15m + ONT 15m + HiFi null: max |dF1|=0.0274, max null FP=0
+src/solvus_core/gap_spread.hpp	118	kLeast	2	DERIVED	Minimum molecule support count in spread likelihood
+src/solvus_core/gap_spread.hpp	118	kMost	2e4	INFRA/TILE	Upper numeric guard on spread variance parameter
+src/solvus_core/gap_spread.hpp	119	kFine	16	INFRA/TILE	Sub-grid quadrature steps within each share bin
+src/solvus_core/gap_spread.hpp	120	kApart	8	DERIVED	Log2 separation factor between excess-spread components
+src/solvus_core/gap_spread.hpp	120	kRare	24	DERIVED	Log2 scale for background rate floor in spread mixture
+src/solvus_core/gap_text.hpp	27	kContexts	2 * kKinds	DERIVED	Two strands/orientations per repeat kind
+src/solvus_core/gap_text.hpp	28	kCopies	48	INFRA/TILE	Copy-count stratification table width
+src/solvus_core/gap_text.hpp	29	kLeastCopies	3	INFRA/TILE	Minimum copies defining a tandem repeat tract
+src/solvus_core/gap_text.hpp	29	kLongestUnit	6	INFRA/TILE	Maximum repeat unit period (1..6 bp STRs)
+src/solvus_core/gap_text.hpp	105	kMostChanges	6	INFRA/TILE	Max tracked edits per allele alignment
+src/solvus_core/gap_text.hpp	155	kGap	22 * kPart	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02857, max_null_fp=0
+src/solvus_core/gap_text.hpp	155	kGapBase	3 * kPart	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02583, max_null_fp=0
+src/solvus_core/gap_text.hpp	155	kOtherBase	16 * kPart	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.03702, max_null_fp=0
+src/solvus_core/gap_text.hpp	155	kPart	64	DERIVED	Fixed-point denominator (1/64 cost units)
+src/solvus_core/gap_text.hpp	155	kUnit	kPart	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02583, max_null_fp=0
+src/solvus_core/gap_text.hpp	155	kUnits	8 * kPart	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.02583, max_null_fp=0
+src/solvus_core/gap_text.hpp	157	kNever	1 << 28	INFRA/TILE	Integer infinity sentinel for edit DP
+src/solvus_core/gap_text.hpp	158	kBand	64	INFRA/TILE	DP edit band width
+src/solvus_core/gap_text.hpp	177	incident	2 * periods	DERIVED	Insert+delete incident states per repeat period
+src/solvus_core/gap_text.hpp	177	lanes	16	DERIVED	AVX-512F 32-bit lane width (512/32)
+src/solvus_core/gap_text.hpp	177	periods	kLongestUnit	DERIVED	Alias of kLongestUnit
+src/solvus_core/gap_text.hpp	737	kLeastIntron	30	HARMLESS_FLAT	Spot 0.5x/2.0x swept in v0.12.0
+src/solvus_core/gap_text.hpp	737	kWays	8	HARMLESS_FLAT	Spot 0.5x/2.0x swept in v0.12.0
+src/solvus_core/noise_field.hpp	66	kInherited	1e-3	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00069, max_null_fp=0
+src/solvus_core/noise_field.hpp	95	kCodeBits	22, kMaxLevels = 8	INFRA/TILE	
+src/solvus_core/noise_field.hpp	113	kRuns	13, kContexts = 256 + kRuns * kRuns, kClasses6 = 6	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	114	kErrorKinds	3 * kClasses6	INFRA/TILE	
+src/solvus_core/noise_field.hpp	134	kRateSteps	16, kRateBins = 30 * kRateSteps	INFRA/TILE	
+src/solvus_core/noise_field.hpp	171	kMost	(1u << 10) - 1	INFRA/TILE	
+src/solvus_core/noise_field.hpp	211	kDepthBins	160	INFRA/TILE	
+src/solvus_core/noise_field.hpp	222	kNoOther	255	INFRA/TILE	uint8 sentinel marking absence of third germline carried base
+src/solvus_core/noise_field.hpp	245	kDistances	80	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	283	kFewSeen	5	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.01684, max_null_fp=0
+src/solvus_core/noise_field.hpp	290	kManyHere	64, kManyThere = 200	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00069, max_null_fp=0
+src/solvus_core/noise_field.hpp	612	block	1024	INFRA/TILE	Block size matching block_sum reduction in NoiseField
+src/solvus_core/noise_field.hpp	663	kNeighbours	25	DERIVED	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	910	kGrid	25	INFRA/TILE	
+src/solvus_core/noise_field.hpp	913	kHalf	20	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	922	kNone	-1e300	INFRA/TILE	
+src/solvus_core/noise_field.hpp	940	kShares	9	INFRA/TILE	
+src/solvus_core/noise_field.hpp	942	kNoiseClasses	10, kVersions = 12	INFRA/TILE	
+src/solvus_core/noise_field.hpp	1017	kPlaces	41	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	1018	kPlaceStep	.1	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	1050	kFaint	24	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	1150	kContrast	0.05	CLIFF/HEURISTIC	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.07353, max_null_fp=0
+src/solvus_core/noise_field.hpp	1177	kSpots	12	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	1269	kDeepest	64, kFewest = 5	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	1372	kChannels	kClasses6 * ErrorRates::kNeighbours	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	1384	kPartners	7	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00544, max_null_fp=0
+src/solvus_core/noise_field.hpp	1484	kFine	97	INFRA/TILE	
+src/solvus_core/noise_field.hpp	1529	kTurns	4	INFRA/TILE	
+src/solvus_core/noise_field.hpp	2236	kCells	8	INFRA/TILE	
+src/solvus_core/noise_field.hpp	2361	kDensest	1e-3	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00173, max_null_fp=0
+src/solvus_core/noise_field.hpp	3120	kTypicalRate	1e-6, kUncommon = .05	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	3121	kAbove	6, kApart = kAbove + kFaint	INFRA/TILE	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	3122	kFaintest	3e-4, kStep = .35	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	3124	kRivals	3	INFRA/TILE	
+src/solvus_core/noise_field.hpp	3145	step_size	4096	INFRA/TILE	Parallel page chunk size in NoiseField::fit_shapes()
+src/solvus_core/noise_field.hpp	3313	kRates	kGrid + 1 + kRivals	INFRA/TILE	
+src/solvus_core/noise_field.hpp	3417	kMostTurns	300	INFRA/TILE	
+src/solvus_core/noise_field.hpp	3418	kSettled	.01	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	3474	kLeastSpread	.05	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	3475	kTried	48	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	4118	kNoCopy	.01	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	4213	kTimes	40	HARMLESS_FLAT	v0.11.0 0.5x/2x Spot sweep: max_delta_f1=0.00000, max_null_fp=0
+src/solvus_core/noise_field.hpp	4606	kCycle	8	INFRA/TILE	
+src/solvus_core/noise_field.hpp	4607	kWatch	24	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	92	kNoQuality	30	HARMLESS_FLAT	SAMv1 QUAL='*' unified Q30 base quality; 0.5x/2.0x sweep delta 0.00000, 0 null FPs
+src/solvus_core/noise_reads.hpp	178	kHaplotype	24	INFRA/TILE	Phasing neighborhood window count in participant-only reader
+src/solvus_core/noise_reads.hpp	179	kMargin	1200	INFRA/TILE	Read-window boundary margin in bases (exceeds kLongestGap=900)
+src/solvus_core/noise_reads.hpp	701	kFar	int64_t{1} << 62	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	761	kMostShared	kLevels[kLinked] - 1	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	1280	kDensityBins	96	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	1572	kStretch	1024	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	1576	kFarEnough	64	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	1678	digits	kCodeBits-3	DERIVED	Bit width of packed read-key index
+src/solvus_core/noise_reads.hpp	1678	low	digits/2	DERIVED	Lower half of code address bits for sparse paged reader index
+src/solvus_core/noise_reads.hpp	1679	width	1<<low	DERIVED	Radix bucket width derived from packed key bit split
+src/solvus_core/noise_reads.hpp	1783	kWindowBases	2000000	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	1784	kIndexCell	16384	INFRA/TILE	
+src/solvus_core/noise_reads.hpp	1832	kDrawn	64	INFRA/TILE	
+src/solvus_core/snv_caller.cpp	81	kSitesToLearnFrom	4e6	INFRA/TILE	
+src/solvus_core/snv_caller.cpp	171	kStretch	int64_t{1} << noise::kPlaceBits	INFRA/TILE	

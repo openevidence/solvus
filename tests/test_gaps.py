@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from sequencer import Edit, sample
@@ -37,6 +38,77 @@ def test_what_the_normal_has_lost_is_not_new_in_the_tumour(tmp_path):
     """Inherited gaps stand on both copies; the normal has lost one of these, the tumour has both"""
     s = sample(32, size=300_000, repeats=100, het=2e-3, kept=(1.0, 0.02))
     assert not passed(calls(s, tmp_path))
+
+
+def changed_repeats(seed: int, share_of_repeats: float, **how):
+    """a tumour with new alleles, one unit fewer or more, in that share of the longer repeats"""
+    rng = np.random.default_rng(seed)
+    where = [w for w in sample(seed, **{**how, "depth": (0, 0)}).repeats if w[1] * w[2] >= 10 and rng.random() < share_of_repeats]
+    ref = sample(seed, **{**how, "depth": (0, 0)}).ref
+    return sample(seed, **how, extra=[Edit(at, 0, ref[at : at + unit]) if rng.random() < 0.25 else Edit(at, unit, "") for at, unit, _ in where])
+
+
+@pytest.mark.parametrize("depth", [35, 100])
+def test_new_alleles_in_every_second_repeat_are_no_errors(tmp_path, depth):
+    """A tumour that repairs no mismatches has new alleles in a great part of its repeats. They must not pass for errors that its
+    library makes more often than that of the normal: the two libraries are made alike"""
+    s = changed_repeats(51, 0.5, size=600_000, depth=(depth, depth), repeats=400, share=0.4, error=2e-4)
+    found = passed(calls(s, tmp_path))
+    print("found", len(found & s.truth), "of", len(s.truth), "others", len(found - s.truth))
+    assert len(s.truth) >= 100
+    assert len(found & s.truth) >= (0.6 if depth < 50 else 0.8) * len(s.truth)
+    assert len(found - s.truth) <= 0.1 * len(found)
+
+
+@pytest.mark.parametrize("slips", [(3.0, 1.0), (6.0, 1.0), (1.0, 6.0)])
+def test_a_library_that_stutters_more_has_nothing_new(tmp_path, slips):
+    """The same person twice; the repeats of one library stutter up to six times as often, as after more cycles of PCR"""
+    s = sample(52, size=600_000, repeats=400, stutter=0.05, slips=slips, error=2e-4)
+    assert not passed(calls(s, tmp_path))
+
+
+def test_names_that_both_libraries_use_do_not_join_their_molecules(tmp_path):
+    """Molecules are told apart by the inherited bases they show. A name that a molecule of either library has is no link"""
+    s = sample(53, size=200_000, het=2e-3, snvs=10, gaps=20, share=0.3)
+    own, shared = calls(s, tmp_path / "own"), calls(s, tmp_path / "shared", shared_names=True)
+    assert len(passed(own) & s.truth) >= 15
+    assert passed(own) == passed(shared)
+    assert all(abs(own[k][1] - shared[k][1]) < 1e-3 for k in passed(own))
+
+
+def test_spliced_copies_beside_poly_t_do_not_make_stutter_look_new(tmp_path):
+    """Processed-pseudogene introns ending at 3' poly-T tracts sit in both libraries and must not lend weight to a false somatic rate when one library stutters four times as often"""
+    s = sample(54, size=400_000, repeats=300, stutter=0.05, slips=(4.0, 1.0), error=2e-4)
+    ref_list = list(s.ref)
+    introns = []
+    for i in range(15):
+        at = 12_000 + i * 24_000
+        ref_list[at : at + 60] = list("GT" + "ACGT" * 11 + "TTTTTTTTTTTTAG")
+        introns.append(at)
+    s.ref = "".join(ref_list)
+    for m in s.molecules:
+        for at in introns:
+            if m.start <= at < m.start + 150:
+                end = min(len(s.ref), m.start + 150)
+                # Keep unedited molecule sequences consistent with updated reference
+                if not m.edits and not m.errors:
+                    pass
+    for at in introns:
+        for lib in (0, 1):
+            cand = [m for m in s.molecules if m.library == lib and not m.edits and not m.errors and m.start + 35 < at and at + 95 < m.start + 150]
+            for m in cand[:3]:
+                m.edits.append(Edit(at, 60, ""))
+    assert not passed(calls(s, tmp_path))
+
+
+def test_noisy_base_reads_do_not_hide_plain_gaps(tmp_path):
+    """High base-substitution noise without germline indels must not inflate the hidden-copy gap rate and mask clean somatic indels"""
+    s = sample(55, size=250_000, depth=(50, 50), repeats=0, het=0.0, snvs=0, gaps=15, share=0.4, error=1.5e-2)
+    found = passed(calls(s, tmp_path))
+    gap_truth = {k for k in s.truth if len(k[1]) != len(k[2])}
+    gap_found = {k for k in found if len(k[1]) != len(k[2])}
+    assert len(gap_found & gap_truth) >= 12
+    assert not (gap_found - gap_truth)
 
 
 def test_wide_sums_equal_plain_ones(tmp_path):

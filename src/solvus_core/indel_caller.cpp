@@ -22,9 +22,9 @@ using namespace gap;
 
 // The explanation that keeps a gap from being called, in the vocabulary of the VCF filters
 const char* reason(const Model& model, const Verdict& v) {
-    const double inherited = v.inherited, hidden = model.as_hidden(v), alike = model.as_alike(v), spliced = model.as_spliced(v);
+    const double inherited = v.inherited, hidden = model.as_hidden(v), alike = log_sum(model.as_alike(v), v.uneven), spliced = model.as_spliced(v);
     if (spliced > std::max({inherited, hidden, alike})) return "ARTIFACT_SPLICED";
-    if (alike > std::max(inherited, hidden)) return "ARTIFACT_SHARED";
+    if (alike > std::max(inherited + std::log(.5), hidden)) return "ARTIFACT_SHARED";
     if (hidden > inherited) return "ARTIFACT_MAPQ";
     return v.pair[0] == v.to || v.pair[1] == v.to ? "GERMLINE" : "LOW_EV";
 }
@@ -33,12 +33,16 @@ const char* reason(const Model& model, const Verdict& v) {
 struct Support {
     int with[2] = {0, 0}, without[2] = {0, 0}, reference = 0, forward = 0, reverse = 0, f1r2 = 0, f2r1 = 0;
 };
-Support count(const Model& model, const Site& s, const Verdict& v) {
+Support count(const Model& model, const Site& s, const Verdict& v, const std::vector<Already>& new_ones) {
     std::vector<int> is_new(s.text.size() * 4, -1);  // by text, library and strand, as the first group of them tells
     for (size_t i = 0; i < s.group.size(); ++i) {
         const Group& g = s.group[i];
         int& x = is_new[static_cast<size_t>(g.text) * 4 + static_cast<size_t>(g.library * 2 + g.reverse)];
-        if (x < 0) x = model.likelihood(s, v.to, i) > std::max(model.likelihood(s, v.own[0], i), model.likelihood(s, v.own[1], i));
+        if (x >= 0) continue;
+        float other = std::max(model.likelihood(s, v.own[0], i), model.likelihood(s, v.own[1], i));
+        for (const Already& a : new_ones)
+            if (a.to != v.to) other = std::max(other, model.likelihood(s, a.to, i));
+        x = model.likelihood(s, v.to, i) > other;
     }
     Support n;
     for (const Molecule& m : s.window->molecule) {
@@ -88,7 +92,7 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     Known doubtful;
     for (const auto& [key, i] : order) doubtful.push_back(key);
     Reader reader(tumour, normal, fasta, std::move(asked), known, doubtful, threads);
-    const std::vector<Window> sample = reader.sample();
+    std::vector<Window> sample = reader.sample();
     hints.spliced = reader.spliced();
     Model model(std::move(reader.bins), reader.labels, std::move(hints), threads);
     const OnCopies on_copies(model.law.wrong_label, reader.wrong_base());
@@ -97,17 +101,21 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     for (int64_t k = 0; k < static_cast<int64_t>(order.size()); ++k) report.copies[order[static_cast<size_t>(k)].second] = on_copies(reader.base[static_cast<size_t>(k)]);
     model.learn(sample);
     report.rounds = model.rounds;
+    if (!reader.complete) {
+        std::vector<Window>().swap(sample);
+        trim_heap_pages();
+    }
 
     std::vector<IndelCall> out;
     double stretches = 0, somatic = 0, both = 0;
-    const auto write = [&](const Window& w, const Site& s, const Verdict& v, double post, std::vector<IndelCall>& found) {
+    const auto write = [&](const Window& w, const Site& s, const Verdict& v, double post, const std::vector<Already>& new_ones, std::vector<IndelCall>& found) {
         const std::string& ref = s.text[0];
         const auto as_seen = [&](int a, int whose) {
             const int t = s.text_of[static_cast<size_t>(a)], raw = s.commonest[whose][static_cast<size_t>(t)];
             return raw < 0 ? s.text[static_cast<size_t>(t)] : w.text[static_cast<size_t>(raw)];
         };
         const std::vector<Gap> gaps = fewest_gaps(as_seen(v.to, 1), ref), before = fewest_gaps(as_seen(v.own[v.changed], 0), ref);
-        const Support n = count(model, s, v);
+        const Support n = count(model, s, v, new_ones);
         IndelCall q;
         q.chrom = chroms[static_cast<size_t>(w.chrom)];
         q.post = post;
@@ -135,14 +143,14 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
             found.push_back(q);
         }
     };
-    const auto judge_all = [&](const std::vector<Window>& given_windows, [[maybe_unused]] int with) {
+    const auto judge_all = [&](const std::vector<Window>& given_windows, [[maybe_unused]] int with, size_t start, size_t stop) {
         const std::vector<Window>& windows = given_windows;
         NOISE_OMP(omp parallel num_threads(with)) {
             Preparer p;
             std::vector<IndelCall> found;
             double counted[3] = {0, 0, 0};
             NOISE_OMP(omp for schedule(dynamic, 16))
-            for (int64_t k = 0; k < static_cast<int64_t>(windows.size()); ++k) {
+            for (int64_t k = static_cast<int64_t>(start); k < static_cast<int64_t>(stop); ++k) {
                 const Window& w = windows[static_cast<size_t>(k)];
                 if (!w.stands_out) continue;
                 const Site s = model.ready(w, p);
@@ -151,7 +159,18 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
                 ++counted[0];
                 counted[1] += post;
                 counted[2] += (1 - post) * (std::exp(model.as_hidden(v) - old) + std::exp(model.as_alike(v) - old));
-                if (post > .05) write(w, s, v, post, found);  // what has one chance in twenty of being new
+                // either copy of the chromosome may have changed, and in some of the cells further: what is new becomes part of what
+                // the tumour has, and the question is asked again
+                std::vector<std::pair<Verdict, double>> told{{v, post}};
+                std::vector<Already> new_ones;
+                while (told.back().second >= .5) {
+                    const Verdict& last = told.back().first;
+                    new_ones.push_back({last.changed, last.to});
+                    const Verdict more = model.judge(s, v.own, new_ones);
+                    told.push_back({more, model.posterior(more)});
+                }
+                for (const auto& [x, p_new] : told)
+                    if (p_new > .05) write(w, s, x, p_new, new_ones, found);  // what has one chance in twenty of being new
             }
             NOISE_OMP(omp critical(gap_found)) {
                 out.insert(out.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
@@ -162,9 +181,13 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
         }
     };
     if (reader.complete)
-        judge_all(sample, threads);
+        judge_all(sample, threads, 0, sample.size());
     else  // a large genome is read again, and judged tile by tile
-        reader.read_again([&](const std::vector<Window>& windows) { judge_all(windows, 1); });
+        reader.read_again([&](const std::vector<Window>& windows) {
+            both_parts([&](int i) {
+                judge_all(windows, 1, i ? windows.size() / 2 : 0, i ? windows.size() : windows.size() / 2);
+            });
+        });
     report.stretches = stretches;
     report.somatic = somatic;
     report.both = both;

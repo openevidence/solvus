@@ -1,12 +1,50 @@
 # SOLVUS
 
-**SOLVUS** is an open-source, zero-tuning-knob caller for joint somatic SNVs, indels, and structural deletions (up to 2,000 bp), allele-specific copy number, tumor purity and ploidy, whole-genome doubling (WGD), clonal cancer cell fraction (CCF), duplex ctDNA, and single-cell CNV.
+**SOLVUS** is an open-source, zero-tuning-knob caller for joint somatic SNVs, indels of 1–900 bp (plus unsplit intra-read structural deletions up to 2,000 bp), allele-specific copy number, tumor purity and ploidy, whole-genome doubling (WGD), clonal cancer cell fraction (CCF), duplex ctDNA, and single-cell CNV.
 
 One C++20/Python engine exposes no tuning knobs or mode switches across WGS, exomes, panels, FFPE, dilute mixtures, duplex ctDNA, tumor-only, and single-cell counts. It adapts internally for UMI/duplex tags, calibration chunking (<=2 Mb, >=3 chunks), and GC correction (>=25 bins); see [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
 
 ![Somatic SNV, indel, null-calibration, trap, large-indel, and ctDNA benchmarks (v0.4.0 baseline)](figures/fig1_somatic_benchmarks.png)
 
-*Figure 1 plots v0.4.0 baseline values; see the updated v0.13.0, v0.12.0, v0.11.0, v0.10.0, v0.9.0, v0.8.1, and v0.8.0 tables below.*
+*Figure 1 plots v0.4.0 baseline values; see the updated v0.14.0, v0.13.0, v0.12.0, v0.11.0, v0.10.0, v0.9.0, v0.8.1, and v0.8.0 tables below.*
+
+## What's new in 0.14.0
+
+Version 0.14.0 introduces a place- and library-level somatic gap-spread law (`gap_spread.hpp`, `gap_model.hpp`, `gap_laws.hpp`), reversible sub-GiB pending-window and single-coordinate site-projection streaming (`gap_reads.hpp`, `bam_scanner.hpp`, `noise_reads.hpp`), reproducible multi-thread tie resolution via new strict tie-breaking orders (`seq` per-site order in `gap_model.hpp::how_uneven::seen` and arrival-independent `Pending` pre-sort in `gap_reads.hpp`), and a 49-point profile MAP grid search over mixing weight `a` with boundary-repelling `+0.5 * log(a * (1 - a))` prior (`Beta(1/2, 1/2)` on the log-odds scale) for indel allele-fraction shares (`Model::whose_shares` in `gap_model.hpp`). Every single paired benchmark (`25 / 25`) reduces peak host memory (up to `2.51x` leaner; `22 / 25` runs stay under `1 GiB`, up from `7 / 25` in `0.13.0`, including `19 / 20` core 16-thread benchmarks), all `41 / 41` test files (`306 / 306` tests, `0` skips) pass from the unpacked source distribution (`11 / 16 -> 16 / 16` checks passed across the 4 new/extended suites: `5` checks that failed on `0.13.0` now pass, while `9` of the `14` plus both new guard tests already passed on `0.13.0`), and PASS calls are verified identical across `16`, `16`, and `7` threads on `HG008 PacBio HiFi full chr20`, across `1` vs `4` threads in long-read simulation, and across lossless BGZF recompression (`level=1` vs `level=9`).
+
+![SOLVUS v0.14.0 benchmarks](figures/fig8_v014_benchmarks.png)
+
+All paired `0.13.0 -> 0.14.0` timings and peak memory below are warm-cache symmetric `AB / BA` means on identical 16-thread CPU hardware (`c3d-highcpu-16`, `24 GiB` RAM). Note that `HG008 ONT full chr19` scores every truth allele (`122` SNVs / `183` indels), whereas the other `HG008` rows score tumor-only alleles.
+
+| Benchmark (same-machine 16-thread AB/BA paired) | 0.13.0 SNV F1 | 0.14.0 SNV F1 | 0.13.0 Indel F1 | 0.14.0 Indel F1 | Paired wall (16t) | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| HG008 ONT full chr20 | 0.8909 | 0.8909 | 0.1830 | 0.2041 | 177.8 -> 233.9 s (0.76x) | 1818 -> 1062 MiB |
+| HG008 ONT full chr19 (all truth alleles) | 0.8384 | 0.8297 | 0.0591 | 0.0469 | 103.5 -> 111.3 s (0.93x) | 1328 -> 727 MiB |
+| HG008 ONT 15 Mb | 0.9268 | 0.9268 | 0.3721 | 0.3556 | 20.8 -> 31.0 s (0.67x) | 1022 -> 857 MiB |
+| HG008 PacBio HiFi 15 Mb | 0.9647 | 0.9647 | 0.9231 | 0.9259 | 18.4 -> 23.4 s (0.79x) | 860 -> 597 MiB |
+| HG008 PacBio HiFi full chr20 | 0.9837 | 0.9837 | 0.8465 | 0.8560 | 160.1 -> 168.7 s (0.95x) | 1756 -> 933 MiB |
+| HG008 PacBio HiFi full chr19 | 0.9817 | 0.9817 | 0.8263 | 0.8288 | 48.0 -> 59.1 s (0.81x) | 1214 -> 674 MiB |
+| HG008 Illumina full chr20 | 0.9835 | 0.9835 | 0.8880 | 0.8807 | 137.8 -> 141.9 s (0.97x) | 2347 -> 937 MiB |
+| HCC1395 PacBio HiFi chr20 | 0.8468 | 0.8472 | 0.3842 | 0.3677 | 125.2 -> 134.6 s (0.93x) | 1187 -> 705 MiB |
+| COLO829 PacBio HiFi chr20 | 0.8985 | 0.8976 | 0.1101 | 0.1129 | 207.1 -> 237.6 s (0.87x) | 1987 -> 1210 MiB |
+| COLO829 ONT sup chr20 | 0.9078 | 0.9078 | 0.1639 | 0.1714 | 314.6 -> 374.1 s (0.84x) | 2710 -> 1466 MiB |
+| SEQC2 WGS chr16 (Illumina) | 0.8581 | 0.8581 | 0.6197 | 0.5833 | 108.7 -> 106.7 s (1.02x) | 1588 -> 864 MiB |
+| SEQC2 WES (Illumina) | 0.9040 | 0.9040 | 0.7767 | 0.8542 | 52.5 -> 57.5 s (0.91x) | 662 -> 594 MiB |
+| SEQC2 FFPE 24h (Illumina) | 0.7295 | 0.7295 | 0.5895 | 0.5934 | 76.9 -> 83.7 s (0.92x) | 930 -> 722 MiB |
+| SEQC2 AmpliSeq (Illumina) | 0.9788 | 0.9788 | 0.8649 | 0.9375 | 23.2 -> 26.5 s (0.88x) | 679 -> 636 MiB |
+| COLO829 chr20 (Illumina) | 0.9096 | 0.9096 | 0.2333 | 0.2500 | 110.6 -> 121.6 s (0.91x) | 1458 -> 844 MiB |
+| COLO829 chr22 (Illumina) | 0.8205 | 0.8205 | 0.3000 | 0.2105 | 73.5 -> 82.0 s (0.90x) | 1220 -> 671 MiB |
+| COLO829 chr20 (25% tumor-file retention; 54.4% tumor reads, reused normal) | 0.9045 | 0.9045 | 0.3448 | 0.3077 | 84.8 -> 81.2 s (1.04x) | 990 -> 693 MiB |
+| GIAB ctDNA 1% VAF | 0.5024 | 0.5024 | 0.4129 | 0.4053 | 30.3 -> 32.2 s (0.94x) | 1745 -> 820 MiB |
+| GIAB ctDNA 2% VAF | 0.8251 | 0.8251 | 0.6568 | 0.6689 | 28.0 -> 29.1 s (0.96x) | 1750 -> 814 MiB |
+| GIAB ctDNA 5% VAF | 0.9831 | 0.9831 | 0.8365 | 0.8412 | 35.9 -> 39.1 s (0.92x) | 1757 -> 821 MiB |
+| GIAB ctDNA 10% VAF | 0.9947 | 0.9947 | 0.8574 | 0.8624 | 32.1 -> 35.4 s (0.91x) | 1761 -> 825 MiB |
+| **Open 11-dataset Illumina mean** | **0.8555** | **0.8555** | **0.5902** | **0.5922** | **656.5 -> 694.9 s (0.94x)** | — |
+
+- **Multi-chromosome CNV (`COLO829`, 22 autosomes):** Purity (`0.99491`) and ploidy (`3.24454`, `is_wgd = True`) match `0.13.0` exactly, while peak host memory drops `1.94x` (`1,177 -> 606 MiB`; wall `44.3 -> 52.7 s`).
+- **Null calibration, determinism & BGZF invariance:** All `21 / 21` normal-vs-normal controls — `12` open normal-vs-normal runs, `69 Mb` FFPE-vs-fresh target file in both orders (`2`), unbedded `SEQC2 WES` normal-vs-normal in both orders (`2`), clinical cross-prep WGS-normal vs FFPE-normal on `chr16` (`69 Mb` target intersection) in both orders (`2`, live `0.13.0` baseline `0` -> `0` FPs), `HG008 HiFi` duodenum vs pancreas in both orders (`2`), and `COLO829BL` ONT A vs B (`1`) — emit `0 SNV / 0 IND / 0 SV`. On `HG008 PacBio HiFi full chr20` (`GRCh38.d1.vd1.fa`), PASS calls are verified identical across `16`-thread run 1, `16`-thread run 2, and `7`-thread runs (`265` SNVs, `208` indels, `1` SV, curing `0.13.0`'s 1-call `16`-thread tie-order flip). Lossless BGZF recompression (`level=1` vs `level=9`) of the `HG008 HiFi chr19` tumor BAM against `hg38.fa` yields bit-identical PASS calls (`125` SNVs, `158` indels, `1` SV).
+- **Memory & runtime profile:** Peak host memory drops in **`25 of 25`** paired runs (`0` rise, `0` level), with **`22 / 25`** runs staying under `1 GiB` (up from `7 / 25` in `0.13.0`, including `19 / 20` core 16-thread benchmarks; largest reductions: `HG008 Illumina chr20`, `2,347 -> 937 MiB` [`-1,410 MiB`, `2.51x`]; `COLO829 ONT chr20`, `2,710 -> 1,466 MiB` [`-1,245 MiB`]; `GIAB ctDNA 1–10%`, `~1,750 -> ~820 MiB` [`2.14x`]; `HG008 HiFi chr20`, `1,756 -> 933 MiB` [`-823 MiB`]; `SEQC2 chr16`, `1,588 -> 864 MiB` [`-723 MiB`]). Runtime is `0.88x` total across all 25 paired runs (`2,179 -> 2,467 s`; range `0.67x` to `1.04x`, `23 / 25` slower, `5` runs below `0.80x`, `HG008 ONT 15 Mb` `49%` slower [`20.8 -> 31.0 s`]; only `COLO829 chr20 25%` [`1.04x`] is faster in both AB/BA run orders, while `SEQC2 WGS chr16` [`1.02x` mean] disagreed across run orders: `108.0 -> 108.6 s` vs `109.5 -> 104.7 s`; `20` core runs `1,293.1 -> 1,446.8 s` [`0.89x`], `5` extra long-read runs `885.9 -> 1,020.6 s` [`0.87x`]).
+- **Honest trade-offs:** Indel F1 rises on `13 / 21` sets (up to `+7.75 pp` on `SEQC2 WES` and `+7.26 pp` on `SEQC2 AmpliSeq`) and falls on `8 / 21` (largest dip `-8.95 pp` on `COLO829 chr22`, `0` lost and `+17` extra calls; without `SEQC2 WES` and `SEQC2 AmpliSeq`, the remaining `9` Illumina sets average `-1.42 pp`; false-call counts rise on `15 / 21` sets and fall on `5`, dropping on `SEQC2 WES -8`, `HG008 ONT chr20 -7`, `SEQC2 AmpliSeq -4`, `SEQC2 FFPE -3`, and `GIAB ctDNA 1% -3`). Per-dataset dips: `HG008 ONT full chr19 (all truth alleles)` SNV (`0.8384 -> 0.8297`, `-0.87 pp`), `HG008 ONT full chr19 (all truth alleles)` indel (`0.0591 -> 0.0469`, `-1.22 pp`), `HG008 ONT 15 Mb` indel (`0.3721 -> 0.3556`, `-1.65 pp`), `HG008 Illumina full chr20` indel (`0.8880 -> 0.8807`, `-0.73 pp`), `HCC1395 PacBio HiFi chr20` indel (`0.3842 -> 0.3677`, `-1.65 pp`), `COLO829 PacBio HiFi chr20` SNV (`0.8985 -> 0.8976`, `-0.09 pp`), `SEQC2 WGS chr16 (Illumina)` indel (`0.6197 -> 0.5833`, `-3.64 pp`), `COLO829 chr22 (Illumina)` indel (`0.3000 -> 0.2105`, `-8.95 pp`), `COLO829 chr20 (25% tumor-file retention; 54.4% tumor reads, reused normal)` indel (`0.3448 -> 0.3077`, `-3.71 pp`), `GIAB ctDNA 1% VAF` indel (`0.4129 -> 0.4053`, `-0.76 pp`).
 
 ## What's new in 0.13.0
 

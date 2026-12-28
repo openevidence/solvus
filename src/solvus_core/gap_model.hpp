@@ -3,12 +3,14 @@
 //
 // At every place each inherited copy of the chromosome carries one allele, and each molecule shows the allele of its
 // copy or errs. Explanations that are compared, every sum over what is not known taken in full:
-//   inherited   both libraries show the two inherited alleles; or the normal has lost one of them
+//   inherited   both libraries show the two inherited alleles, and err at a repeat as often as is usual or more often than that;
+//               or the normal has lost one of them
 //   new         a share of the tumour's copies of one chromosome carries a further allele
 //   hidden      a second place of the genome is mapped here and brings its allele into both libraries
 //   alike       what looks like a new allele is found in both libraries at one share, whatever its cause
 // How often each happens is learned from all places at once. The shares of new alleles are told by the single bases.
 #include "solvus_core/gap_places.hpp"
+#include "solvus_core/gap_spread.hpp"
 
 namespace solvus::gap {
 
@@ -67,7 +69,8 @@ inline double present(double share) { return share < .5 ? share * share / ((1 - 
 // ---------------------------------------------------------------------------------------------------- verdicts
 struct Verdict {  // on a site: logarithms of the likelihood times what is known beforehand
     double inherited = kNo;                     // nothing new; the normal may have lost an allele
-    ByShare fresh, hidden, alike[3];            // without how often they are at each share: a new allele; a hidden copy; what looks new but is in both libraries: in repeats as often as they change, outside of them, in repeats as often as molecules err there
+    double uneven = kNo;                        // of that, where molecules err at a repeat more often than is usual
+    ByShare fresh, hidden, alike[2];            // without how often they are at each share: a new allele; a hidden copy; what looks new but is in both libraries, in repeats and outside of them
     double sister = kNo;                        // the allele of the other copy: as likely as any new one, but the person had it
     double spliced = kNo;                       // molecules copied from messenger RNA lack an intron
     std::array<double, kMistakes> mistake = none();  // molecules show the same long gap by mistake, by how often they do
@@ -94,12 +97,14 @@ struct Hints {  // what the single bases of the same pair tell
 };
 
 constexpr double kChangedBase = 1e-3;  // chance of a changed base that is left in a string
+constexpr double kCopiesDiffer = 2.5;  // by how much more two places of the genome differ than two people
 
 // ---------------------------------------------------------------------------------------------------- what is known beforehand
 // The laws applied to one site: what each molecule shows if it comes from an allele, and how likely alleles are
 class Beforehand {
   public:
     Laws law;
+    Spread spread;
 
     template <class F>
     static double sum_over_repeats(const Text& t, F&& f) {
@@ -111,38 +116,41 @@ class Beforehand {
         return s.lost ? 0 : sum_over_repeats(s.allele[0], [&](int c, int n) { return law.fresh_rate(c, n); });
     }
     double chance_outside(const Site& s) const { return s.lost ? 0 : s.allele[0].slots() * law.fresh_rate(kPlain, 1); }  // of them outside of repeats
-    double chance_of_slip(const Site& s) const {  // that a molecule shows a change in one of the repeats
-        double sum = 0;
-        for (const Repeat& r : s.allele[0].repeats) {
-            const double* x = law.slip(r.kind, r.copies);
-            sum += std::accumulate(x, x + kSteps, 0.);
-        }
-        return sum;
-    }
 
-    // ---- what a molecule of one group shows if it comes from one allele
-    float likelihood(const Site& s, int a, size_t i) const {
-        const float p = shown_by(s, a, i);
+    // ---- what a molecule of one group shows if it comes from one allele, after so many bases have come to one of its repeats
+    float likelihood(const Site& s, int a, size_t i, int repeat = -1, int bases = 0) const {
+        const float p = shown_by(s, a, i, repeat, bases);
         return a && s.group[i].inside ? .5f * (p + shown_by(s, 0, i)) : p;  // from the copy that came in, or from the one that was there
     }
-    float shown_by(const Site& s, int a, size_t i) const {
+    float shown_by(const Site& s, int a, size_t i, int repeat = -1, int bases = 0) const {
         const Text& t = s.allele[static_cast<size_t>(a)];
         const Group& g = s.group[i];
-        const Difference& d = s.from(a, g.text);
+        const EditView& d = s.from(a, g.text);
         const uint8_t* q = s.trust(i, a);
         const float junk = junk_of(s, a, g, d);
         if (d.n < 0) return junk;
         double z = t.slots() * static_cast<double>(*law.log_all(g.library, 2 * kPlain + g.reverse, 1, kAverage)), c = s.window->stands_out ? 1 - law.junk[g.library][g.kin] : 1;
-        for (size_t k = 0; k < t.repeats.size(); ++k) z += static_cast<double>(*law.log_all(g.library, t.repeats[k].context[g.reverse], t.repeats[k].copies, q[k]));
-        for (int j = 0; j < d.n; ++j) {
-            const Change& x = d.change[static_cast<size_t>(j)];
-            const Slip e = slip_of(t, x, g, q, j);
+        for (size_t k = 0; k < t.repeats.size(); ++k)
+            if (const uint8_t n = s.copies(g, a, k); !(n & Site::kPartOfAnother)) z += static_cast<double>(*law.log_all(g.library, t.repeats[k].context[g.reverse], n, q[k]));
+        const auto change = [&](const Change& x, int j) {
+            const Slip e = slip_of(s, a, x, g, q, j);
             c *= x.size ? static_cast<double>(size_within(x.size, e.unit) * law.odds(g.library, e.context, e.copies, e.tier)[e.step]) : kChangedBase;
+        };
+        bool met = repeat < 0;
+        for (int j = 0; j < d.n; ++j) {
+            Change x = d.change[static_cast<size_t>(j)];
+            if (repeat >= 0 && x.repeat == repeat) {
+                met = true;
+                x.size = static_cast<int16_t>(x.size - bases);
+                if (!x.size) continue;
+            }
+            change(x, j);
         }
+        if (!met) change({static_cast<int16_t>(repeat), 0, static_cast<int16_t>(-bases), 0}, 0);
         return static_cast<float>(c * std::exp(-z)) + junk;
     }
     // Misplaced molecules gather where windows stand out; how many there are is learned there and counts there
-    float junk_of(const Site& s, int a, const Group& g, const Difference& d) const {
+    float junk_of(const Site& s, int a, const Group& g, const EditView& d) const {
         if (!s.window->stands_out) return 1e-30f;
         const double e = law.junk_errors, log_p = std::log(law.junk[g.library][g.kin]) + s.allele[static_cast<size_t>(a)].size() * std::log1p(-e) + d.events * std::log(e / 8) - kTail * static_cast<double>(d.spread);
         return static_cast<float>(std::max(1e-30, std::exp(log_p)));
@@ -150,10 +158,11 @@ class Beforehand {
     struct Slip {
         int context, copies, unit, tier, step;
     };
-    static Slip slip_of(const Text& t, const Change& x, const Group& g, const uint8_t* trust, int number) {
+    static Slip slip_of(const Site& s, int a, const Change& x, const Group& g, const uint8_t* trust, int number) {
+        const Text& t = s.allele[static_cast<size_t>(a)];
         if (x.repeat < 0) return {2 * kPlain + g.reverse, 1, 1, trust[t.repeats.size() + static_cast<size_t>(number)], x.size ? step_of(x.size, 1) : kSame};
         const Repeat& r = t.repeats[static_cast<size_t>(x.repeat)];
-        return {r.context[g.reverse], r.copies, r.unit, trust[x.repeat], step_of(x.size, r.unit)};
+        return {r.context[g.reverse], s.copies(g, a, static_cast<size_t>(x.repeat)) & ~Site::kPartOfAnother, r.unit, trust[x.repeat], step_of(x.size, r.unit)};
     }
 
     // ---- how likely alleles are
@@ -163,14 +172,15 @@ class Beforehand {
         const auto born = [&](int c, int n) { return law.born[c][n]; };
         if (a == b) return std::log1p(-std::min(.75, sum_over_repeats(s.allele[static_cast<size_t>(a)], born)));
         const auto way = [&](int x, int y) {
-            const Difference& d = s.between(x, y);
+            const EditView& d = s.between(x, y);
             if (d.n < 0) return -25. - 2 * d.events;
             const Text& t = s.allele[static_cast<size_t>(x)];
             double sum = 0;
             int gaps = 0;
             for (int j = 0; j < d.n; ++j) {
                 gaps += d.change[static_cast<size_t>(j)].size != 0;
-                sum += log_change(t, d.change[static_cast<size_t>(j)], law.inherited, born);
+                const Change& c = d.change[static_cast<size_t>(j)];
+                sum += log_change(t, c, law.inherited, born, c.repeat < 0 ? 1 : t.repeats[static_cast<size_t>(c.repeat)].copies);
             }
             return gaps > 1 ? sum + (gaps - 1) * std::log1p(kNearby / sum_over_repeats(t, born)) : sum;
         };
@@ -179,39 +189,41 @@ class Beforehand {
     // Chance of a new allele b on a copy that carries a, for a rate of one
     double log_new(const Site& s, int a, int b) const {
         const Text& t = s.allele[static_cast<size_t>(a)];
-        const Difference& d = s.between(a, b);
+        const EditView& d = s.between(a, b);
         if (d.n <= 0) return kNo;
         const auto rate = [&](int c, int n) { return law.fresh_rate(c, n); };
         double sum = 0;
         int gaps = 0;
         for (int j = 0; j < d.n; ++j) {
             gaps += d.change[static_cast<size_t>(j)].size != 0;
-            sum += log_change(t, d.change[static_cast<size_t>(j)], law.fresh, rate);
+            const Change& x = d.change[static_cast<size_t>(j)];
+            sum += log_change(t, x, law.fresh, rate, x.repeat < 0 ? 1 : s.most_copies(a, static_cast<size_t>(x.repeat)));
         }
         return gaps ? sum + (gaps - 1) * std::log(kNearby / sum_over_repeats(t, rate)) : kNo;
     }
-
-    // The same for what is in both libraries: in repeats it is as much more common as molecules err more often there
-    double log_slip(const Site& s, int a, int b) const {
+    // How often molecules of a library from allele a are usually read as allele b; of errors, too, one seldom comes alone
+    double log_usual(const Site& s, int a, int b, int library) const {
         const Text& t = s.allele[static_cast<size_t>(a)];
-        const Difference& d = s.between(a, b);
+        const EditView& d = s.between(a, b);
         double sum = 0;
+        int gaps = 0;
         for (int j = 0; j < d.n; ++j) {
             const Change& x = d.change[static_cast<size_t>(j)];
-            if (!x.size) {
-                sum += std::log(kChangedBase / 3);
-            } else {
-                const Repeat& r = t.repeats[static_cast<size_t>(x.repeat)];
-                sum += std::log(size_within(x.size, r.unit) * law.slip(r.kind, r.copies)[step_of(x.size, r.unit)]);
-            }
+            gaps += x.size != 0;
+            const Repeat outside, &r = x.repeat < 0 ? outside : t.repeats[static_cast<size_t>(x.repeat)];
+            sum += std::log(x.size ? 1e-100 + static_cast<double>(size_within(x.size, r.unit)) * law.usual(library, r.kind, x.repeat < 0 ? 1 : s.most_copies(a, static_cast<size_t>(x.repeat)))[step_of(x.size, r.unit)] : kChangedBase);
         }
-        return sum;
+        const auto any = [&](int kind, int copies) {
+            const double* u = law.usual(library, kind, copies);
+            return std::accumulate(u, u + kSteps, 0.);
+        };
+        return gaps > 1 ? sum + (gaps - 1) * std::log1p(kNearby / std::max(1e-12, sum_over_repeats(t, any))) : sum;
     }
 
     // ---- logarithms of likelihood and prior together
     double as_new(const Verdict& v) const { return log_under(v.fresh, law.share) + std::log(law.rate); }
     double as_hidden(const Verdict& v) const { return log_under(v.hidden, law.hidden); }
-    double as_alike(const Verdict& v) const { return log_sum(log_sum(log_under(v.alike[0], law.alike[0]), log_under(v.alike[1], law.alike[1])), log_under(v.alike[2], law.alike[2])); }
+    double as_alike(const Verdict& v) const { return log_sum(log_under(v.alike[0], law.alike[0]), log_under(v.alike[1], law.alike[1])); }
     double as_sister(const Verdict& v) const { return v.sister + std::log(law.rate); }
     double as_spliced(const Verdict& v) const { return law.spliced > 0 ? v.spliced + std::log(law.spliced) : kNo; }
     double as_mistake(const Verdict& v) const {
@@ -224,28 +236,38 @@ class Beforehand {
     double log_odds(const Verdict& v) const { return v.changed < 0 ? kNo : as_new(v) - as_old(v); }  // that the likeliest new allele is one
     double posterior(const Verdict& v) const { return v.changed < 0 ? 0 : 1 / (1 + std::exp(std::clamp(-log_odds(v), -700., 700.))); }
 
-  private:
+  protected:
     template <class F>
-    static double log_change(const Text& t, const Change& x, const Sizes& sizes, F&& rate) {
+    static double log_change(const Text& t, const Change& x, const Sizes& sizes, F&& rate, int copies) {
         if (!x.size) return std::log(kChangedBase / 3);
         if (x.repeat < 0) return std::log(rate(static_cast<int>(kPlain), 1)) + sizes.log_p(x.size, 1, kPlain);
         const Repeat& r = t.repeats[static_cast<size_t>(x.repeat)];
-        return std::log(rate(static_cast<int>(r.kind), static_cast<int>(r.copies))) + sizes.log_p(x.size, r.unit, r.kind);
+        return std::log(rate(static_cast<int>(r.kind), copies)) + sizes.log_p(x.size, r.unit, r.kind);
     }
 };
 
 // ---------------------------------------------------------------------------------------------------- one site
+struct Already {  // a new allele that the tumour has, and on which copy of the chromosome
+    int copy = 0, to = 0;
+};
+
 class Case {  // a site under every explanation
   public:
     Verdict verdict;
 
-    // may_be_more: whether anything can be new, hidden or alike
-    Case(const Beforehand& known, const Site& s, bool may_be_more) : known_(known), law_(known.law), s_(s), w_(scratch()), ng_(s.group.size()), n_tumour_(s.first[2]), n_normal_(static_cast<int>(s.group.size()) - s.first[2]), alleles_(static_cast<int>(s.allele.size())), no_labels_(s.no_labels()) {
+    // may_be_more: whether anything can be new, hidden or alike. own, already: the inherited alleles and the new ones, if some are
+    // known; then the question is what else is new
+    Case(const Beforehand& known, const Site& s, bool may_be_more, const int* own = nullptr, const std::vector<Already>& already = {}) : known_(known), law_(known.law), s_(s), w_(scratch()), ng_(s.group.size()), n_tumour_(s.first[2]), n_normal_(static_cast<int>(s.group.size()) - s.first[2]), alleles_(static_cast<int>(s.allele.size())), no_labels_(s.no_labels()), already_(already) {
         count();
-        pairs();
+        if (own) {
+            differs_.assign(static_cast<size_t>(alleles_) * static_cast<size_t>(alleles_), 1);
+            pair_.push_back({{own[0], own[1]}});
+        } else {
+            pairs();
+        }
         origins();
         two_alleles();
-        if (may_be_more) one_more();
+        one_more(may_be_more);
     }
 
     // What the site tells about the laws, as far as nothing is new
@@ -254,26 +276,25 @@ class Case {  // a site under every explanation
         for (const Pair& q : pair_)
             for (int z = 0; z < kConfigs; ++z) {
                 if (!counts(q, z)) continue;
-                const double weight = std::exp(q.log_p + log_origin(q, z) + q.tumour[at(z)] + q.normal[at(z)] - all);
+                const double weight = std::exp(q.log_p + log_origin(q, z) + q.tumour[at(z)] + q.normal[at(z)] + q.uneven[at(z)] - all);
                 if (!q.same() && !no_labels_) {
                     told.split += Counts::whole(s_.weight * weight);
                     if (z >= 2) told.unlabelled += Counts::whole(s_.weight * weight);
                 }
-                if (weight >= 1e-3) teach_noise(q, z, s_.weight * weight, told);
+                if (weight >= 1e-3 && !s_.window->long_gap) teach_noise(q, z, s_.weight * weight, told);
             }
     }
 
   private:
     static constexpr int kConfigs = 4;  // labels that mean something or nothing, two values of the tumour's share for each
-    static constexpr double kCopiesDiffer = 2.5;  // by how much more two places of the genome differ than two people
     struct Pair {                       // of inherited alleles
         int a[2] = {0, 0};
         double log_p = 0, all = kNo, of_normal = kNo;  // its chance; that times the likelihood, and times that of the normal alone
-        std::array<double, kConfigs> tumour{}, normal{};  // log likelihoods
+        std::array<double, kConfigs> tumour{}, normal{}, uneven{};  // log likelihoods; how much likelier all is if a repeat has its own measure
         bool same() const { return a[0] == a[1]; }
     };
     struct Scratch {
-        std::vector<float> like, n, to_first, to_second, p, q, r;
+        std::vector<float> like, n, to_first, to_second, p, q, r, s, at, by, now[2], then[2];
         std::vector<char> has;
     };
     static Scratch& scratch() {
@@ -288,23 +309,38 @@ class Case {  // a site under every explanation
     const size_t ng_;
     const int n_tumour_, n_normal_, alleles_;
     const bool no_labels_;
+    const std::vector<Already> already_;
+    std::vector<double> part_[2];                 // of the tumour's molecules of either copy: that of the inherited allele, and of each new one
     std::vector<std::array<double, 6>> count_;    // molecules that show an allele, by library and copy
     std::vector<Pair> pair_;
     std::vector<double> differs_;
     double log_z_[kConfigs] = {};
+    using ByExcess = std::array<double, Spread::kMore>;
+    struct Excess {  // of one change: more molecules show it than is usual, of both copies if they have the same place
+        int repeat[2] = {-1, -1}, bases = 0;  // in a repeat: which one of the allele of each copy, and what comes to it
+        int to[2] = {-1, -1};                 // of any other kind: what is shown instead of the allele of each copy
+        Spread::Chance chance;
+        std::vector<float> at;       // what molecules of the two alleles show after that change
+        double both = 0, alone = 0;  // logarithms of how much likelier both libraries are than by the usual measure, and the normal alone
+    };
+    std::vector<Excess> excess_;
+    std::vector<int> order_;                                   // those that make the molecules likelier, the likeliest first
+    std::map<std::array<int, 3>, std::vector<float>> after_;  // what molecules of an allele show after so many bases have come to one of its repeats
+    double likeliest_ = kNo;  // of all explanations met so far
 
     static size_t at(int z) { return static_cast<size_t>(z); }
     bool used(int z) const { return log_z_[z] > kNo / 10; }
     // with two alleles alike the origin of the molecules does not matter: the first configuration stands for all
+    bool alike(const Pair& q) const { return q.same() && already_.empty(); }
     bool counts(const Pair& q, int z) const {
         if (!used(z)) return false;
-        for (int y = 0; y < z && q.same(); ++y)
+        for (int y = 0; y < z && alike(q); ++y)
             if (used(y)) return false;
         return true;
     }
     double log_origin(const Pair& q, int z) const {
         double x = log_z_[z];
-        for (int y = z + 1; y < kConfigs && q.same(); ++y)
+        for (int y = z + 1; y < kConfigs && alike(q); ++y)
             if (used(y)) x = log_sum(x, log_z_[y]);
         return x;
     }
@@ -326,6 +362,8 @@ class Case {  // a site under every explanation
         w_.p.resize(ng_);
         w_.q.resize(ng_);
         w_.r.resize(ng_);
+        w_.s.resize(ng_);
+        w_.by.resize(ng_);
         w_.like.resize(static_cast<size_t>(alleles_) * ng_);
         w_.has.assign(static_cast<size_t>(alleles_), 0);
         count_.assign(static_cast<size_t>(alleles_), {});
@@ -350,13 +388,16 @@ class Case {  // a site under every explanation
             for (size_t i = 0; i < x.size() && i < most; ++i)
                 if (!i || -x[i].first >= least * s_.depth[l][copy]) put(x[i].second);
         };
-        top(1, c, .15, 3);
-        top(0, c, .15, 2);
+        top(1, c, kWorthACopy, 3);
+        top(0, c, kWorthACopy, 2);
         if (s_.depth[1][c]) put(s_.middle[1][c]);
         if (s_.depth[0][c]) put(s_.middle[0][c]);
-        top(1, 0, .15, 3);
-        top(0, 0, .15, 2);
+        top(1, 0, kWorthACopy, 3);
+        top(0, 0, kWorthACopy, 2);
         if (!s_.depth[1][c] && !s_.depth[0][c] && s_.depth[0][0]) put(s_.middle[0][0]);
+        for (const int l : {1, 0})
+            for (const int a : s_.either[l])
+                if (a >= 0) put(a);
         if (v.empty()) {
             top(1, 3 - c, .25, 2);
             top(0, 3 - c, .3, 1);
@@ -411,20 +452,60 @@ class Case {  // a site under every explanation
         const double share = z < 2 ? s_.labelled.at[z] : s_.unlabelled.at[z - 2];
         return std::log(present(std::clamp(copy ? 1 - share : share, .002, .998)));
     }
-    void nothing_more(const Pair& q, int z) {  // p: what molecules show if there are two alleles
-        const float *a = like(q.a[0]), *b = like(q.a[1]), *f = toward(0, z), *g = toward(1, z);
+    void nothing_more(const Pair& q, int z) {  // p: what molecules show if there are two alleles, and the new ones that are known
+        if (!already_.empty()) parts(q, z);
+        const float *a = now(q, 0), *b = now(q, 1), *f = toward(0, z), *g = toward(1, z);
         for (size_t i = 0; i < ng_; ++i) w_.p[i] = f[i] * a[i] + g[i] * b[i];
+    }
+    // What molecules of a copy show: in the tumour some of them carry new alleles
+    const float* now(const Pair& q, int copy) { return already_.empty() ? like(q.a[copy]) : w_.now[copy].data(); }
+    template <class F>
+    const float* mixed(std::vector<float>& to, int copy, const float* own, F&& of) {  // of(new allele): what its molecules show
+        to.resize(ng_);
+        const auto n_tumour = static_cast<size_t>(n_tumour_);
+        const auto leak = static_cast<float>(law_.leak), new_share = static_cast<float>(1 - part_[copy][0]);
+        for (size_t i = 0; i < ng_; ++i) to[i] = own[i] * (1.f - (i < n_tumour ? 1.f : leak) * new_share);
+        for (size_t k = 0; k < already_.size(); ++k) {
+            if (already_[k].copy != copy) continue;
+            const float *x = of(already_[k].to), part = static_cast<float>(part_[copy][k + 1]);
+            for (size_t i = 0; i < ng_; ++i) to[i] += (i < n_tumour ? 1.f : leak) * part * x[i];
+        }
+        return to.data();
+    }
+    void parts(const Pair& q, int z) {  // the likeliest ones
+        for (int c = 0; c < 2; ++c) {
+            const auto here = static_cast<double>(std::count_if(already_.begin(), already_.end(), [&](const Already& x) { return x.copy == c; }));
+            part_[c].assign(already_.size() + 1, 0.);
+            part_[c][0] = 1 / (1 + here);
+            for (size_t k = 0; k < already_.size(); ++k) part_[c][k + 1] = already_[k].copy == c ? 1 / (1 + here) : 0;
+        }
+        for (int it = 0; it < 30; ++it) {
+            for (int c = 0; c < 2; ++c) mixed(w_.now[c], c, like(q.a[c]), [&](int a) { return like(a); });
+            std::vector<double> sum[2];
+            for (int c = 0; c < 2; ++c) {
+                sum[c].assign(already_.size() + 1, 0.);
+                const float* t = toward(c, z);
+                for (size_t k = 0; k <= already_.size(); ++k) {
+                    if (part_[c][k] <= 0) continue;
+                    const float* x = like(k ? already_[k - 1].to : q.a[c]);
+                    for (size_t i = 0; i < static_cast<size_t>(n_tumour_); ++i) sum[c][k] += part_[c][k] * static_cast<double>(w_.n[i] * t[i] * x[i] / std::max(1e-30f, toward(0, z)[i] * w_.now[0][i] + toward(1, z)[i] * w_.now[1][i]));
+                }
+                const double all = std::accumulate(sum[c].begin(), sum[c].end(), 0.);
+                for (size_t k = 0; k <= already_.size() && all > 0; ++k) part_[c][k] = sum[c][k] / all;
+            }
+        }
+        for (int c = 0; c < 2; ++c) mixed(w_.now[c], c, like(q.a[c]), [&](int a) { return like(a); });
     }
 
     void two_alleles() {
-        double likeliest = kNo, lost = kNo;
+        double lost = kNo;
         for (Pair& q : pair_) {
             for (int z = 0; z < kConfigs; ++z) {
                 if (!counts(q, z)) continue;
                 nothing_more(q, z);
                 q.tumour[at(z)] = add_up(w_.p.data(), w_.n.data(), n_tumour_);
                 q.normal[at(z)] = add_up(w_.p.data() + n_tumour_, w_.n.data() + n_tumour_, n_normal_);
-                for (int y = z + 1; y < kConfigs && q.same(); ++y) {
+                for (int y = z + 1; y < kConfigs && alike(q); ++y) {
                     q.tumour[at(y)] = q.tumour[at(z)];
                     q.normal[at(y)] = q.normal[at(z)];
                 }
@@ -434,10 +515,6 @@ class Case {  // a site under every explanation
             }
             verdict.normal_inherited = log_sum(verdict.normal_inherited, q.of_normal);
             verdict.inherited = log_sum(verdict.inherited, q.all);
-            if (q.all > likeliest) {
-                likeliest = q.all;
-                std::copy(q.a, q.a + 2, verdict.pair);
-            }
             if (!s_.lost || !q.same()) continue;
             for (const int b : s_.fresh) {  // the tumour still has the copy that the normal has lost: its allele looks new
                 if (b == q.a[0]) continue;
@@ -451,7 +528,7 @@ class Case {  // a site under every explanation
     }
 
     // ---- one more allele on one of the copies: in the tumour, in both libraries at one share, or from another place of the genome
-    void one_more() {
+    void one_more(bool of_any_origin) {  // or by errors alone
         struct Other {
             int allele;
             bool may_be_new;
@@ -463,37 +540,55 @@ class Case {  // a site under every explanation
             const auto& c = count_[static_cast<size_t>(a)];
             if (c[3] + c[4] + c[5] >= std::max(3., .12 * normal) && std::find(s_.fresh.begin(), s_.fresh.end(), a) == s_.fresh.end()) other.push_back({a, false});
         }
+        likeliest_ = verdict.inherited;
         const double changes = Beforehand::sum_over_repeats(s_.allele[0], [&](int c, int n) { return law_.born[c][n]; });
         verdict.elsewhere = s_.window->elsewhere;
         verdict.hidden_chance = 1 - std::exp(-kCopiesDiffer * Beforehand::sum_over_repeats(s_.allele[0], [&](int c, int n) { return law_.turnover[c][n]; }));
         const double log_changes = std::log(std::min(.75, changes)), log_hidden = std::log(verdict.hidden_chance / 2);
-        double best_of_normal = kNo, greatest = kNo;
+        double best_of_normal = kNo, greatest = kNo, likeliest = kNo;
         for (const Pair& q : pair_) best_of_normal = std::max(best_of_normal, q.of_normal);
         std::vector<More> more;
-        for (const Pair& q : pair_) {
+        for (Pair& q : pair_) {
             if (law_.leak <= 0 && q.of_normal < best_of_normal - 16) continue;  // the normal does not have these alleles
-            const bool twice = no_labels_ && q.same();        // either copy may be the one
+            const bool twice = no_labels_ && alike(q);        // either copy may be the one
             more.clear();
+            excess_.clear();
+            const auto has_gap = [&](int x, int y) {
+                const EditView diff = s_.between(x, y);
+                return diff.n < 0 || std::any_of(diff.change.begin(), diff.change.begin() + diff.n, [](const Change& c) { return c.size != 0; });
+            };
             for (int of = 0; of < (twice ? 1 : 2); ++of)
                 for (const auto& [b, may_be_new] : other) {
-                    if (b == q.a[of]) continue;
+                    if (b == q.a[of] || !has_gap(q.a[of], b) || std::any_of(already_.begin(), already_.end(), [&](const Already& x) { return x.to == b; })) continue;
                     More m;
                     m.of = of;
                     m.to = b;
                     m.sister = b == q.a[1 - of];
                     m.may_be_new = may_be_new;
                     m.log_new = known_.log_new(s_, q.a[of], b);
-                    m.log_hidden = log_hidden - M_LN2 + (b == 0 ? 0 : log_sum(differ(0, b), differ(q.a[of], b)) - log_changes);
-                    const Difference& d = s_.between(q.a[of], b);
+                    for (const Already& x : already_)  // it may have come from another new one
+                        if (x.copy == of) m.log_new = log_sum(m.log_new, known_.log_new(s_, x.to, b));
+                    m.log_hidden = log_hidden - M_LN2 + (!has_gap(0, b) ? (b == 0 ? 0 : differ(0, b)) : log_sum(differ(0, b), differ(q.a[of], b)) - log_changes);
+                    const EditView d = s_.between(q.a[of], b);
                     m.outside = std::any_of(d.change.begin(), d.change.begin() + std::max<int>(0, d.n), [](const Change& c) { return c.size && c.repeat < 0; });
-                    m.log_slip = m.outside || m.log_new < kNo / 10 ? kNo : known_.log_slip(s_, q.a[of], b);
-                    m.log_spliced = m.log_new + log_intron(s_.allele[static_cast<size_t>(q.a[of])].s, s_.allele[static_cast<size_t>(b)].s);
+                    if (d.n == 1 && d.change[0].size && d.change[0].repeat >= 0)
+                        m.excess = excess_of(q, of, d.change[0]);
+                    else if (d.n > 0 && !m.sister && !s_.window->long_gap)
+                        m.excess = excess_of(q, of, b);
+                    const int intron = static_cast<int>(s_.allele[static_cast<size_t>(q.a[of])].s.size()) - static_cast<int>(s_.allele[static_cast<size_t>(b)].s.size());
+                    m.log_spliced = intron >= kLeastIntron ? std::log(law_.turnover[kPlain][1]) + law_.inherited.log_any_size(-intron) + log_intron(s_.allele[static_cast<size_t>(q.a[of])].s, s_.allele[static_cast<size_t>(b)].s) : kNo;
                     more.push_back(m);
                 }
             for (int z = 0; z < kConfigs; ++z) {
                 if (!used(z)) continue;
                 nothing_more(q, z);
-                for (More& m : more) see(q, z, m, q.log_p + (twice ? M_LN2 : 0) + log_z_[z]);
+                if (counts(q, z)) err_more(q, z);
+                for (More& m : more)
+                    if (of_any_origin) see(q, z, m, q.log_p + (twice ? M_LN2 : 0) + log_z_[z]);
+            }
+            if (q.all > likeliest) {
+                likeliest = q.all;
+                std::copy(q.a, q.a + 2, verdict.pair);
             }
             for (const More& m : more) {
                 if (m.sister) {
@@ -508,6 +603,189 @@ class Case {  // a site under every explanation
         }
         verdict.more = !other.empty();
     }
+
+    struct More {
+        int of = 0, to = 0;                                  // the copy that carries it, the allele
+        bool sister = false, may_be_new = false, outside = false;  // the allele of the other copy; whether the tumour shows it; no change of a repeat
+        int excess = -1;                                     // the same change as an error
+        double log_new = kNo, log_hidden = kNo, log_spliced = kNo;  // chance of the change as a new one, of the allele of another place of the genome, and of an intron
+        double as_new = kNo;                                 // what it comes to as a new one
+    };
+
+    // ---- places at which molecules err by a measure of their own
+    int excess_of(const Pair& q, int of, const Change& x) {  // number of the change of this copy's allele among those of both
+        for (size_t k = 0; k < excess_.size(); ++k)
+            if (excess_[k].repeat[of] == x.repeat && excess_[k].bases == x.size) return static_cast<int>(k);
+        const Text &here = s_.allele[static_cast<size_t>(q.a[of])], &other = s_.allele[static_cast<size_t>(q.a[1 - of])];
+        const Repeat& r = here.repeats[static_cast<size_t>(x.repeat)];
+        Excess e;
+        e.repeat[of] = x.repeat;
+        e.repeat[1 - of] = q.same() ? x.repeat : counterpart(here, r, other);
+        e.bases = x.size;
+        e.chance = known_.spread.at_repeat(r.kind, s_.most_copies(q.a[of], static_cast<size_t>(x.repeat)), step_of(x.size, r.unit));
+        excess_.push_back(std::move(e));
+        return static_cast<int>(excess_.size()) - 1;
+    }
+    int excess_of(const Pair& q, int of, int to) {
+        for (size_t k = 0; k < excess_.size(); ++k)
+            if (excess_[k].to[of] == to) return static_cast<int>(k);
+        Excess e;
+        e.to[of] = to;
+        if (q.same()) e.to[1 - of] = to;
+        e.chance = known_.spread.of_other(known_.log_usual(s_, q.a[of], to, 0), known_.log_usual(s_, q.a[of], to, 1));
+        excess_.push_back(std::move(e));
+        return static_cast<int>(excess_.size()) - 1;
+    }
+    static int counterpart(const Text& of, const Repeat& x, const Text& in) {  // the same repeat in another allele, -1 if it has none
+        const int longer = in.size() - of.size();
+        for (size_t k = 0; k < in.repeats.size(); ++k) {
+            const Repeat& y = in.repeats[k];
+            if (y.unit == x.unit && y.context[0] == x.context[0] && std::min(std::abs(y.from - x.from), std::abs(y.to - x.to - longer)) < x.unit) return static_cast<int>(k);
+        }
+        return -1;
+    }
+    static ByExcess with_none(const ByShare& x, double none, double& top) {  // likelihoods by excess, none first, against the greatest
+        top = std::max(none, x.peak);
+        ByExcess y;
+        y[0] = std::exp(none - top);
+        for (size_t k = 0; k < kShares; ++k) y[k + 1] = x.at[k] * std::exp(x.peak - top);
+        return y;
+    }
+    const float* after(int allele, int repeat, int bases) {
+        if (repeat < 0) return like(allele);
+        std::vector<float>& x = after_[{allele, repeat, bases}];
+        if (x.empty()) {
+            x.resize(ng_);
+            for (size_t i = 0; i < ng_; ++i) x[i] = known_.likelihood(s_, allele, i, repeat, bases);
+        }
+        return x.data();
+    }
+    const float* shown(const Pair& q, const Excess& e, int copy) {
+        const float* own = e.to[copy] >= 0 ? like(e.to[copy]) : after(q.a[copy], e.repeat[copy], e.bases);
+        return already_.empty() ? own : mixed(w_.then[copy], copy, own, [&](int a) { return beside(q, e, copy, a); });
+    }
+    const float* beside(const Pair& q, const Excess& e, int copy, int allele) {  // the same change of another allele
+        const int from = e.repeat[copy] < 0 ? 1 - copy : copy;
+        if (e.repeat[from] < 0) return like(allele);
+        const Text& there = s_.allele[static_cast<size_t>(q.a[from])];
+        return after(allele, counterpart(there, there.repeats[static_cast<size_t>(e.repeat[from])], s_.allele[static_cast<size_t>(allele)]), e.bases);
+    }
+    // How much likelier the molecules are by this excess than by p, which it changes to the likeliest shares; and what the
+    // tumour and the normal then tell. Or by that of the normal, where the tumour's molecules tell nothing of theirs
+    struct Likelier {
+        double both = 0, alone = 0;
+        void operator+=(const Likelier& x) {
+            both += x.both;
+            alone += x.alone;
+        }
+    };
+    Likelier err_more(const Excess& e, const float* at, std::vector<float>& p, double& tumour, double& normal, bool of_normal_only = false) {
+        for (size_t i = 0; i < ng_; ++i) w_.by[i] = at[i] - p[i];
+        double top[2];
+        const auto n_tumour = static_cast<size_t>(n_tumour_);
+        ByExcess in_tumour;
+        const ByExcess in_normal = with_none(add_up(p.data() + n_tumour, w_.by.data() + n_tumour, w_.n.data() + n_tumour, n_normal_), normal, top[1]);
+        if (of_normal_only) {
+            in_tumour.fill(1);
+            top[0] = tumour;
+        } else {
+            in_tumour = with_none(add_up(p.data(), w_.by.data(), w_.n.data(), n_tumour_), tumour, top[0]);
+        }
+        double both = 1e-300, alone = 1e-300, most[2] = {0, 0};
+        size_t best[2] = {0, 0};
+        ByExcess of_normal{};
+        for (size_t i = 0; i < Spread::kMore; ++i) {
+            double of_row = 0;
+            for (size_t j = 0; j < Spread::kMore; ++j) {
+                const double x = e.chance(i, j) * in_normal[j];
+                of_row += x;
+                of_normal[j] += x * in_tumour[i];
+            }
+            alone += of_row;
+            both += of_row *= in_tumour[i];
+            if (of_row > most[0]) {
+                most[0] = of_row;
+                best[0] = i;
+            }
+        }
+        for (size_t j = 0; j < Spread::kMore; ++j)
+            if (of_normal[j] > most[1]) {
+                most[1] = of_normal[j];
+                best[1] = j;
+            }
+        if (of_normal_only) best[0] = 0;
+        const Likelier x{std::max(0., top[0] - tumour + top[1] - normal + std::log(both)), std::max(0., top[1] - normal + std::log(alone))};
+        if (x.both > 0) {
+            for (size_t i = 0; i < ng_; ++i)
+                if (const size_t k = best[i >= n_tumour]) p[i] += static_cast<float>(kShare[k - 1]) * w_.by[i];
+            tumour = top[0] + std::log(in_tumour[best[0]]);
+            normal = top[1] + std::log(in_normal[best[1]]);
+        }
+        return x;
+    }
+    void err_more(Pair& q, int z) {  // on top of p: each change by itself, then one after the other
+        const float *f = toward(0, z), *g = toward(1, z);
+        order_.clear();
+        for (size_t k = 0; k < excess_.size(); ++k) {
+            Excess& e = excess_[k];
+            const float *a = shown(q, e, 0), *b = shown(q, e, 1);
+            e.at.resize(ng_);
+            for (size_t i = 0; i < ng_; ++i) e.at[i] = f[i] * a[i] + g[i] * b[i];
+            w_.s = w_.p;
+            double tumour = q.tumour[at(z)], normal = q.normal[at(z)];
+            const Likelier x = err_more(e, e.at.data(), w_.s, tumour, normal);
+            e.both = x.both;
+            e.alone = x.alone;
+            if (std::max(e.both, e.alone) > .01) order_.push_back(static_cast<int>(k));
+        }
+        std::sort(order_.begin(), order_.end(), [&](int a, int b) { return std::pair(-excess_[static_cast<size_t>(a)].both, a) < std::pair(-excess_[static_cast<size_t>(b)].both, b); });
+        Likelier sum;
+        if (order_.size() == 1) {
+            sum = {excess_[static_cast<size_t>(order_[0])].both, excess_[static_cast<size_t>(order_[0])].alone};
+        } else if (!order_.empty()) {
+            w_.s = w_.p;
+            double tumour = q.tumour[at(z)], normal = q.normal[at(z)];
+            for (const int k : order_) sum += err_more(excess_[static_cast<size_t>(k)], excess_[static_cast<size_t>(k)].at.data(), w_.s, tumour, normal);
+        }
+        q.uneven[at(z)] = sum.both;
+        const double log_w = q.log_p + log_origin(q, z), all = log_w + q.tumour[at(z)] + q.normal[at(z)];
+        likeliest_ = std::max(likeliest_, all + sum.both);
+        if (sum.both > 0) {
+            const double more = all + sum.both + std::log1p(-std::exp(-sum.both));  // on top of what the usual measure gives
+            q.all = log_sum(q.all, more);
+            verdict.uneven = log_sum(verdict.uneven, more);
+            verdict.inherited = log_sum(verdict.inherited, more);
+        }
+        if (sum.alone > 0) verdict.normal_inherited = log_sum(verdict.normal_inherited, log_w + q.normal[at(z)] + sum.alone + std::log1p(-std::exp(-sum.alone)));
+    }
+    // The same beside one more allele. It is in the tumour, and in the normal if its likelihoods are given, at the likeliest
+    // share; else the normal may show the same change by mistake
+    Likelier err_more_beside(const Pair& q, int z, const More& m, const ByShare& tumour, const ByShare* normal, double log_w, const ByShare* leaked = nullptr, size_t k_leaked = 0) {
+        double most = 0;
+        for (const int k : order_) most += k != m.excess ? excess_[static_cast<size_t>(k)].both : normal ? 0 : excess_[static_cast<size_t>(k)].alone;
+        const size_t k_t = leaked ? k_leaked : static_cast<size_t>(std::max_element(tumour.at.begin(), tumour.at.end()) - tumour.at.begin());
+        const size_t k_n = normal ? static_cast<size_t>(std::max_element(normal->at.begin(), normal->at.end()) - normal->at.begin()) : 0;
+        double in_tumour = tumour.peak + std::log(std::max(1e-300, tumour.at[k_t]));
+        double in_normal = normal ? normal->peak + std::log(std::max(1e-300, normal->at[k_n])) : leaked ? leaked->peak + std::log(std::max(1e-300, leaked->at[k_t])) : q.normal[at(z)];
+        if (most <= 0 || log_w + in_tumour + in_normal + most < likeliest_ - 16) return {};
+        const auto s_t = static_cast<float>(kShare[k_t]);
+        const float of_q[2] = {s_t, normal ? static_cast<float>(kShare[k_n]) : leaked ? s_t : 0.f};
+        const float of_at[2] = {s_t, normal ? static_cast<float>(kShare[k_n]) : leaked ? static_cast<float>(law_.leak) * s_t : 0.f};
+        const float* t = toward(m.of, z);
+        const auto n_tumour = static_cast<size_t>(n_tumour_);
+        for (size_t i = 0; i < ng_; ++i) w_.s[i] = w_.p[i] + of_q[i >= n_tumour] * w_.q[i];
+        Likelier sum;
+        for (const int k : order_) {
+            const bool own = k == m.excess;
+            if (own && normal) continue;
+            const Excess& e = excess_[static_cast<size_t>(k)];
+            const float *x = beside(q, e, m.of, m.to), *y = shown(q, e, m.of);
+            w_.at.resize(ng_);
+            for (size_t i = 0; i < ng_; ++i) w_.at[i] = e.at[i] + of_at[i >= n_tumour] * t[i] * (x[i] - y[i]);
+            sum += err_more(e, w_.at.data(), w_.s, in_tumour, in_normal, own);
+        }
+        return sum;
+    }
     // How much likelier a gap of these bases is among introns than among long deletions
     static double log_intron(std::string_view from, std::string_view to) {
         const int gone = static_cast<int>(from.size()) - static_cast<int>(to.size());
@@ -516,19 +794,14 @@ class Case {  // a site under every explanation
         const int before = alike(from.begin(), to.begin()), behind = alike(from.rbegin(), to.rbegin()), first = static_cast<int>(to.size()) - behind, ways = before - first + 1;
         return ways > 0 && ways <= kWays && ends_like_intron(from, first, before + gone, gone) ? -std::log(ends_by_chance(ways)) : kNo;
     }
-    struct More {
-        int of = 0, to = 0;                                  // the copy that carries it, the allele
-        bool sister = false, may_be_new = false, outside = false;  // the allele of the other copy; whether the tumour shows it; no change of a repeat
-        double log_new = kNo, log_slip = kNo, log_hidden = kNo, log_spliced = kNo;  // chance of the change, as a new one and as an error, of the allele of another place of the genome, and of an intron
-        double as_new = kNo;                                 // what it comes to as a new one
-    };
     void see(const Pair& q, int z, More& m, double log_w) {  // on top of p
-        const float *x = like(m.to), *y = like(q.a[m.of]), *t = toward(m.of, z);
+        const float *x = like(m.to), *y = now(q, m.of), *t = toward(m.of, z);
         for (size_t i = 0; i < ng_; ++i) w_.q[i] = t[i] * (x[i] - y[i]);
         const auto on_top = [&](const std::vector<float>& of, bool of_normal) { return add_up(w_.p.data() + (of_normal ? n_tumour_ : 0), of.data() + (of_normal ? n_tumour_ : 0), w_.n.data() + (of_normal ? n_tumour_ : 0), of_normal ? n_normal_ : n_tumour_); };
         const ByShare tumour = on_top(w_.q, false), normal = on_top(w_.q, true);
         const double kept = log_kept(m.of, z);
-        if (s_.window->long_gap && !(m.of && q.same())) by_mistake(x, log_w);
+        if (s_.window->long_gap && !(m.of && q.same())) by_mistake(x, log_w + q.uneven[at(z)]);
+        const auto beside = err_more_beside(q, z, m, tumour, &normal, log_w + std::max(m.log_hidden, m.log_new));
         // molecules of another place may look the way misplaced ones do, unlike the others here. But those of one place look like
         // each other: what the first of them tells, the next ones only repeat
         constexpr double kPlaceLikeAll = 10;  // molecules: how much places are alike in the looks of what belongs to them
@@ -555,36 +828,40 @@ class Case {  // a site under every explanation
         // the copy elsewhere keeps its number, or changes it by some: its share in the tumour goes with that in the normal, but
         // for the copies that the tumour has kept of this chromosome, within about two steps
         for (int k = 0; k < kShares; ++k) {
-            const int partner = nearest(log_odds_of(k) - kept);
-            double sum = 0;
-            for (int j = 0; j < kShares; ++j) sum += step_away(partner, j) * tumour.at[static_cast<size_t>(j)];
+            const double target = log_odds_of(k) - kept;
+            double weights[kShares], w_all = 0;
+            for (int j = 0; j < kShares; ++j) w_all += weights[j] = std::exp(-std::pow(log_odds_of(j) - target, 2));
+            double sum = 0, sum_there = 0;
+            for (int j = 0; j < kShares; ++j) {
+                const double w = weights[j] / w_all;
+                sum += w * tumour.at[static_cast<size_t>(j)];
+                sum_there += w * tumour_there.at[static_cast<size_t>(j)];
+            }
             with[static_cast<size_t>(k)] = normal.at[static_cast<size_t>(k)] * sum;
-            sum = 0;
-            for (int j = 0; j < kShares; ++j) sum += step_away(partner, j) * tumour_there.at[static_cast<size_t>(j)];
-            looking[static_cast<size_t>(k)] = normal_there.at[static_cast<size_t>(k)] * sum;
+            looking[static_cast<size_t>(k)] = normal_there.at[static_cast<size_t>(k)] * sum_there;
             both[static_cast<size_t>(k)] = normal.at[static_cast<size_t>(k)] * tumour.at[static_cast<size_t>(k)];
         }
-        add_to(verdict.hidden, log_w + m.log_hidden - M_LN2 + tumour.peak + normal.peak, with);
-        add_to(verdict.hidden, log_w + m.log_hidden - M_LN2 + tumour_there.peak + normal_there.peak, looking);
-        add_to(verdict.normal_hidden, log_w + m.log_hidden - M_LN2 + normal.peak, normal.at);
-        add_to(verdict.normal_hidden, log_w + m.log_hidden - M_LN2 + normal_there.peak, normal_there.at);
+        const double as_hidden = log_w + m.log_hidden - M_LN2;
+        add_to(verdict.hidden, as_hidden + beside.both + tumour.peak + normal.peak, with);
+        add_to(verdict.hidden, as_hidden + beside.both + tumour_there.peak + normal_there.peak, looking);
+        add_to(verdict.normal_hidden, as_hidden + beside.alone + normal.peak, normal.at);
+        add_to(verdict.normal_hidden, as_hidden + beside.alone + normal_there.peak, normal_there.at);
         if (m.log_new < kNo / 10) return;
-        if (!m.sister) {
-            add_to(verdict.alike[m.outside], log_w + m.log_new + tumour.peak + normal.peak, both);
-            if (!m.outside) add_to(verdict.alike[2], log_w + m.log_slip + tumour.peak + normal.peak, both);
-        }
+        if (!m.sister) add_to(verdict.alike[m.outside], log_w + m.log_new + beside.both + tumour.peak + normal.peak, both);
         if (!m.may_be_new) return;
         const auto at_any = [](const ByShare& x) { return x.peak + std::log(std::accumulate(x.at.begin(), x.at.end(), 0.) / kShares); };
-        if (m.log_spliced > kNo / 10) verdict.spliced = log_sum(verdict.spliced, log_w + m.log_spliced + at_any(tumour) + log_sum(q.normal[at(z)], at_any(normal)) - M_LN2);
-        ByShare fresh = tumour;
+        if (m.log_spliced > kNo / 10) verdict.spliced = log_sum(verdict.spliced, log_w + m.log_spliced + beside.both + at_any(tumour) + log_sum(q.normal[at(z)], at_any(normal)) - M_LN2);
+        ByShare fresh = tumour, leaked{};
         double in_normal = q.normal[at(z)];
         if (law_.leak > 0) {  // the normal has a little of it, too
             for (size_t i = static_cast<size_t>(n_tumour_); i < ng_; ++i) w_.q[i] *= static_cast<float>(law_.leak);
-            const ByShare leaked = on_top(w_.q, true);
+            leaked = on_top(w_.q, true);
             in_normal = leaked.peak;
             for (size_t k = 0; k < kShares; ++k) fresh.at[k] *= leaked.at[k];
         }
-        log_w += m.log_new + log_present(m.of, z) + tumour.peak + in_normal;
+        const auto k_best = static_cast<size_t>(std::max_element(fresh.at.begin(), fresh.at.end()) - fresh.at.begin());
+        const double as_new = log_w + m.log_new + log_present(m.of, z);
+        log_w = as_new + tumour.peak + in_normal + err_more_beside(q, z, m, tumour, nullptr, as_new, law_.leak > 0 ? &leaked : nullptr, k_best).both;
         if (!m.sister) add_to(verdict.fresh, log_w, fresh.at);
         double sum = 1e-300;
         for (size_t k = 0; k < kShares; ++k) sum += law_.share[k] * fresh.at[k];
@@ -614,24 +891,6 @@ class Case {  // a site under every explanation
         }();
         return table[static_cast<size_t>(k)];
     }
-    static int nearest(double log_odds) {
-        int k = 0;
-        while (k + 1 < kShares && log_odds > .5 * (log_odds_of(k) + log_odds_of(k + 1))) ++k;
-        return k;
-    }
-    static double step_away(int from, int to) {
-        static const auto table = [] {
-            std::array<std::array<double, kShares>, kShares> t;
-            for (int i = 0; i < kShares; ++i) {
-                double all = 0;
-                for (int j = 0; j < kShares; ++j) all += t[static_cast<size_t>(i)][static_cast<size_t>(j)] = std::exp(-.125 * (j - i) * (j - i));
-                for (double& x : t[static_cast<size_t>(i)]) x /= all;
-            }
-            return t;
-        }();
-        return table[static_cast<size_t>(from)][static_cast<size_t>(to)];
-    }
-
     // Changes that molecules show, those that show none, and those that do not belong here, given two inherited alleles and the
     // likely origin of every molecule
     void teach_noise(const Pair& q, int z, double weight, Counts& told) const {
@@ -642,7 +901,7 @@ class Case {  // a site under every explanation
             for (size_t i = 0; i < ng_; ++i) {
                 const Group& g = s_.group[i];
                 if (g.inside) continue;  // what it shows may be no error
-                const Difference& d = s_.from(q.a[c], g.text);
+                const EditView& d = s_.from(q.a[c], g.text);
                 double n = weight * static_cast<double>(g.n);
                 if (!q.same()) n *= static_cast<double>(to[i] * shown[i] / std::max(f[i] * a[i] + h[i] * b[i], 1e-30f));
                 const double junk = n * static_cast<double>(std::min(1.f, known_.junk_of(s_, q.a[c], g, d) / shown[i]));
@@ -658,11 +917,11 @@ class Case {  // a site under every explanation
                 for (int j = 0; j < d.n; ++j) {
                     const Change& x = d.change[static_cast<size_t>(j)];
                     if (!x.size) continue;
-                    const Beforehand::Slip e = Beforehand::slip_of(t, x, g, trust, j);
+                    const Beforehand::Slip e = Beforehand::slip_of(s_, q.a[c], x, g, trust, j);
                     told.changed(g.library, e.context, e.copies, e.tier)[e.step] += Counts::whole(n);
                 }
                 for (size_t k = 0; k < t.repeats.size(); ++k)
-                    if (std::none_of(d.change.begin(), d.change.begin() + d.n, [&](const Change& x) { return x.repeat == static_cast<int>(k); })) *told.same(g.library, t.repeats[k].context[g.reverse], t.repeats[k].copies, trust[k]) += Counts::whole(n);
+                    if (const uint8_t copies = s_.copies(g, q.a[c], k); !(copies & Site::kPartOfAnother) && std::none_of(d.change.begin(), d.change.begin() + d.n, [&](const Change& x) { return x.repeat == static_cast<int>(k); })) *told.same(g.library, t.repeats[k].context[g.reverse], copies, trust[k]) += Counts::whole(n);
                 // bases outside of repeats are counted together, whatever their qualities
                 const double* usage = law_.usage(g.library, static_cast<int>(kPlain));
                 for (int tier = 0; tier < kTiers; ++tier) *told.same(g.library, 2 * kPlain + g.reverse, 1, tier) += Counts::whole(n * t.slots() * usage[tier]);
@@ -705,11 +964,12 @@ class Model : public Beforehand {
         return s;
     }
     Verdict judge(const Site& s) const { return Case(*this, s, true).verdict; }
+    Verdict judge(const Site& s, const int* own, const std::vector<Already>& already) const { return Case(*this, s, true, own, already).verdict; }  // what else is new
 
   private:
     struct Planted {
         double fresh, other;  // log likelihoods, the first without its rate
-        int kind;
+        int kind, copies;
     };
     Trust trust_;
     // The shares of new alleles follow those of new single bases, as far as gaps bear that out: else they may be any
@@ -742,6 +1002,38 @@ class Model : public Beforehand {
         return counts[0];
     }
     void first_laws(std::vector<Site>& site, std::vector<Counts>& counts);
+    static constexpr double kAsKnown = 3, kUnstableRate = .5, kUnstableScale = 4.8, kUnstablePrior = 1e-4, kUnstableShape = 8;
+    static double rate_log_prior(double rate, double prior_rate) {  // log prior density of u = log(rate)
+        const double u = std::log(rate), b0 = kAsKnown / prior_rate;
+        const double l0 = std::log1p(-kUnstablePrior) + kAsKnown * std::log(b0) - noise::gamma_log(kAsKnown) + kAsKnown * u - b0 * rate;
+        const double l1 = std::log(kUnstablePrior) + kUnstableShape * std::log(kUnstableScale) - noise::gamma_log(kUnstableShape) - kUnstableShape * u - kUnstableScale / rate;
+        return log_sum(l0, l1);
+    }
+    static double rate_map(double sum, double exposure, double prior_rate) {
+        const auto obj = [&](double u) {
+            const double r = std::exp(u);
+            return sum * u - exposure * r + rate_log_prior(r, prior_rate);
+        };
+        const double hi = std::log(1e3);
+        double best_u = std::log(std::clamp(prior_rate, 1e-12, 1e3)), best_v = obj(best_u);
+        for (int i = 0; i <= 260; ++i) {
+            const double u = -28. + i * (hi + 28.) / 260.;
+            if (const double v = obj(u); v > best_v) {
+                best_v = v;
+                best_u = u;
+            }
+        }
+        double step = .08;
+        for (int it = 0; it < 24; ++it, step *= .5)
+            for (const double d : {-step, step})
+                if (const double u = std::clamp(best_u + d, -28., hi), v = obj(u); v > best_v) {
+                    best_v = v;
+                    best_u = u;
+                }
+        return std::exp(best_u);
+    }
+    double favour_cost(const std::vector<Site>& site) const;
+    double learn_from(bool all_is_new, const Counts& first, std::vector<Site>& site, std::vector<Verdict>& verdict, std::vector<Counts>& counts);
     void shares(const std::vector<Site>& site);
     void mix_shares() {
         for (size_t k = 0; k < kShares; ++k) law.share[k] = origin_.as_told * origin_.told[k] + (1 - origin_.as_told) * origin_.any[k];
@@ -752,6 +1044,7 @@ class Model : public Beforehand {
     std::vector<Planted> plant(const std::vector<Site>& site, const std::vector<Verdict>& verdict, int n) const;
     void rates(const std::vector<Site>& site, const std::vector<Verdict>& verdict, const std::vector<Planted>& planted, int steps);
     void what_is_alike(const std::vector<Site>& site, const std::vector<Verdict>& verdict);
+    void how_uneven(const std::vector<Site>& site, const std::vector<Verdict>& verdict, bool same_library = false);
     void what_is_mistaken(const std::vector<Site>& site, const std::vector<Verdict>& verdict);
     static void put_commonest_first(Window& w) {  // the strings behind the reference in the order that Preparer expects
         std::vector<int> count(w.text.size(), 0), order(w.text.size()), number(w.text.size());
@@ -782,7 +1075,6 @@ inline void Model::learn(const std::vector<Window>& windows) {
         return;
     }
     std::vector<Site> site(of.size());
-    std::vector<Verdict> verdict(of.size());
     each(of.size(), [&](size_t i, Preparer& p, size_t) { site[i] = p.alleles(*of[i]); });
     std::array<std::array<std::array<double, kCopies>, kKinds>, Sampler::kStates> weight{};
     for (const Window* w : of) weight[static_cast<size_t>(w->sort / kCopies / kKinds)][static_cast<size_t>(w->sort / kCopies % kKinds)][static_cast<size_t>(w->sort % kCopies)] = w->weight;
@@ -793,46 +1085,84 @@ inline void Model::learn(const std::vector<Window>& windows) {
             stands_.allele[c][n] = out > 0 ? out : some > 0 ? some : 1;
         }
     shares(site);
-    std::vector<Counts> counts(static_cast<size_t>(threads_));
+    std::vector<Counts> counts;
     first_laws(site, counts);
-    Learner::odds(law, together(counts), stands_, threads_);
-    for (Site& s : site) settle(s);
+    std::vector<Verdict> verdict(of.size());
+    const Counts first = together(counts);
+    // What many places of a tumour show beyond the usual may be errors, which its library then makes more often, or it may be
+    // new, and then new gaps are common: either belief feeds itself. So the laws are learned from both ends, and those under
+    // which all the molecules are likelier hold
+    const Laws begin = law;
+    Laws laws;
+    Spread uneven;
+    double best = kNo;
+    for (const bool all_is_new : {false, true}) {
+        law = begin;
+        spread = Spread();
+        const double log_p = learn_from(all_is_new, first, site, verdict, counts);
+        if (!(log_p > best)) continue;
+        best = log_p;
+        laws = law;
+        uneven = spread;
+    }
+    law = laws;
+    spread = uneven;
+}
 
-    constexpr int kRounds = 7, kFirst = 2;  // in the first ones there are but two alleles
+inline double Model::learn_from(bool all_is_new, const Counts& first, std::vector<Site>& site, std::vector<Verdict>& verdict, std::vector<Counts>& counts) {
+    Learner::odds(law, all_is_new ? first.as_the_normal() : first, stands_, threads_);
+    spread.as_usual();
+    if (all_is_new) law.rate = std::max(law.prior_rate, kUnstableRate);
+    for (Site& s : site) settle(s);
+    double log_p = 0;
+    constexpr int kRounds = 8, kFirst = 2;  // in the first ones there are but two alleles
     for (int round = 0; round <= kRounds; ++round) {
-        const bool more = round >= kFirst, last = round == kRounds;
+        const int first_more = all_is_new ? 1 : kFirst;
+        const bool more = round >= first_more, last = round == kRounds;
         law.tabulate();
+        spread.tabulate(law, threads_);
         for (Counts& c : counts) c = Counts();
         each(site.size(), [&](size_t i, Preparer&, size_t thread) {
             const Case c(*this, site[i], more);
             if (!last) c.teach(counts[thread]);
             verdict[i] = c.verdict;
         });
+        if (last) {
+            log_p = rate_log_prior(law.rate, law.prior_rate) - favour_cost(site);
+            const double start_alike = .1 * law.prior_rate / kShares;
+            for (const auto& a : law.alike)
+                for (double x : a) log_p -= 1e-3 * (x / start_alike - std::log(std::max(1e-30, x / start_alike)) - 1);
+            for (size_t i = 0; i < site.size(); ++i) log_p += site[i].weight * log_sum(as_old(verdict[i]), as_new(verdict[i]));
+        }
         std::vector<Planted> planted;
         if (more) {
             planted = plant(site, verdict, last ? 2000 : 600);
             if (round == kFirst) law.rate = std::max(law.rate, law.prior_rate);
             whose_shares(site, verdict);
             rates(site, verdict, planted, last ? 400 : 100);
-            what_is_alike(site, verdict);
+            if (last) what_is_alike(site, verdict);
             what_is_mistaken(site, verdict);
         }
-        rounds = round + 1;
+        ++rounds;
         if (last) break;
+        const bool as_the_normal = all_is_new && round <= kFirst;
+        differences(site, verdict, planted, more);
+        if (more) what_is_alike(site, verdict);
+        if (more && !as_the_normal) how_uneven(site, verdict, all_is_new);
         const Counts& t = together(counts);
-        Learner::odds(law, t, stands_, threads_);
+        Learner::odds(law, as_the_normal ? t.as_the_normal() : t, stands_, threads_);
         misplaced(t);
         law.no_labels = (Counts::part(t.unlabelled) + .5) / (Counts::part(t.split) + 300);
-        differences(site, verdict, planted, more);
         each(site.size(), [&](size_t i, Preparer&, size_t) { settle(site[i]); });
     }
+    return log_p;
 }
 
 // How far each molecule can be trusted, and first laws: what molecules show against the middle of their library and copy
 inline void Model::first_laws(std::vector<Site>& site, std::vector<Counts>& counts) {
     Table<int64_t> all{{2, kKinds, kCopies, Trust::kCells}, 0}, changed{{2, kKinds, kCopies, Trust::kCells}, 0}, usage{{2, kKinds, kTiers}, 0};
     const auto add = [](int64_t& x, int64_t w) { std::atomic_ref<int64_t>(x).fetch_add(w, std::memory_order_relaxed); };
-    const auto look = [&](const Site& s, const Molecule& m, int a, const Difference& d, auto&& at_repeat, auto&& outside, auto&& change) {
+    const auto look = [&](const Site& s, const Molecule& m, int a, const EditView& d, auto&& at_repeat, auto&& outside, auto&& change) {
         const Text& t = s.allele[static_cast<size_t>(a)];
         const uint8_t* q = &s.window->quality[m.quality];
         std::vector<char> repeat(static_cast<size_t>(t.size()), 0);
@@ -856,8 +1186,9 @@ inline void Model::first_laws(std::vector<Site>& site, std::vector<Counts>& coun
     const auto cell = [](int quality, const Molecule& m) { return static_cast<size_t>(quality * kLooks + m.look); };
     each(site.size(), [&](size_t i, Preparer& p, size_t) {
         const Site& s = site[i];
+        if (s.window->long_gap) return;
         const auto weight = static_cast<int64_t>(s.weight);
-        p.against_the_middle(s, [&](const Molecule& m, int a, const Difference& d) {
+        p.against_the_middle(s, [&](const Molecule& m, int a, const EditView& d) {
             look(s, m, a, d,
                  [&](int k, int kind, int q) {
                      const int copies = s.allele[static_cast<size_t>(a)].repeats[static_cast<size_t>(k)].copies;
@@ -873,11 +1204,14 @@ inline void Model::first_laws(std::vector<Site>& site, std::vector<Counts>& coun
         });
     });
     trust_.learn(all.v.data(), changed.v.data(), stands_, threads_);
+    std::vector<int64_t>().swap(all.v);
+    std::vector<int64_t>().swap(changed.v);
+    counts.resize(static_cast<size_t>(threads_));
     each(site.size(), [&](size_t i, Preparer& p, size_t thread) {
         Site& s = site[i];
         Counts& t = counts[thread];
-        const int64_t weight = Counts::whole(s.weight);
-        p.against_the_middle(s, [&](const Molecule& m, int a, const Difference& d) {
+        const int64_t weight = s.window->long_gap ? 0 : Counts::whole(s.weight);
+        p.against_the_middle(s, [&](const Molecule& m, int a, const EditView& d) {
             const Text& x = s.allele[static_cast<size_t>(a)];
             look(s, m, a, d,
                  [&](int k, int kind, int q) {
@@ -1011,32 +1345,60 @@ inline void Model::whose_shares(const std::vector<Site>& site, const std::vector
         const double told = log_under(v.fresh, origin_.told.data()) + std::log(law.rate), any = log_under(v.fresh, origin_.any.data()) + std::log(law.rate), old = as_old(v), most = std::max({told, any, old});
         one.push_back({site[i].weight, std::exp(told - most), std::exp(any - most), std::exp(old - most)});
     }
-    for (int it = 0; it < 200; ++it) {
-        double by_told = .5, by_any = .5;
-        for (const One& x : one) {
-            const double a = origin_.as_told * x.told, b = (1 - origin_.as_told) * x.any, y = a + b > 0 ? x.weight * convincing((a + b) / (a + b + x.old)) / (a + b) : 0;
-            by_told += y * a / origin_.met_told;
-            by_any += y * b / origin_.met_any;
+    const auto score = [&](double a) {
+        double lp = .5 * std::log(a * (1 - a));
+        for (const One& x : one) lp += x.weight * std::log(std::max(1e-300, x.old + a * x.told + (1 - a) * x.any));
+        return lp;
+    };
+    double best_a = origin_.as_told, best_lp = score(best_a);
+    for (int j = 1; j <= 49; ++j) {
+        const double a = .02 * j;
+        if (const double lp = score(a); lp > best_lp) {
+            best_lp = lp;
+            best_a = a;
         }
-        const double next = by_told / (by_told + by_any), moved = std::fabs(next - origin_.as_told);
-        origin_.as_told = next;
-        if (moved < 1e-6) break;
     }
+    origin_.as_told = best_a;
     mix_shares();
 }
 
 // How often inherited copies differ and by how much, and which kinds of repeats a tumour changes more often than people do
+inline double Model::favour_cost(const std::vector<Site>& site) const {
+    double expected[kKinds][kCopies] = {};
+    for (const Site& s : site) {
+        if (s.lost || s.window->long_gap) continue;
+        const Text& ref = s.allele[0];
+        expected[kPlain][1] += 2 * s.weight * ref.slots() * law.turnover[kPlain][1];
+        for (const Repeat& r : ref.repeats) expected[r.kind][r.copies] += 2 * s.weight * law.turnover[r.kind][r.copies];
+    }
+    double cost = .5 * std::pow(std::log(law.favour[kPlain][1]), 2);
+    for (int c = 0; c < kPlain; ++c) {
+        Learner::Curve u, flat;
+        double sum = 0, w = 0;
+        for (int n = 0; n < kCopies; ++n) {
+            u[static_cast<size_t>(n)] = std::log(law.favour[c][n]);
+            sum += expected[c][n] * u[static_cast<size_t>(n)];
+            w += expected[c][n];
+        }
+        flat.fill(w > 0 ? sum / w : 0.);
+        cost += .5 * flat[0] * flat[0] + Learner::cost(u, flat, Learner::kLikeKind);
+    }
+    return cost;
+}
+
 inline void Model::differences(const std::vector<Site>& site, const std::vector<Verdict>& verdict, const std::vector<Planted>& planted, bool full) {
-    double seen[kKinds][kCopies] = {}, chances[kKinds][kCopies] = {}, alike = 1, unlike = 1, fresh[kKinds] = {}, expected[kKinds] = {};
+    double seen[kKinds][kCopies] = {}, chances[kKinds][kCopies] = {}, alike = 1, unlike = 1, fresh[kKinds][kCopies] = {}, expected[kKinds][kCopies] = {};
     for (size_t i = 0; i < site.size(); ++i) {
         const Site& s = site[i];
         const Verdict& v = verdict[i];
         const Text& ref = s.allele[0];
         if (v.pair[0] || v.pair[1]) (v.pair[0] == v.pair[1] ? alike : unlike) += s.weight;
         for (int a : v.pair) {
-            chances[kPlain][1] += s.weight * ref.slots();
-            for (const Repeat& r : ref.repeats) chances[r.kind][r.copies] += s.weight;
-            const Difference& d = s.between(0, a);
+            if (!s.window->long_gap) {
+                chances[kPlain][1] += s.weight * ref.slots();
+                for (const Repeat& r : ref.repeats) chances[r.kind][r.copies] += s.weight;
+            }
+            const EditView d = s.between(0, a);
             for (int j = 0; j < d.n; ++j) {
                 const Change& x = d.change[static_cast<size_t>(j)];
                 if (!x.size) continue;
@@ -1045,19 +1407,16 @@ inline void Model::differences(const std::vector<Site>& site, const std::vector<
                 law.inherited.see(x.size, r.unit, r.kind, s.weight);
             }
         }
-        if (!full || s.lost) continue;
-        expected[kPlain] += 2 * s.weight * ref.slots() * law.turnover[kPlain][1];
-        for (const Repeat& r : ref.repeats) expected[r.kind] += 2 * s.weight * law.turnover[r.kind][r.copies];
-        if (v.changed < 0) continue;
+        if (!full || s.lost || v.changed < 0) continue;
         const double y = s.weight * convincing(posterior(v));
         if (y < 1e-9) continue;
         const int own = v.own[v.changed];
-        const Difference& d = s.between(own, v.to);
+        const EditView& d = s.between(own, v.to);
         for (int j = 0; j < d.n; ++j) {
             const Change& x = d.change[static_cast<size_t>(j)];
             if (!x.size) continue;
             const Repeat outside, &r = x.repeat < 0 ? outside : s.allele[static_cast<size_t>(own)].repeats[static_cast<size_t>(x.repeat)];
-            fresh[r.kind] += y;
+            fresh[r.kind][x.repeat < 0 ? 1 : r.copies] += y;
             law.fresh.see(x.size, r.unit, r.kind, y);
         }
     }
@@ -1073,30 +1432,66 @@ inline void Model::differences(const std::vector<Site>& site, const std::vector<
         for (int n = 0; n < kCopies; ++n) law.born[c][n] = std::clamp(std::exp(u[static_cast<size_t>(n)]), 1e-7, .75);
     }
     law.born[kPlain][1] = std::clamp((seen[kPlain][1] + .02 * stands_.allele[kPlain][1]) / (chances[kPlain][1] + 200 * stands_.allele[kPlain][1]), 1e-7, .75);
+    law.settle_turnover();
     law.inherited.learn(nullptr);
     if (full) {
-        double shown[kKinds] = {}, tried[kKinds] = {}, a = 1, b = 1;
+        for (const Site& s : site) {
+            if (s.lost || s.window->long_gap) continue;
+            const Text& ref = s.allele[0];
+            expected[kPlain][1] += 2 * s.weight * ref.slots() * law.turnover[kPlain][1];
+            for (const Repeat& r : ref.repeats) expected[r.kind][r.copies] += 2 * s.weight * law.turnover[r.kind][r.copies];
+        }
+        double shown[kKinds][kCopies] = {}, tried[kKinds][kCopies] = {}, of_kind[kKinds][2] = {}, a = 1, b = 1;
         for (const Planted& p : planted) {
             const double y = convincing(1 / (1 + std::exp(std::min(700., p.other - p.fresh - std::log(law.rate)))));
-            shown[p.kind] += y;
-            ++tried[p.kind];
+            const int copies = std::clamp(p.copies, 0, kCopies - 1);
+            shown[p.kind][copies] += y;
+            ++tried[p.kind][copies];
+            of_kind[p.kind][0] += y;
+            ++of_kind[p.kind][1];
             a += y;
             ++b;
         }
-        for (int c = 0; c < kKinds; ++c) {  // the logarithm of the factor is known to be near zero as if one gap had been seen
-            const double e = law.rate * expected[c] * (shown[c] + 5 * a / b) / (tried[c] + 5);
-            double u = std::log(law.favour[c]);
-            for (int it = 0; it < 50; ++it) u += std::clamp((fresh[c] - e * std::exp(u) - u) / (e * std::exp(u) + 1), -1., 1.);
-            law.favour[c] = std::exp(u);
+        // New gaps in each kind, and along the length of its repeats: a tumour that repairs no mismatches changes long repeats
+        // hundreds of times as often and short ones no more than usual; where few are new the curve stays near the kind's mean
+        for (int c = 0; c < kKinds; ++c) {
+            const double mean_shown = (of_kind[c][0] + 5 * a / b) / (of_kind[c][1] + 5);
+            if (c == kPlain) {
+                const double e = law.rate * expected[kPlain][1] * mean_shown;
+                double u = std::log(law.favour[kPlain][1]);
+                for (int it = 0; it < 50; ++it) u += std::clamp((fresh[kPlain][1] - e * std::exp(u) - u) / (e * std::exp(u) + 1), -1., 1.);
+                std::fill(law.favour[kPlain], law.favour[kPlain] + kCopies, std::exp(u));
+                continue;
+            }
+            double due[kCopies] = {}, fresh_sum = 0, due_sum = 0;
+            for (int n = 0; n < kCopies; ++n) {
+                double s = 5 * mean_shown, t = 5;
+                for (int m = std::max(0, n - 6); m <= std::min(kCopies - 1, n + 6); ++m) {
+                    const double near = std::exp(-.125 * (m - n) * (m - n));
+                    s += near * shown[c][m];
+                    t += near * tried[c][m];
+                }
+                due[n] = law.rate * expected[c][n] * (s / t);
+                fresh_sum += fresh[c][n];
+                due_sum += due[n];
+            }
+            double u0 = 0;
+            for (int it = 0; it < 50; ++it) u0 += std::clamp((fresh_sum - due_sum * std::exp(u0) - u0) / (due_sum * std::exp(u0) + 1), -1., 1.);
+            Learner::Curve start;
+            start.fill(u0);
+            const Learner::Curve u = Learner::curve(fresh[c], due, start, Learner::kLikeKind);
+            for (int n = 0; n < kCopies; ++n) law.favour[c][n] = std::clamp(std::exp(u[static_cast<size_t>(n)]), 1e-6, 1e6);
         }
         double all = 0, favoured = 0;  // the rate is that of all kinds together
-        for (int c = 0; c < kKinds; ++c) {
-            all += expected[c];
-            favoured += expected[c] * law.favour[c];
-        }
+        for (int c = 0; c < kKinds; ++c)
+            for (int n = 0; n < kCopies; ++n) {
+                all += expected[c][n];
+                favoured += expected[c][n] * law.favour[c][n];
+            }
         if (favoured > 0) {  // unless nothing can be new anywhere
-            for (double& x : law.favour) x *= all / favoured;
-            law.rate *= favoured / all;
+            for (auto& x : law.favour)
+                for (double& y : x) y *= all / favoured;
+            law.rate = std::clamp(law.rate * (favoured / all), 1e-12, 1e3);
         }
         law.fresh.learn(&law.inherited);
     }
@@ -1116,8 +1511,9 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
     for (size_t i = 0; i < site.size(); ++i) {
         const Site& s = site[i];
         const Verdict& v = verdict[i];
+        if (s.window->long_gap) continue;
         chances += 2 * s.weight * chance_of_new(s);
-        outside += 2 * s.weight * chance_outside(s);
+        outside += 2 * s.weight * s.allele[0].slots() * law.turnover[kPlain][1];
         looked += s.weight * v.hidden_chance;
         if (!v.more) {  // no molecule shows anything more
             Copy x{s.weight, 1, {}};
@@ -1141,7 +1537,7 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         for (int k = 0; k < kShares; ++k) law.hidden[k] = std::clamp((sum[k] + 1. / kShares) / looked, 1e-9, .1);
     }
     double long_ones = 0;
-    for (int n = kLeastIntron; n < 3000; ++n) long_ones += std::exp(law.fresh.log_any_size(-n));
+    for (int n = kLeastIntron; n < 3000; ++n) long_ones += std::exp(law.inherited.log_any_size(-n));
     law.spliced = outside > 0 ? hints_.spliced / (outside * long_ones) : 0;
     struct One {
         double weight, other, fresh, sister;
@@ -1157,17 +1553,18 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         double sum = 0, shown = 1;
         for (const One& x : one) sum += x.weight * convincing(law.rate * x.fresh / (x.other + law.rate * (x.sister + x.fresh)));
         for (const Planted& p : planted) shown += convincing(1 / (1 + std::exp(std::min(700., p.other - p.fresh - std::log(law.rate)))));
-        const double k0 = law.prior_rate, next = k0 * (sum + 3) / (k0 * chances * shown / (static_cast<double>(planted.size()) + 1) + 3), before = law.rate;  // three gaps are known beforehand
-        law.rate = std::clamp(std::sqrt(law.rate * next), 1e-12, 10.);
+        const double exposure = chances * shown / (static_cast<double>(planted.size()) + 1), before = law.rate;
+        const double next = rate_map(sum, exposure, law.prior_rate);
+        law.rate = std::clamp(std::sqrt(law.rate * next), 1e-12, 1e3);
         if (std::fabs(std::log(law.rate / before)) < 1e-4) break;
     }
 }
 
 inline std::vector<Model::Planted> Model::plant(const std::vector<Site>& site, const std::vector<Verdict>& verdict, int n) const {
     std::vector<double> up_to(site.size() + 1, 0);
-    for (size_t i = 0; i < site.size(); ++i) up_to[i + 1] = up_to[i] + site[i].weight * chance_of_new(site[i]);
+    for (size_t i = 0; i < site.size(); ++i) up_to[i + 1] = up_to[i] + (site[i].window->long_gap ? 0 : site[i].weight * chance_of_new(site[i]));
     if (!(up_to.back() > 0)) return {};
-    std::vector<Planted> out(static_cast<size_t>(n), {kNo, 0, kPlain});
+    std::vector<Planted> out(static_cast<size_t>(n), {kNo, 0, kPlain, 1});
     NOISE_OMP(omp parallel num_threads(threads_)) {
         Preparer preparer;
         NOISE_OMP(omp for schedule(dynamic, 4))
@@ -1224,14 +1621,14 @@ inline std::vector<Model::Planted> Model::plant(const std::vector<Site>& site, c
                         double chance = m.copy == copy ? 1 : m.copy ? 0 : kept;
                         if (!m.copy && own != other) {
                             const auto gap = [&](int a) {
-                                const Difference& d = s.from(a, s.left_of[m.text]);
+                                const EditView& d = s.from(a, s.left_of[m.text]);
                                 return d.n < 0 ? 250 : static_cast<int>(d.events);
                             };
                             chance = gap(own) < gap(other) ? 1 : gap(own) > gap(other) ? 0 : kept;
                         }
                         if (dice() < chance * kShare[f]) {
                             int here = r.from;
-                            const Difference& d = s.from(0, s.left_of[m.text]);
+                            const EditView& d = s.from(0, s.left_of[m.text]);
                             for (int j = 0; j < d.n; ++j)
                                 if (d.change[static_cast<size_t>(j)].at < r.from) here += d.change[static_cast<size_t>(j)].size;
                             const auto v = static_cast<size_t>(std::clamp(here, 0, static_cast<int>(t.size())));
@@ -1263,7 +1660,7 @@ inline std::vector<Model::Planted> Model::plant(const std::vector<Site>& site, c
             there.normal_share = s.normal_share;
             there.lost = s.lost;
             const Verdict v = judge(there);
-            out[static_cast<size_t>(k)] = {v.changed < 0 ? kNo : as_new(v) - std::log(law.rate), as_old(v), r.kind};
+            out[static_cast<size_t>(k)] = {v.changed < 0 ? kNo : as_new(v) - std::log(law.rate), as_old(v), r.kind, r.kind == kPlain ? 1 : static_cast<int>(r.copies)};
         }
     }
     return out;
@@ -1315,11 +1712,213 @@ inline void Model::what_is_mistaken(const std::vector<Site>& site, const std::ve
     }
 }
 
+// How close single places stay to what is usual: told by those at which both copies of the person carry the same allele. Those
+// where no molecule shows a change are taken together, repeats by kind and length, and all bases outside of them
+inline void Model::how_uneven(const std::vector<Site>& site, const std::vector<Verdict>& verdict, bool same_library) {
+    constexpr size_t kMostSeen = 3000;  // a sample of so many tells it well enough
+    struct One {
+        uint64_t order;
+        size_t site, cell;
+        uint32_t seq;
+        Spread::Seen seen;
+    };
+    struct Places {  // of one kind and length: how many there are, their molecules, and the squares of their weights
+        int64_t n = 0, molecules[2] = {0, 0}, squares = 0, chance[2] = {0, 0};
+        void add(double w, const double* m, int places, const std::array<double, 2>& c) {
+            n += Counts::whole(w * places);
+            squares += Counts::whole(w * w * places);
+            for (int l = 0; l < 2; ++l) molecules[l] += Counts::whole(w * places * m[l]);
+            for (int k = 0; k < 2; ++k) chance[k] += Counts::whole(w * places * c[static_cast<size_t>(k)]);
+        }
+    };
+    using Silent = std::vector<Places>;
+    const auto cell_of = [](int kind, int copies, int step) { return static_cast<size_t>((kind * kCopies + copies) * kSteps + step); };
+    const size_t outside = cell_of(kPlain, 0, 0);  // from here on: by the kind of windows, which are not read alike
+    // how likely such a change is a new one of either copy, and an inherited one of these or of those of another place
+    const auto chance = [&](const Text& t, const Change& c, int copies) {
+        const double fresh = log_change(t, c, law.fresh, [&](int kind, int n) { return law.fresh_rate(kind, n); }, copies);
+        return std::array<double, 2>{2 * law.rate * std::exp(fresh), 4 * std::exp(log_change(t, c, law.inherited, [&](int kind, int n) { return law.born[kind][n]; }, copies))};
+    };
+    // and how likely the tumour's molecules are if it is new: then only those of one copy show it, in as many cells as new
+    // changes are elsewhere. An error does not care for the copy: this tells the two apart where molecules can be told apart
+    struct ByCopy {
+        double n[3] = {0, 0, 0}, shown[3] = {0, 0, 0};  // molecules of either copy, of either one of them, of the other
+    };
+    const auto if_new = [&](double first, double usual, const ByCopy& m) {
+        Spread::LogSum sum;
+        for (const bool labels_tell : {true, false}) {
+            if (labels_tell ? m.n[1] + m.n[2] <= 0 : m.n[1] + m.n[2] > 0 && law.no_labels <= 0) continue;
+            const double of_labels = m.n[1] + m.n[2] <= 0 ? 0 : std::log(labels_tell ? 1 - law.no_labels : law.no_labels);
+            for (int copy = 1; copy < 3; ++copy) {
+                const double kept = std::clamp(copy == 1 ? first : 1 - first, .002, .998), wrong = law.wrong_label[2];
+                double from_it[3] = {kept, kept, kept};  // the molecules with each label
+                if (labels_tell)
+                    for (int l = 1; l < 3; ++l) {
+                        const double a = (l == copy ? 1 - wrong : wrong) * kept;
+                        from_it[l] = a / (a + (l == copy ? wrong : 1 - wrong) * (1 - kept));
+                    }
+                for (int k = 0; k < kShares; ++k) {
+                    double log_p = of_labels + std::log(.5 * present(kept) * law.share[k]);
+                    for (int l = 0; l < 3; ++l) {
+                        const double p = std::min(.98, from_it[l] * kShare[k] + usual);
+                        log_p += m.shown[l] * std::log(p) + (m.n[l] - m.shown[l]) * std::log1p(-p);
+                    }
+                    sum.add(log_p);
+                }
+            }
+        }
+        return sum.log();
+    };
+    std::vector<std::vector<One>> seen_by(static_cast<size_t>(threads_));
+    std::vector<Silent> silent_by(static_cast<size_t>(threads_), Silent(outside + static_cast<size_t>(kKinds * kCopies)));
+    each(site.size(), [&](size_t i, Preparer&, size_t thread) {
+        const Site& s = site[i];
+        const Verdict& v = verdict[i];
+        const double w = s.weight * (1 - posterior(v));  // what comes from a new allele, its own errors included, is no measure of the usual one
+        if (s.window->long_gap || w <= 0 || v.pair[0] != v.pair[1] || !s.with_bases.empty()) return;
+        const Text& t = s.allele[static_cast<size_t>(v.pair[0])];
+        const Shares& of = s.labelled.n ? s.labelled : s.unlabelled;
+        const double first = of.at[of.n > 1 && of.log_weight[1] > of.log_weight[0]];
+        double n[2] = {0, 0};
+        ByCopy tumour;
+        const auto each_group = [&](auto&& f) {
+            for (size_t g = 0; g < s.group.size(); ++g) {
+                const Group& x = s.group[g];
+                const EditView d = s.from(v.pair[0], x.text);
+                if (d.n < 0 || x.inside || junk_of(s, v.pair[0], x, d) > .5f * likelihood(s, v.pair[0], g)) continue;
+                f(x, d, g);
+            }
+        };
+        each_group([&](const Group& x, const EditView&, size_t) {
+            n[x.library] += static_cast<double>(x.n);
+            if (!x.library) tumour.n[x.copy] += static_cast<double>(x.n);
+        });
+        using Shown = std::array<int, 4>;  // molecules of the tumour of either copy, of one and of the other, and of the normal
+        uint32_t seq = 0;
+        const auto see = [&](size_t cell, const Change& c, int copies, const double* usual, const Shown& shown) {
+            One x{(static_cast<uint64_t>(s.window->from) * kSteps + static_cast<uint64_t>(c.size + 4096)) * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(c.at), i, cell, seq++, {}};
+            x.order = (x.order ^ x.order >> 29) * 0xBF58476D1CE4E5B9ULL;
+            for (int l = 0; l < 2; ++l) {
+                x.seen.usual[l] = usual[l];
+                x.seen.n[l] = n[l];
+            }
+            x.seen.shown[0] = shown[0] + shown[1] + shown[2];
+            x.seen.shown[1] = shown[3];
+            x.seen.weight = w;
+            x.seen.chance = chance(t, c, copies);
+            for (size_t l = 0; l < 3; ++l) tumour.shown[l] = shown[l];
+            x.seen.if_new = if_new(first, usual[0], tumour);
+            seen_by[thread].push_back(x);
+        };
+        for (size_t r = 0; r < t.repeats.size(); ++r) {
+            const Repeat& repeat = t.repeats[r];
+            double due[kSteps][2] = {};
+            std::array<Shown, kSteps> shown{};
+            each_group([&](const Group& x, const EditView& d, size_t) {
+                for (int j = 0; j < d.n; ++j)
+                    if (const Change& c = d.change[static_cast<size_t>(j)]; c.repeat == static_cast<int>(r) && c.size) shown[static_cast<size_t>(step_of(c.size, repeat.unit))][x.library ? 3 : x.copy] += static_cast<int>(x.n);
+            });
+            const Shown none{};
+            const bool any = std::any_of(shown.begin(), shown.end(), [&](const Shown& k) { return k != none; });
+            if (any)
+                each_group([&](const Group& x, const EditView&, size_t g) {
+                    const int tier = s.trust(g, v.pair[0])[r];
+                    const float* odds = law.odds(x.library, repeat.context[x.reverse], repeat.copies, tier);
+                    const double p = static_cast<double>(x.n) * std::exp(-static_cast<double>(*law.log_all(x.library, repeat.context[x.reverse], repeat.copies, tier)));
+                    for (int k = 0; k < kSteps; ++k) due[k][x.library] += p * static_cast<double>(odds[k]);
+                });
+            for (int k = 0; k < kSteps; ++k) {
+                if (k == kSame) continue;
+                const size_t cell = cell_of(repeat.kind, repeat.copies, k);
+                const Change c{static_cast<int16_t>(r), 0, static_cast<int16_t>((k - kSame) * repeat.unit), static_cast<int16_t>(repeat.from)};
+                if (shown[static_cast<size_t>(k)] == none) {
+                    silent_by[thread][cell].add(w, n, 1, chance(t, c, repeat.copies));
+                    continue;
+                }
+                double usual[2];
+                for (int l = 0; l < 2; ++l) usual[l] = n[l] > 0 ? due[k][l] / n[l] : law.usual(l, repeat.kind, repeat.copies)[k];
+                see(cell, c, repeat.copies, usual, shown[static_cast<size_t>(k)]);
+            }
+        }
+        std::map<std::tuple<int, int, std::string>, std::pair<Change, Shown>> others;  // place, size, bases
+        each_group([&](const Group& x, const EditView& d, size_t) {
+            for (int j = 0; j < d.n; ++j) {
+                const Change& c = d.change[static_cast<size_t>(j)];
+                if (c.repeat >= 0 || !c.size) continue;
+                auto& y = others[{c.at, c.size, c.size > 0 ? s.text[x.text].substr(static_cast<size_t>(c.shown), static_cast<size_t>(c.size)) : std::string()}];
+                y.first = c;
+                y.second[x.library ? 3 : x.copy] += static_cast<int>(x.n);
+            }
+        });
+        const size_t cell = outside + static_cast<size_t>(s.window->sort % (kKinds * kCopies));
+        silent_by[thread][cell].add(w, n, t.slots(), {2 * law.rate * law.fresh_rate(kPlain, 1), 4 * law.born[kPlain][1]});
+        for (const auto& [what, y] : others) {
+            double usual[2];
+            for (int l = 0; l < 2; ++l) usual[l] = static_cast<double>(size_within(y.first.size, 1)) * law.usual(l, static_cast<int>(kPlain), 1)[step_of(y.first.size, 1)];
+            see(cell, y.first, 1, usual, y.second);
+        }
+    });
+    std::vector<One> seen;
+    for (const auto& x : seen_by) seen.insert(seen.end(), x.begin(), x.end());
+    std::sort(seen.begin(), seen.end(), [](const One& a, const One& b) { return std::tie(a.order, a.site, a.cell, a.seq) < std::tie(b.order, b.site, b.cell, b.seq); });
+    // The weight of a place is what it tells, not how many it stands for: of one kind and length all count alike
+    std::vector<Places> silent(silent_by[0].size());
+    std::vector<double> sum(silent.size()), squares(silent.size());
+    for (size_t k = 0; k < silent.size(); ++k) {
+        for (const Silent& x : silent_by) {
+            silent[k].n += x[k].n;
+            silent[k].squares += x[k].squares;
+            for (int l = 0; l < 2; ++l) {
+                silent[k].molecules[l] += x[k].molecules[l];
+                silent[k].chance[l] += x[k].chance[l];
+            }
+        }
+        sum[k] = Counts::part(silent[k].n);
+        squares[k] = Counts::part(silent[k].squares);
+    }
+    for (const One& x : seen) {
+        if (x.cell >= outside) continue;  // where one change is seen no other one is
+        sum[x.cell] += x.seen.weight;
+        squares[x.cell] += x.seen.weight * x.seen.weight;
+    }
+    const auto class_of = [&](size_t cell) { return static_cast<size_t>(Spread::class_of(cell < outside ? static_cast<int>(cell) / kSteps / kCopies : static_cast<int>(kPlain))); };
+    std::vector<Spread::Seen> told[Spread::kClasses];
+    for (size_t k = 0; k < silent.size(); ++k) {
+        const Places& p = silent[k];
+        if (p.n <= 0) continue;
+        const bool repeat = k < outside;
+        const int kind = repeat ? static_cast<int>(k) / kSteps / kCopies : static_cast<int>(kPlain), copies = repeat ? static_cast<int>(k) / kSteps % kCopies : 1, step = static_cast<int>(k) % kSteps;
+        Spread::Seen x{};
+        for (int l = 0; l < 2; ++l) {
+            const double* usual = law.usual(l, kind, copies);
+            x.usual[l] = repeat ? usual[step] : std::accumulate(usual, usual + kSteps, 0.) - usual[kSame];
+            x.n[l] = std::round(static_cast<double>(p.molecules[l]) / static_cast<double>(p.n));
+            x.chance[static_cast<size_t>(l)] = static_cast<double>(p.chance[l]) / static_cast<double>(p.n);
+        }
+        ByCopy none;
+        none.n[0] = x.n[0];
+        x.if_new = if_new(.5, x.usual[0], none);
+        x.weight = Counts::part(p.n) * sum[k] / squares[k];
+        told[class_of(k)].push_back(x);
+    }
+    double all[Spread::kClasses] = {}, passed[Spread::kClasses] = {};
+    for (One& x : seen) all[class_of(x.cell)] += x.seen.weight *= sum[x.cell] / squares[x.cell];
+    for (const One& x : seen) {  // a sample, the likelier the greater the weight
+        const size_t c = class_of(x.cell);
+        const double each = all[c] / kMostSeen, times = std::floor((passed[c] + x.seen.weight) / each) - std::floor(passed[c] / each);
+        passed[c] += x.seen.weight;
+        if (times < 1) continue;
+        told[c].push_back(x.seen);
+        told[c].back().weight = times * each;
+    }
+    spread.learn(told, threads_, same_library);
+}
+
 // Where nothing is new, molecules of one copy could as well have come from the other library: how often is the pattern of a
 // new allele found at one share in both, whatever causes it? Learned share by share, for repeats and for what lies outside
 // of them, from what is as common in both
 inline void Model::what_is_alike(const std::vector<Site>& site, const std::vector<Verdict>& verdict) {
-    constexpr size_t kCauses = 3;
+    constexpr size_t kCauses = 2;
     double chances[kCauses] = {};
     struct One {
         double weight, other, by[kCauses][kShares];
@@ -1328,8 +1927,8 @@ inline void Model::what_is_alike(const std::vector<Site>& site, const std::vecto
     for (size_t i = 0; i < site.size(); ++i) {
         const Site& s = site[i];
         const Verdict& v = verdict[i];
-        const double outside = chance_outside(s), chance[kCauses] = {chance_of_new(s) - outside, outside, s.lost ? 0 : chance_of_slip(s)};
-        for (size_t c = 0; c < kCauses; ++c) chances[c] += 2 * s.weight * chance[c];
+        const double outside = chance_outside(s), chance[kCauses] = {chance_of_new(s) - outside, outside};
+        for (size_t c = 0; c < kCauses; ++c) chances[c] += s.window->long_gap ? 0 : 2 * s.weight * chance[c];
         One x{s.weight, 1, {}};
         if (!v.more) {  // no molecule shows anything more
             for (int copy = 1; copy < 3; ++copy)
@@ -1338,14 +1937,14 @@ inline void Model::what_is_alike(const std::vector<Site>& site, const std::vecto
                     for (size_t c = 0; c < kCauses; ++c) x.by[c][k] += chance[c] * silent;
                 }
         } else {
-            const double other = log_sum(log_sum(v.inherited, log_sum(log_sum(as_hidden(v), as_spliced(v)), as_mistake(v))), log_sum(as_new(v), as_sister(v))), most = std::max({other, v.alike[0].peak, v.alike[1].peak, v.alike[2].peak});
+            const double other = log_sum(log_sum(v.inherited, log_sum(log_sum(as_hidden(v), as_spliced(v)), as_mistake(v))), log_sum(as_new(v), as_sister(v))), most = std::max({other, v.alike[0].peak, v.alike[1].peak});
             x.other = std::exp(other - most);
             for (size_t c = 0; c < kCauses; ++c)
                 for (size_t k = 0; k < kShares; ++k) x.by[c][k] = v.alike[c].at[k] * std::exp(v.alike[c].peak - most);
         }
         one.push_back(x);
     }
-    const double start[kCauses] = {.1 * law.rate / kShares, .1 * law.rate / kShares, .01 / kShares};
+    const double start[kCauses] = {.1 * law.rate / kShares, .1 * law.rate / kShares};
     for (int it = 0; it < 1000; ++it) {
         double sum[kCauses][kShares] = {}, total = 0, moved = 0;
         for (const One& x : one) {
