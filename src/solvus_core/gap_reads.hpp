@@ -32,7 +32,8 @@ constexpr int64_t kTile = 200000, kMargin = 1000;  // positions looked at in one
 constexpr int kAnchor = 5;                         // aligned bases that a molecule needs on either side of a window
 constexpr int kFar = 10;                           // the same beside a long deletion, and of what was cut off beside a gap
 constexpr int kLongestPlace = 600;                 // bases of a repeat that is told as one place
-constexpr int kLongestGap = 900;                   // bases of a gap in unique sequence: what is longer does not fit a tile with its margins
+constexpr int kLongestGap = 2500;                  // bases of a gap in unique sequence: what is longer does not fit a tile with its margins
+constexpr int kClipGap = 900;                      // bases searched from an unsplit soft clip; longer gaps carry CIGAR or SA:Z: split alignments
 constexpr int kBeside = 10;                        // gaps and changed bases so near to a window belong to it
 constexpr int kLeastMapping = 5;                   // mapping quality of the reads that are looked at
 constexpr int kLooks = 8 * 4 * 5;  // differences from the reference nearby, bases to the end of the alignment, sureness of the mapping
@@ -342,6 +343,13 @@ class Tile {
     double change_ = 1e-7;  // chance that a molecule's copy changes over, for every base
     int blocks_ = 0;
     std::vector<Vote> vote_;
+    struct SplitJump {
+        int library = 0;
+        size_t read = 0;
+        bool behind = false, outside = false;
+        Joint joint;
+    };
+    std::vector<SplitJump> sa_jump_[2];
     std::vector<Seen> seen_;
     std::vector<Joint> joint_;
     std::vector<Place> place_;
@@ -502,13 +510,92 @@ class Tile {
                 const size_t len = static_cast<size_t>(q.length);
                 if (packed.size() < len) packed.resize(len);
                 const size_t bytes = pack(packed.data(), to, ref_.code.data() + q.from, q.length);
-                if (bytes < len) {
+                if (bytes < len && len <= Blocks::kSize) {
                     q.flag |= kEncoded;
                     std::memcpy(to, packed.data(), bytes);
                     L.used -= len - bytes;
                 }
             }
+            const size_t r_idx = L.read.size();
             L.read.push_back(q);
+            const uint32_t *cg0 = bam_get_cigar(b);
+            const int op_first = b->core.n_cigar ? static_cast<int>(bam_cigar_op(cg0[0])) : 0,
+                      op_last = b->core.n_cigar ? static_cast<int>(bam_cigar_op(cg0[b->core.n_cigar - 1])) : 0;
+            const bool clipped = op_first == BAM_CSOFT_CLIP || op_first == BAM_CHARD_CLIP || op_last == BAM_CSOFT_CLIP || op_last == BAM_CHARD_CLIP;
+            if (clipped) if (const uint8_t* sa_aux = bam_aux_get(b, "SA"); sa_aux && (*sa_aux == 'Z' || *sa_aux == 'H')) {
+                int q1_s = 0, q1_c = 0, h_lead = 0;
+                for (const uint32_t *c = bam_get_cigar(b), *end = c + b->core.n_cigar; c != end; ++c) {
+                    const int op = static_cast<int>(bam_cigar_op(*c)), n = static_cast<int>(bam_cigar_oplen(*c));
+                    if (q1_c == 0 && (op == BAM_CSOFT_CLIP || op == BAM_CHARD_CLIP)) {
+                        q1_s += n;
+                        if (op == BAM_CHARD_CLIP) h_lead += n;
+                    } else if (aligned(op) || op == BAM_CINS) q1_c += n;
+                }
+                const int q1_e = q1_s + q1_c, r1_s = static_cast<int>(b->core.pos - ref_.start), r1_e = static_cast<int>(bam_endpos(b) - ref_.start);
+                const char want_strand = (flag & BAM_FREVERSE) ? '-' : '+';
+                std::string_view sv(bam_aux2Z(sa_aux));
+                while (!sv.empty()) {
+                    const size_t semi = sv.find(';');
+                    std::string_view rec = sv.substr(0, semi);
+                    sv = semi == std::string_view::npos ? std::string_view{} : sv.substr(semi + 1);
+                    if (rec.empty()) continue;
+                    std::string_view fld[6];
+                    size_t nf = 0;
+                    for (; nf < 6 && !rec.empty(); ++nf) {
+                        const size_t cm = rec.find(',');
+                        fld[nf] = rec.substr(0, cm);
+                        rec = cm == std::string_view::npos ? std::string_view{} : rec.substr(cm + 1);
+                    }
+                    if (nf < 5 || fld[0] != chrom_ || fld[2].empty() || fld[2][0] != want_strand) continue;
+                    int64_t pos1 = 0, mq2 = 0;
+                    for (char ch : fld[1]) if (ch >= '0' && ch <= '9' && pos1 <= 10000000000LL) pos1 = pos1 * 10 + (ch - '0');
+                    for (char ch : fld[4]) if (ch >= '0' && ch <= '9' && mq2 <= 1000) mq2 = mq2 * 10 + (ch - '0');
+                    if (pos1 <= 0 || mq2 < kLeastMapping) continue;
+                    int64_t q2_s64 = 0, q2_c64 = 0, r2_c64 = 0, num = 0;
+                    for (char ch : fld[3]) {
+                        if (ch >= '0' && ch <= '9') {
+                            if (num <= 100000000LL) num = num * 10 + (ch - '0');
+                        } else {
+                            if (q2_c64 == 0 && (ch == 'S' || ch == 'H')) q2_s64 += num;
+                            else if (ch == 'M' || ch == '=' || ch == 'X' || ch == 'I') q2_c64 += num;
+                            if (ch == 'M' || ch == '=' || ch == 'X' || ch == 'D' || ch == 'N') r2_c64 += num;
+                            num = 0;
+                        }
+                    }
+                    const int64_t r2_s64 = (pos1 - 1) - ref_.start, r2_e64 = r2_s64 + r2_c64;
+                    if (r2_s64 < -width_ || r2_e64 > 2 * static_cast<int64_t>(width_) || q2_s64 > static_cast<int64_t>(b->core.l_qseq) + h_lead + 100000 || q2_s64 + q2_c64 > static_cast<int64_t>(b->core.l_qseq) + h_lead + 100000) continue;
+                    const int q2_s = static_cast<int>(q2_s64), q2_c = static_cast<int>(q2_c64), q2_e = q2_s + q2_c;
+                    const int r2_s = static_cast<int>(r2_s64), r2_e = static_cast<int>(r2_e64);
+                    if (q1_c < 30 || q2_c < 30 || q1_s == q2_s) continue;
+                    const bool first_left = q1_s < q2_s;
+                    int qa_s = first_left ? q1_s : q2_s, qa_e = first_left ? q1_e : q2_e, ra_s = first_left ? r1_s : r2_s, ra_e = first_left ? r1_e : r2_e;
+                    int qb_s = first_left ? q2_s : q1_s, qb_e = first_left ? q2_e : q1_e, rb_s = first_left ? r2_s : r1_s, rb_e = first_left ? r2_e : r1_e;
+                    int dq = qb_s - qa_e;
+                    if (dq < -250 || dq > kLongestGap) continue;
+                    if (dq < 0) {
+                        const int ov = -dq;
+                        if (ov >= qa_e - qa_s || ov >= qb_e - qb_s) continue;
+                        ra_e -= ov;
+                        qa_e -= ov;
+                        dq = 0;
+                    }
+                    const int dr = rb_s - ra_e, gone = std::max(0, dr), twice = std::max(0, -dr);
+                    if ((gone <= 50 && twice + dq <= 50) || gone > kLongestGap || twice + dq > kLongestGap) continue;
+                    const int64_t seq_start = static_cast<int64_t>(qa_e) - static_cast<int64_t>(h_lead);
+                    if (ra_e - twice <= 0 || ra_e + gone >= width_ || seq_start < 0 || seq_start + dq > b->core.l_qseq) continue;
+                    std::string ins;
+                    ins.reserve(static_cast<size_t>(dq + twice));
+                    for (int k = 0; k < dq; ++k) {
+                        const int8_t code_b = noise::kNibble[bam_seqi(s, seq_start + k)];
+                        ins += "ACGTN"[code_b < 0 ? 4 : code_b];
+                    }
+                    if (twice > 0) ins.append(ref_.text, static_cast<size_t>(ra_e - twice), static_cast<size_t>(twice));
+                    const Joint jx = joint_of(ra_e, gone, std::move(ins));
+                    if (!is_long(jx.longest(), jx.from, jx.to)) continue;
+                    const bool outside = gone > 0 || ra_s + kFar <= jx.from || rb_e >= jx.to + kFar;
+                    sa_jump_[l].push_back({l, r_idx, first_left, outside, jx});
+                }
+            }
         }
         if (r < -1) throw std::runtime_error("cannot read alignments of " + chrom_);
         std::partial_sum(L.unplaced.begin(), L.unplaced.end(), L.unplaced.begin());
@@ -588,10 +675,14 @@ class Tile {
     // what goes before on the right are joined where they overlap. A read that is alone where it was cut off has a gap that
     // others have shown if that explains what follows there
     void lay_out_again() {
+        for (int l = 0; l < 2; ++l)
+            std::sort(sa_jump_[l].begin(), sa_jump_[l].end(), [](const SplitJump& a, const SplitJump& b) { return std::tie(a.read, a.behind) < std::tie(b.read, b.behind); });
         std::vector<Cut> cut;
         for (int l = 0; l < 2; ++l)
             for (size_t i = 0; i < lib_[l].read.size(); ++i)
                 for (int behind = 0; behind < 2; ++behind) {
+                    const auto [jb, je] = std::equal_range(sa_jump_[l].begin(), sa_jump_[l].end(), SplitJump{l, i, behind != 0, false, {}}, [](const SplitJump& a, const SplitJump& b) { return std::tie(a.read, a.behind) < std::tie(b.read, b.behind); });
+                    if (jb != je) continue;
                     const Read& r = lib_[l].read[i];
                     if (const int all = cut_off(lib_[l], r, behind); all >= kFar) cut.push_back({behind ? r.to : r.from, behind, l, i, r.shown + (behind ? r.length - all : all - 1), all});
                 }
@@ -643,7 +734,8 @@ class Tile {
             const int n = std::min(c->all, 2 * kLongestGap);
             auto a = std::find_if(alike.begin(), alike.end(), [&](const Alike& x) {
                 int64_t yes = 0, all = 0;
-                for (int d = 0; d < n; ++d) {
+                const int check_n = std::min(n, 48);
+                for (int d = 0; d < check_n; ++d) {
                     const int b = base_of(c->near[way * d]), q = quality_of(c->near[way * d]) + 1;
                     if (b > 3) continue;
                     const auto& w = x.weight[static_cast<size_t>(d)];
@@ -667,7 +759,7 @@ class Tile {
             End e{first->at, first->behind, {}, std::move(a.of)};
             for (const auto& w : a.weight) {
                 const auto most = std::max_element(w.begin(), w.end());
-                const double wrong = std::clamp(std::pow(10., -.1 * (2 * *most - std::accumulate(w.begin(), w.end(), 0))), 1e-3, .7);
+                const double wrong = std::clamp(std::pow(10., -.1 * (2 * *most - std::accumulate(w.begin(), w.end(), 0))), 1e-3, .75);
                 e.says.push_back({static_cast<int>(most - w.begin()), {static_cast<float>(std::log(4 * wrong / 3)), static_cast<float>(std::log(4 * (1 - wrong)))}});
             }
             out.push_back(std::move(e));
@@ -681,12 +773,13 @@ class Tile {
         const float kThousand = static_cast<float>(std::log(1000.));
         const int p = e.at;
         clips::Best found_fit;
-        clips::Range(static_cast<int>(e.says.size()), kLongestGap, kFar)
+        clips::Range(static_cast<int>(e.says.size()), kClipGap, kFar)
             .visit(e.says, ref_.code.data(), width_, p, e.behind, found_fit);
         const auto& best = found_fit.best;
         const auto& second = found_fit.second;
         if (!best.diagonal || best.gain < kThousand + std::max(0.f, second.gain)) return false;
         const int moved = best.own + best.diagonal, gone = std::max(0, moved), twice = std::max(0, -moved);
+        if (p < (e.behind ? twice : gone) || p + (e.behind ? gone : twice) > width_) return false;
         std::string own, in;
         for (int d = 0; d < best.own; ++d) own += "ACGT"[e.says[static_cast<size_t>(d)].base];
         if (e.behind) {
@@ -711,11 +804,12 @@ class Tile {
     // what was cut off, laid out behind so many bases that are gone and behind its own first ones, which came in; the rest of
     // it, from `end` on, stays cut off
     void lay_out(Cut& c, int gone, int added, int end) {
-        const int fits = std::min(c.all, end) - added, rest = c.all - added - fits;
-        if (fits < kFar || fits > gone + added + kFar) return;  // with so many bases behind it the aligner would have found the gap itself, if there were one
-        c.told = true;
         Library& L = lib_[c.library];
         Read& r = L.read[c.read];
+        const int avail = c.behind ? width_ - r.to : r.from;
+        const int fits = std::min(std::min(c.all, end) - added, avail - gone), rest = c.all - added - fits;
+        if (fits < kFar || fits > gone + added + kFar || gone + fits > avail) return;  // stay inside the tile and require a real flank
+        c.told = true;
         std::vector<uint32_t> ops(L.cigar.begin() + r.cigar, L.cigar.begin() + r.cigar + r.n_cigar);
         if (c.behind) std::reverse(ops.begin(), ops.end());
         ops.erase(ops.begin());
@@ -746,12 +840,22 @@ class Tile {
             const int g = c.behind ? c.at + d : c.at - 1 - d;
             return g >= 0 && g < width_ ? code(g) : -1;
         };
-        for (int d = 0; d < std::min(c.all, 2 * kLongestGap); ++d) {
+        static const auto kTable = [] {
+            std::array<std::pair<double, double>, 32> t{};
+            for (size_t q = 0; q < 32; ++q) {
+                const double e = std::clamp(std::pow(10., -.2 * static_cast<double>(q)), 1e-3, .75);
+                t[q] = {std::log(4 * (1 - e)), std::log(4 * e / 3)};
+            }
+            return t;
+        }();
+        const int limit = std::min(c.all, 2 * std::max(kClipGap, x.longest()));
+        for (int d = 0; d < limit; ++d) {
             const uint8_t y = c.near[c.behind ? d : -d];
             const int b = base_of(y), a = with(d), o = without(d);
+            if (a < 0) break;
             if (b > 3) continue;
-            const double e = std::clamp(std::pow(10., -.1 * quality_of(y)), 1e-3, .7), right = std::log(4 * (1 - e)), wrong = std::log(4 * e / 3);
-            if (a >= 0 && a < 4) f.with += a == b ? right : wrong;
+            const auto [right, wrong] = kTable[static_cast<size_t>(y >> 3)];
+            if (a < 4) f.with += a == b ? right : wrong;
             if (o >= 0) f.without += o == b ? right : wrong;
         }
         return f;
@@ -777,7 +881,7 @@ class Tile {
                 second = std::max(second, sum);
             }
         }
-        if (!overlap || best - std::log(static_cast<float>(std::min(n, m))) < std::log(1000.f) + second) return;
+        if (!overlap || best - std::log(static_cast<float>(std::min(n, m))) < std::log(1000.f) + second || std::min(a.at, b.at) < 0 || std::max(a.at, b.at) > width_) return;
         std::string in = a.at > b.at ? ref_.text.substr(static_cast<size_t>(b.at), static_cast<size_t>(a.at - b.at)) : "";
         for (const Base& x : a.says) in += "ACGT"[x.base];
         for (int k = m - 1 - overlap; k >= 0; --k) in += "ACGT"[b.says[static_cast<size_t>(k)].base];
@@ -823,6 +927,7 @@ class Tile {
             r.odd = static_cast<uint32_t>(L.odd.size());
             walk(L, r, [&](int op, int p, int q, int n) {
                 if (aligned(op)) {
+                    if (p < 0 || p + n > width_) return;
                     // most bases are the reference's and seen well: they are counted together, the others taken out one by one
                     ++cover[static_cast<size_t>(p)];
                     --cover[static_cast<size_t>(p + n)];
@@ -1163,6 +1268,7 @@ class Tile {
                         add_joint(joint_of(p, gone ? n : 0, gone ? "" : letters(r, q, n)), l, 1);
                 });
         }
+        for (int l = 0; l < 2; ++l) for (const SplitJump& sj : sa_jump_[l]) add_joint(sj.joint, sj.library, 1);
         std::sort(seen_.begin(), seen_.end(), [](const Seen& a, const Seen& b) { return std::tie(a.from, a.to, a.size, a.library) < std::tie(b.from, b.to, b.size, b.library); });
         // long gaps of about one size at about one place are one, the way that most reads tell it
         std::sort(joint_.begin(), joint_.end(), [](const Joint& a, const Joint& b) { return std::make_tuple(-a.n[0] - a.n[1], a.longest(), a.from, a.gone, std::string_view(a.in)) < std::make_tuple(-b.n[0] - b.n[1], b.longest(), b.from, b.gone, std::string_view(b.in)); });
@@ -1460,7 +1566,8 @@ class Tile {
         for (size_t i = 0; i < joint_.size(); ++i) {  // no error makes a long gap: two molecules that share one stand out
             const Joint& x = joint_[i];
             if (x.n[0] + x.n[1] < 2 || x.to + kFar >= width_) continue;
-            const double n[2] = {static_cast<double>(std::max(x.n[0], lib_[0].depth(x.from))), static_cast<double>(std::max(x.n[1], lib_[1].depth(x.from)))};
+            const auto jdepth = [&](int l) { return .5 * (lib_[l].depth(x.from) + lib_[l].depth(std::max(x.from, x.to - 1))); };
+            const double n[2] = {std::max(static_cast<double>(x.n[0]), jdepth(0)), std::max(static_cast<double>(x.n[1]), jdepth(1))};
             consider(x.n[0] * n[1] > 4 * x.n[1] * n[0] || x.n[1] * n[0] > 4 * x.n[0] * n[1] ? 3 : 2, x.from, x.gone ? x.to : x.from, static_cast<int>(i));
         }
         if (sampler) {
@@ -1508,7 +1615,13 @@ class Tile {
     // begins and those in reverse where it ends, unless they are cut off there: then what was cut off tells. Where bases stand
     // twice because of the gap, a read that starts among them is from either copy with one chance in two. From the first it
     // goes on into the second and shows the gap (4), from the second it goes on as without the gap (3)
-    int tells(const Library& L, const Read& r, const std::vector<std::pair<int, int>>& change, const Joint& x) const {
+    int tells(int l, size_t r_idx, const Library& L, const Read& r, const std::vector<std::pair<int, int>>& change, const Joint& x) const {
+        if (!sa_jump_[l].empty()) {
+            const auto [jb, je] = std::equal_range(sa_jump_[l].begin(), sa_jump_[l].end(), SplitJump{l, r_idx, false, false, {}}, [](const SplitJump& a, const SplitJump& b) { return a.read < b.read; });
+            for (auto it = jb; it != je; ++it)
+                if (std::abs(it->joint.gone - x.gone) <= x.slop() && std::abs(it->joint.size() - x.size()) <= x.slop() && it->joint.from <= x.to + x.slop() && x.from <= it->joint.to + x.slop())
+                    return it->outside || x.gone || (x.last - x.first - x.gone) < kFar ? 2 : 4;
+        }
         const auto spans = [&](int from, int to) { return r.from + kFar <= from && to + kFar <= r.to; };
         const auto more = [&](int from, int to) {
             int sum = 0;
@@ -1549,7 +1662,7 @@ class Tile {
             Bounds b{p.to + kAnchor, p.from - kAnchor};
             if (p.joint >= 0) {
                 const Joint& x = joint_[static_cast<size_t>(p.joint)];
-                b = {x.from - kFar + 1, x.to + kFar - 1};
+                b = {x.from - kFar - x.slop() + 1, x.to + kFar + x.slop() - 1};
             }
             limits.push_back(b);
             first.push_back(first.empty() ? b.hi : std::max(first.back(), b.hi));
@@ -1618,7 +1731,7 @@ class Tile {
                     };
                     const auto wide = [&](const Changes& change) {
                         const Joint& j = joint_[static_cast<size_t>(p.joint)];
-                        if (const int yes = tells(L, r, change, j))
+                        if (const int yes = tells(l, item.read, L, r, change, j))
                             record(-yes, p.to - p.from + (yes % 2 ? 0 : j.size()) - yes);
                     };
                     if (r.n_cigar == 1) {
@@ -1862,7 +1975,7 @@ class Tile {
             const Read& r = L.read[static_cast<size_t>(x.read)];
             const Read* mate = x.mate >= 0 ? &L.read[static_cast<size_t>(x.mate)] : nullptr;
             const int length = x.end - x.begin;
-            if (length > 3000) continue;
+            if (length > 3 * kLongestGap) continue;
             s.assign(static_cast<size_t>(length), 'N');
             Molecule m;
             m.library = x.library;

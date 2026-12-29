@@ -16,7 +16,8 @@ from solvus._io import (
     check_safe_output_path,
 )
 from solvus.ploidy import infer_cnv_ploidy
-from solvus.sccnv import call_sc_cnv
+from solvus._pbx import PbxError, is_pbx_source
+from solvus.sccnv import call_sc_cnv, call_sc_cnv_pbx
 from solvus.somatic import call_somatic
 
 
@@ -43,9 +44,13 @@ def main(argv: list[str] | None = None) -> int:
     p_pl.add_argument("--out", required=True)
     p_pl.add_argument("--threads", type=int, default=1)
 
-    p_sc = sub.add_parser("sccnv", help="Call single-cell CNVs from NPZ count matrix")
-    p_sc.add_argument("--input", required=True)
+    p_sc = sub.add_parser("sccnv", help="Call single-cell CNVs from NPZ or PBX (.pbx) count matrix")
+    p_sc.add_argument("--input", required=True, help="Input .npz file, local .pbx file, or .pbx HTTP(S) URL")
     p_sc.add_argument("--out", required=True)
+    p_sc.add_argument("--ref-pbx", default=None, help="Optional reference diploid .pbx file or URL")
+    p_sc.add_argument("--ref-column", default=None, help="Cell metadata column in .pbx identifying reference cells (e.g. cell_type or cluster)")
+    p_sc.add_argument("--ref-values", nargs="+", default=None, help="Reference cell label(s) inside --ref-column")
+    p_sc.add_argument("--gene-coords", default=None, help="Optional TSV/BED mapping gene names/IDs to (chrom, start[, end]) when .pbx lacks gene/chrom")
     p_sc.add_argument("--threads", type=int, default=1)
 
     args = ap.parse_args(argv)
@@ -82,21 +87,36 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "sccnv":
             out_p = Path(args.out)
             check_safe_output_path(out_p)
-            if not os.path.isfile(args.input):
-                raise InputMissingError(f"Missing input NPZ: {args.input}")
-            try:
-                d = np.load(args.input, allow_pickle=False)
-            except Exception as exc:
-                raise CorruptInputError(str(exc)) from exc
-            gpos = d["gene_pos"] if "gene_pos" in d else d["gene_mid"]
-            res = call_sc_cnv(
-                d["X_query"], d["X_ref"], d["gene_chr"], gpos,
-                allele_chr=d["allele_chr"] if "allele_chr" in d else None,
-                allele_dp=d["allele_dp"] if "allele_dp" in d else None,
-                allele_alt=d["allele_alt"] if "allele_alt" in d else None,
-                ref_clusters=d["ref_clusters"] if "ref_clusters" in d else None,
-                threads=args.threads,
-            )
+            if is_pbx_source(args.input):
+                if not args.input.startswith(("http://", "https://")) and not os.path.isfile(args.input):
+                    raise InputMissingError(f"Missing input PBX: {args.input}")
+                try:
+                    res = call_sc_cnv_pbx(
+                        args.input,
+                        ref_source=args.ref_pbx,
+                        ref_column=args.ref_column,
+                        ref_values=args.ref_values,
+                        gene_coords=args.gene_coords,
+                        threads=args.threads,
+                    )
+                except PbxError as exc:
+                    raise CorruptInputError(str(exc)) from exc
+            else:
+                if not os.path.isfile(args.input):
+                    raise InputMissingError(f"Missing input NPZ: {args.input}")
+                try:
+                    d = np.load(args.input, allow_pickle=False)
+                except Exception as exc:
+                    raise CorruptInputError(str(exc)) from exc
+                gpos = d["gene_pos"] if "gene_pos" in d else d["gene_mid"]
+                res = call_sc_cnv(
+                    d["X_query"], d["X_ref"], d["gene_chr"], gpos,
+                    allele_chr=d["allele_chr"] if "allele_chr" in d else None,
+                    allele_dp=d["allele_dp"] if "allele_dp" in d else None,
+                    allele_alt=d["allele_alt"] if "allele_alt" in d else None,
+                    ref_clusters=d["ref_clusters"] if "ref_clusters" in d else None,
+                    threads=args.threads,
+                )
             ser = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in res.items()}
             atomic_write_json(out_p, ser)
             return 0

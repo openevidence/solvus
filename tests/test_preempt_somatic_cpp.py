@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from solvus import _core
-from solvus.somatic import _merge_paired_calls, call_somatic
+from solvus.somatic import _LONGEST_GAP, _merge_paired_calls, call_somatic
 
 pysam = pytest.importorskip("pysam")
 pytestmark = pytest.mark.skipif(not _core.HAVE_HTSLIB, reason="htslib not compiled in")
@@ -118,7 +118,9 @@ def test_a_noisy_stretch_keeps_its_own_dispersion(tmp_path, alone):
     new = {p: (other(ref[p], 2), 0.3) for p in range(20_500, 680_000, 30_000)}
     tumor = bam(tmp_path / "t.bam", ref, pairs(6, ref, 500, 999_000, 45, {**noisy, **new}, error=2e-4), barcodes=True)
     normal = None if alone else bam(tmp_path / "n.bam", ref, pairs(7, ref, 500, 999_000, 45, noisy, error=2e-4), barcodes=True)
-    call_somatic(tumor, str(tmp_path / "r.fa"), str(tmp_path / "o"), normal_bam=normal, threads=4)
+    import contextlib
+    with (pytest.warns(UserWarning, match="tumor-only") if alone else contextlib.nullcontext()):
+        call_somatic(tumor, str(tmp_path / "r.fa"), str(tmp_path / "o"), normal_bam=normal, threads=4)
     found = passed(tmp_path / "o")
     truth = {(p, ref[p], b) for p, (b, _) in new.items()}
     assert found <= truth, len(found - truth)
@@ -152,7 +154,7 @@ def test_many_clonal_bases_do_not_hide_rare_gaps(tmp_path):
     assert seen[0] > 0 and seen[1] >= seen[0] - 1, seen
 
 
-@pytest.mark.parametrize("size", [60, 900, 901, 12_000])
+@pytest.mark.parametrize("size", [60, 900, _LONGEST_GAP, _LONGEST_GAP + 1, 12_000])
 @pytest.mark.parametrize("gained", [False, True])
 def test_the_two_engines_divide_gained_and_lost_bases_alike(size, gained):
     """The scanner's call of an event counts exactly where the paired engine does not reach, whichever way it goes"""
@@ -160,4 +162,4 @@ def test_the_two_engines_divide_gained_and_lost_bases_alike(size, gained):
     ref, alt = (short, long) if gained else (long, short)
     call = ("chr1", 1000, ref, alt, "PASS", 0.3, 60, 42, 18, 50, 0, 20.0, 0.99, 9, 9, 9, 9, 0, 0, True)
     kept = _merge_paired_calls([call], [], [], 1.0, {"chr1": 0})
-    assert kept == ([call] if size > 900 else [])
+    assert kept == ([call] if size > _LONGEST_GAP else [])

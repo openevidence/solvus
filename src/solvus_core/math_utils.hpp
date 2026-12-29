@@ -64,7 +64,10 @@ inline constexpr int64_t kLgammaIntTableSize = 16384;
 inline const std::array<double, static_cast<std::size_t>(kLgammaIntTableSize)>& lgamma_int_table() noexcept {
     static const std::array<double, static_cast<std::size_t>(kLgammaIntTableSize)> tbl = []() {
         std::array<double, static_cast<std::size_t>(kLgammaIntTableSize)> t{};
-        for (int64_t i = 0; i < kLgammaIntTableSize; ++i) {
+        // A valid first lookup never evaluates the pole at zero. Keep the
+        // same table value and let explicit pole requests go to libm.
+        t[0] = std::numeric_limits<double>::infinity();
+        for (int64_t i = 1; i < kLgammaIntTableSize; ++i) {
             t[static_cast<std::size_t>(i)] = std::lgamma(static_cast<double>(i));
         }
         return t;
@@ -73,7 +76,7 @@ inline const std::array<double, static_cast<std::size_t>(kLgammaIntTableSize)>& 
 }
 
 inline double lgamma_int(int64_t n) noexcept {
-    if (n >= 0 && n < kLgammaIntTableSize) {
+    if (n > 0 && n < kLgammaIntTableSize) {
         return lgamma_int_table()[static_cast<std::size_t>(n)];
     }
     return std::lgamma(static_cast<double>(n));

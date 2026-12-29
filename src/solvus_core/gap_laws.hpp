@@ -258,7 +258,7 @@ struct Laws {
     Sizes inherited, fresh;
     double wrong_label[3] = {.02, .01, .003}, no_labels = .01;
     double hidden[kShares];                         // chance that a second place of the genome is mapped here and has this share in the normal
-    double rate = 1e-3, prior_rate = 1e-3;          // new gaps for every inherited one; what the single bases say
+    double rate = 1e-3, long_rate = 1e-3, prior_rate = 1e-3;          // new gaps for every inherited one; what the single bases say
     double leak = 0;                                // share of the tumour's DNA in the normal, as the single bases tell
     double spliced = 0;                             // molecules without an intron for every long deletion, if new ones were as common as inherited ones
     double mistake[kElsewhere][kMistakes];          // places with such a gap for every position of the genome, by how many reads there belong to no one place and by how often molecules show it

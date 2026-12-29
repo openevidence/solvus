@@ -7,6 +7,7 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -790,11 +791,70 @@ static py::array_t<double> ordered_clone_counts(
     return out;
 }
 
+// Sum from the two ends of the count support toward the observed boundary.
+// At j the running totals are divided by P(X=j), and by a binary scale.
+// A term may be tiny or huge; the probability of one side is never found
+// by subtracting its complement from one.
+struct CountSide {
+    double mass = 1., first = 0., unit = 1.;
+    int64_t scale = 0;
+    void add(double ratio, double count) {
+        constexpr double room = 0x1p512;
+        if (mass > room || mass < 1. / room) {
+            int e;
+            mass = std::frexp(mass, &e);
+            first = std::ldexp(first, -e);
+            scale += e;
+            unit = scale > std::numeric_limits<double>::digits - std::numeric_limits<double>::min_exponent
+                       ? 0. : std::ldexp(1., -static_cast<int>(scale));
+        }
+        mass = unit + ratio * mass;
+        first = count * unit + ratio * first;
+    }
+    double log_mass() const { return std::log(mass) + static_cast<double>(scale) * std::log(2.); }
+};
+
+static py::tuple count_support(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& depth,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& prob, int m, double c) {
+    if (depth.ndim() != 1 || prob.ndim() != 1 || depth.size() != prob.size() || m < 1 ||
+        !std::isfinite(c) || c < 0 || reinterpret_cast<std::uintptr_t>(depth.data()) % alignof(double) ||
+        reinterpret_cast<std::uintptr_t>(prob.data()) % alignof(double))
+        throw std::invalid_argument("invalid detection arrays or parameters");
+    const auto size = depth.size();
+    py::array_t<double> logdet(size), low(size), first(size);
+    for (py::ssize_t i = 0; i < size; ++i) {
+        const double n = depth.data()[i], p = prob.data()[i];
+        if (!(n >= m && n <= std::numeric_limits<int32_t>::max() && n == std::floor(n) && p > 0 && p < 1))
+            throw std::invalid_argument("count or rate outside support");
+        const double a = c ? p * c : p, b = c ? (1. - p) * c : 1. - p;
+        // The numerator and reciprocal of each ratio are at most n*(n+max(a,b))/min(a,b).
+        // Reserve half the exponent range for rescaling and one count factor for the moment.
+        if (!(std::max(a, b) < 0x1p512 / n) || std::min(a, b) < (n + std::max(a, b)) * (n * n * 0x1p-512))
+            throw std::invalid_argument("count-law shape outside numerical range");
+        const auto backward = [&](int j) {
+            const double left = c ? j - 1. + a : a, right = c ? n - j + b : b;
+            return (j * right) / ((n - j + 1.) * left);
+        };
+        CountSide lo, hi;
+        for (int j = 1; j < m; ++j) lo.add(backward(j), j);
+        for (int j = static_cast<int>(n); j > m; --j) hi.add(1. / backward(j), 0.);
+        const double odds = lo.log_mass() - hi.log_mass() + std::log(backward(m));
+        const double z = std::exp(-std::abs(odds));
+        const double below = (odds > 0 ? 1. : z) / (1. + z);
+        logdet.mutable_data()[i] = -std::max(0., odds) - std::log1p(z);
+        low.mutable_data()[i] = below;
+        first.mutable_data()[i] = below * (lo.first / lo.mass);
+    }
+    return py::make_tuple(logdet, low, first);
+}
+
 PYBIND11_MODULE(_core, m) {
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 512 * 1024);
 #endif
     m.doc() = "SOLVUS C++20 collapsed variational Bayes and joint EM core";
+    m.def("_count_support", &count_support);
     m.def("_ordered_clone_counts", &ordered_clone_counts);
     m.def("sccnv_column_stats_and_hashes", &sccnv_column_stats_and_hashes_cpp);
     m.def("sccnv_chr_parity_sums", &sccnv_chr_parity_sums_cpp);

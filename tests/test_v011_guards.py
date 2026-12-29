@@ -15,7 +15,7 @@ from test_v090 import calls, passed
 
 
 def test_v011_venter_n23_small_c_and_split_aneuploid():
-    """TD-238b: Venter n^(2/3) mode handles C=1,2 without crashing (v0.10.0 crashed) and centers 63.6% split aneuploidy."""
+    """Venter n^(2/3) mode handles C=1,2 without crashing (v0.10.0 crashed) and centers 63.6% split aneuploidy."""
     rng = np.random.default_rng(7)
     # 1. C = 1 and C = 2 must not raise ValueError (v0.10.0 crashed with empty argmin!)
     for c_small in (1, 2):

@@ -130,6 +130,7 @@ class Spread {
     // f(factor of the place, its weight), the factor against the usual one: a gamma law
     template <class F>
     static void each_place(double usual, double close, F&& f) {
+        if (usual <= 0.) { f(0., 1.); return; }
         const double a = close * usual, step = std::clamp(.7 / std::sqrt(a), .01, .5), norm = a * std::log(a) - noise::gamma_log(a), highest = std::log(.98 / usual);
         double all = 0;
         for (const int way : {1, -1})

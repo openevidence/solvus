@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
-from scipy.special import betainc, gammaln
+from scipy.special import gammaln
 
 from . import _twin
 
@@ -248,6 +248,57 @@ def _convolve_baf_table(
     return out
 
 
+def _count_support(n: np.ndarray, p: np.ndarray, m: int, c: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Log mass at or above m, probability below m and first moment below m."""
+    nn, pp = np.broadcast_arrays(n, p)
+    d, u = nn.ravel(), pp.ravel()
+    if _core is not None:
+        parts = _core._count_support(d, u, m, c)
+        return tuple(v.reshape(nn.shape) for v in parts)
+    if m < 1 or not math.isfinite(c) or c < 0:
+        raise ValueError("invalid detection parameters")
+
+    def one(n: float, p: float) -> tuple[float, float, float]:
+        if not (m <= n <= np.iinfo(np.int32).max and n == int(n) and 0. < p < 1.):
+            raise ValueError("count or rate outside support")
+        a, b = (p * c, (1. - p) * c) if c else (p, 1. - p)
+        room = math.ldexp(1., 512)
+        if not max(a, b) < room / n or min(a, b) < (n + max(a, b)) * (n * n / room):
+            raise ValueError("count-law shape outside numerical range")
+
+        def back(j: int) -> float:
+            left, right = (j - 1. + a, n - j + b) if c else (a, b)
+            return (j * right) / ((n - j + 1.) * left)
+
+        def sum_side(indices: range, below: bool) -> tuple[float, float]:
+            mass, first, unit, scale = 1., 0., 1., 0
+            for j in indices:
+                if mass > room or mass < 1. / room:
+                    mass, e = math.frexp(mass)
+                    first = math.ldexp(first, -e)
+                    scale += e
+                    unit = 0. if scale > 1074 else math.ldexp(1., -scale)
+                ratio = back(j) if below else 1. / back(j)
+                mass = unit + ratio * mass
+                first = (j if below else 0.) * unit + ratio * first
+            return math.log(mass) + scale * math.log(2.), first / mass
+
+        low, mu = sum_side(range(1, m), True)
+        high, _ = sum_side(range(int(n), m, -1), False)
+        odds = low - high + math.log(back(m))
+        z = math.exp(-abs(odds))
+        lt = (1. if odds > 0 else z) / (1. + z)
+        return -max(0., odds) - math.log1p(z), lt, lt * mu
+
+    memo = {}
+    out = np.empty((3, d.size), dtype=np.float64)
+    for j, pair in enumerate(zip(d.tolist(), u.tolist())):
+        if pair not in memo:
+            memo[pair] = one(*pair)
+        out[:, j] = memo[pair]
+    return tuple(v.reshape(nn.shape) for v in out)
+
+
 def _log_binom_and_trunc(
     k: np.ndarray, n: np.ndarray, p: np.ndarray, k_min: int = 0, conc: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -265,29 +316,7 @@ def _log_binom_and_trunc(
     if k_min < 2:
         z = np.zeros_like(pc, dtype=np.float64)
         return llu, z, z, z
-    p_lt = np.zeros_like(pc, dtype=np.float64)
-    ek_lt = np.zeros_like(pc, dtype=np.float64)
-    if k_min <= 64:
-        log_n1 = gammaln(n + 1.0)
-        log_pc = np.log(pc)
-        log_1mpc = np.log1p(-pc)
-        for j in range(k_min):
-            nmj = np.maximum(n - j, 0.0)
-            if is_bb:
-                lp = log_norm - gammaln(j + 1.0) - gammaln(nmj + 1.0) + gammaln(j + a) + gammaln(nmj + b)
-            else:
-                lp = log_n1 - gammaln(j + 1.0) - gammaln(nmj + 1.0) + float(j) * log_pc + nmj * log_1mpc
-            pj = np.where(n >= j, np.exp(np.clip(lp, -700.0, 0.0)), 0.0)
-            p_lt += pj
-            ek_lt += pj * float(j)
-    else:
-        b_param = np.maximum(n - k_min + 1.0, 1.0)
-        p_ge_raw = np.where(n >= k_min, betainc(float(k_min), b_param, pc), 1.0)
-        p_lt = np.clip(1.0 - p_ge_raw, 0.0, 1.0)
-        ek_lt = p_lt * np.minimum(n * pc, float(k_min - 1))
-    p_ge = np.where(n >= k_min, np.clip(1.0 - p_lt, 1.0e-12, 1.0), 1.0)
-    p_lt_c = np.where(n >= k_min, np.clip(p_lt, 0.0, 1.0 - 1.0e-12), 0.0)
-    return llu, np.log(p_ge), p_lt_c, np.where(n >= k_min, ek_lt, 0.0)
+    return llu, *_count_support(n, pc, k_min, conc if is_bb else 0.)
 
 
 def _estimate_baf_conc_pair(
@@ -1349,12 +1378,6 @@ def _fit_snv_clones_bic(
     log_n1 = gammaln(dp_f + 1.0)
     count_norm, other_norm = gammaln(alt_f + 1.0), gammaln(dp_f - alt_f + 1.0)
     lcomb_k = log_n1 - count_norm - other_norm
-    lcomb_j = (
-        np.stack([log_n1[depth_row] - gammaln(j + 1.0) - gammaln(np.maximum(n - j, 0.0) + 1.0) for j in range(k_min_trunc)], axis=0)
-        if (not is_bb and 2 <= k_min_trunc <= 64)
-        else None
-    )
-
     # At fixed allele fraction, beta-binomial normalisation depends on
     # total copies and depth only; read-count terms stay in variant order.
     if is_bb:
@@ -1367,39 +1390,20 @@ def _fit_snv_clones_bic(
         full_norm = gammaln(conc)
 
     def _fast_binom_trunc(p_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        p = np.clip(p_arr[depth_row], 1.0e-12, 1.0 - 1.0e-12)
         if is_bb:
-            p = np.clip(p_arr[depth_row], 1.0e-12, 1.0 - 1.0e-12)
             a, b = p * conc, (1.0 - p) * conc
             norm = base_norm - gammaln(a) - gammaln(b) + full_norm
             left = gammaln(alt_count + a[alt_depth])[alt_inv]
             right = gammaln(ref_count + b[ref_depth])[ref_inv]
             llu = norm[by_depth] - count_norm - other_norm + left + right
-            if k_min_trunc < 2:
-                z = np.zeros_like(llu)
-                return llu, z, z, z
-            _, lpd, plt, ek = _log_binom_and_trunc(alt_f[depth_row], n, p, k_min_trunc, conc)
-            return llu, lpd[by_depth], plt[by_depth], ek[by_depth]
-        if k_min_trunc > 64:
-            ll = _log_binom_and_trunc(alt_f, dp_f, p_arr, 0, conc)
-            _, lpd, plt, ek = _log_binom_and_trunc(alt_f[depth_row], n, p_arr[depth_row], k_min_trunc, conc)
-            return ll[0], lpd[by_depth], plt[by_depth], ek[by_depth]
-        p = np.clip(p_arr[depth_row], 1.0e-12, 1.0 - 1.0e-12)
-        lpc = np.log(p)
-        l1m = np.log1p(-p)
-        llu = lcomb_k + alt_f * lpc[by_depth] + (dp_f - alt_f) * l1m[by_depth]
+        else:
+            llu = lcomb_k + alt_f * np.log(p)[by_depth] + (dp_f - alt_f) * np.log1p(-p)[by_depth]
         if k_min_trunc < 2:
-            z = np.zeros_like(llu, dtype=np.float64)
+            z = np.zeros_like(llu)
             return llu, z, z, z
-        p_lt = np.zeros_like(p, dtype=np.float64)
-        ek_lt = np.zeros_like(p, dtype=np.float64)
-        assert lcomb_j is not None
-        for j in range(k_min_trunc):
-            lp = lcomb_j[j] + float(j) * lpc + np.maximum(n - j, 0.0) * l1m
-            pj = np.where(n >= j, np.exp(np.clip(lp, -700.0, 0.0)), 0.0)
-            p_lt += pj
-            ek_lt += pj * float(j)
-        p_det = np.clip(1.0 - p_lt, 1.0e-12, 1.0)
-        return llu, np.log(p_det)[by_depth], p_lt[by_depth], ek_lt[by_depth]
+        lpd, plt, ek = _count_support(n, p, k_min_trunc, conc if is_bb else 0.)
+        return llu, lpd[by_depth], plt[by_depth], ek[by_depth]
 
     states_present = sorted(set(zip(na_v.tolist(), nb_v.tolist())))
     n_st = len(states_present)
@@ -1862,6 +1866,7 @@ def _pelt_joint(
     f_cost[0] = -pen
     prev = np.zeros(m + 1, dtype=np.int32)
     cand_starts = np.array([0], dtype=np.int32)
+    last = np.full(m + 1, m, dtype=np.int64)
     for t in range(min_seg, m + 1):
         new_s = t - min_seg
         if new_s >= min_seg:
@@ -1882,7 +1887,12 @@ def _pelt_joint(
         ft = float(tot[bi])
         f_cost[t] = ft
         prev[t] = int(cand_starts[bi])
-        cand_starts = cand_starts[(f_cost[cand_starts] + seg_c) <= ft]
+        # A cheaper path through t can replace a segment starting at s
+        # only at endpoints u >= t + min_seg. Earlier endpoints would
+        # leave the replacement [t, u) shorter than the minimum length.
+        dominated = cand_starts[f_cost[cand_starts] + seg_c > ft]
+        last[dominated] = np.minimum(last[dominated], t + min_seg - 1)
+        cand_starts = cand_starts[last[cand_starts] > t]
 
     segs: list[tuple[int, int]] = []
     cur = m

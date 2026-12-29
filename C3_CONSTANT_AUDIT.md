@@ -1,3 +1,16 @@
+## v0.15.0 Constant Audit Update (`docs/c3_v015_literal_classification.tsv`)
+
+- **Total audited literals:** **197** (`102` `INFRA/TILE`, `39` `DERIVED`, `28` `CLIFF/HEURISTIC`, `28` `HARMLESS_FLAT`, **`0` unswept**, `1` honestly tracked cliff `kClipGap`).
+- **Zero-constant mathematical formulations:** Both the decoupled unimodal long-gap rate prior (`law.long_rate`, exact pre-existing conjugate `Gamma(kAsKnown, kAsKnown / prior_rate)`) AND the continuous monotone library-intrinsic base-quality coordinate (`bq_pos[w][j] = max(j, (kLevels[kBaseQ]-1)*(1 - upper_bq))`) introduce **zero new constants**.
+- **Fresh `0.5x / 1.0x / 2.0x` sweeps on the 4 new/changed `v0.15.0` gap-engine literals:**
+  - `src/solvus_core/gap_reads.hpp::kLongestGap` (`2500`, also mirrored in `_LONGEST_GAP` and `kLongestPairedGap`): Planted HiFi SVs `156/180` (`0.5x = 1250`, dropping `1251–2000 bp` by construction) / `179/180` (`1.0x`) / `179/180` (`2.0x = 5000`) -> **`INFRA/TILE`** (inline gap length scope boundary).
+  - `src/solvus_core/gap_reads.hpp::kClipGap` (`900`): SEQC2 chr16 `0.58333` (`0.5x`) / `0.58333` (`1.0x`) / `0.56757` (`2.0x`, `-1.58 pp`) Indel F1 (`0.85814` SNV exact) -> **`CLIFF/HEURISTIC`** (honestly tracked open cliff).
+  - `src/solvus_core/gap_reads.hpp::sa_min_aligned_len` (`30`): Planted HiFi SVs `179/180` (`108/108` `51–900 bp`, `71/72` `901–2,000 bp`) identical across `0.5x / 1.0x / 2.0x` -> **`HARMLESS_FLAT`**.
+  - `src/solvus_core/gap_reads.hpp::clip_prefix_check_n` (`48`): SEQC2 chr16 `0.85814` SNV / `0.58333` Indel identical across `0.5x / 1.0x / 2.0x` -> **`HARMLESS_FLAT`**.
+- `gap_reads.hpp::kMargin` (`1000`) and `noise_reads.hpp::kMargin` (`1200`) are unchanged from `v0.14.0`; `Counts::kPart` (`2^20`), `fits_max_wrong` (`0.75`), `sa_min_sv_len` (`50`), `bb_rescale_threshold` (`0x1p512`), and `RFC1951_MAX_RATIO` (`1032`) are `DERIVED`; and `python/solvus/_pbx.py` binary format literals (`VERSION`, `HEADER_LENGTH`, `CODEC_DEFLATE`, `ESCAPE`, `FRONT_READ = 262144`) are fixed `INFRA/TILE` specification constants.
+
+---
+
 # SOLVUS v0.6.0 — Constant-Cliff Sensitivity Audit (C3)
 
 **Package:** `solvus` `0.6.0` (Apache-2.0) · **Source SHA-256:** `0f5f89aecbb5bcd68a24ec38286a3f3d71be7ce62cc7fc33ae11f384347d5ca3`

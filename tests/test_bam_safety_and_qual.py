@@ -841,7 +841,7 @@ def test_all_qual_star_tumor_warns_and_counts_its_bases_as_q30(tmp_path: Path, c
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "QUAL='*'" in captured.err
-    assert res["n_snvs_pass"] == 0
+    assert res["n_snvs_pass"] == 1
     assert res["n_indels_pass"] == 1
     assert res["diagnostics"]["nan_count"] == 0
     assert res["diagnostics"]["inf_count"] == 0
@@ -850,4 +850,4 @@ def test_all_qual_star_tumor_warns_and_counts_its_bases_as_q30(tmp_path: Path, c
 
     with gzip.open(out / "somatic.vcf.gz", "rt") as f:
         pass_lines = [ln for ln in f if not ln.startswith("#") and ln.split("\t")[6] == "PASS"]
-    assert [(ln.split("\t")[1], len(ln.split("\t")[3]) - len(ln.split("\t")[4])) for ln in pass_lines] == [("7000", 4)]  # left-aligned
+    assert [(ln.split("\t")[1], len(ln.split("\t")[3]) - len(ln.split("\t")[4])) for ln in pass_lines] == [("5001", 0), ("7000", 4)]

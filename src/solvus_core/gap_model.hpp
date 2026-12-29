@@ -75,6 +75,7 @@ struct Verdict {  // on a site: logarithms of the likelihood times what is known
     double spliced = kNo;                       // molecules copied from messenger RNA lack an intron
     std::array<double, kMistakes> mistake = none();  // molecules show the same long gap by mistake, by how often they do
     int elsewhere = 0;                          // see Window
+    bool long_gap = false;                      // window carries a >50 bp event
     static std::array<double, kMistakes> none() {
         std::array<double, kMistakes> x;
         x.fill(kNo);
@@ -221,10 +222,11 @@ class Beforehand {
     }
 
     // ---- logarithms of likelihood and prior together
-    double as_new(const Verdict& v) const { return log_under(v.fresh, law.share) + std::log(law.rate); }
+    double rate_of(const Verdict& v) const { return v.long_gap ? law.long_rate : law.rate; }
+    double as_new(const Verdict& v) const { return log_under(v.fresh, law.share) + std::log(rate_of(v)); }
     double as_hidden(const Verdict& v) const { return log_under(v.hidden, law.hidden); }
     double as_alike(const Verdict& v) const { return log_sum(log_under(v.alike[0], law.alike[0]), log_under(v.alike[1], law.alike[1])); }
-    double as_sister(const Verdict& v) const { return v.sister + std::log(law.rate); }
+    double as_sister(const Verdict& v) const { return v.sister + std::log(rate_of(v)); }
     double as_spliced(const Verdict& v) const { return law.spliced > 0 ? v.spliced + std::log(law.spliced) : kNo; }
     double as_mistake(const Verdict& v) const {
         double sum = kNo;
@@ -543,6 +545,7 @@ class Case {  // a site under every explanation
         likeliest_ = verdict.inherited;
         const double changes = Beforehand::sum_over_repeats(s_.allele[0], [&](int c, int n) { return law_.born[c][n]; });
         verdict.elsewhere = s_.window->elsewhere;
+        verdict.long_gap = s_.window->long_gap;
         verdict.hidden_chance = 1 - std::exp(-kCopiesDiffer * Beforehand::sum_over_repeats(s_.allele[0], [&](int c, int n) { return law_.turnover[c][n]; }));
         const double log_changes = std::log(std::min(.75, changes)), log_hidden = std::log(verdict.hidden_chance / 2);
         double best_of_normal = kNo, greatest = kNo, likeliest = kNo;
@@ -1032,6 +1035,10 @@ class Model : public Beforehand {
                 }
         return std::exp(best_u);
     }
+    static double long_rate_map(double sum, double exposure, double prior_rate) {
+        // Exact conjugate Gamma(kAsKnown, kAsKnown / prior_rate) MAP (the unimodal l0 component of rate_log_prior)
+        return std::clamp((sum + kAsKnown) / std::max(1e-12, exposure + kAsKnown / std::max(1e-12, prior_rate)), 1e-12, 1e3);
+    }
     double favour_cost(const std::vector<Site>& site) const;
     double learn_from(bool all_is_new, const Counts& first, std::vector<Site>& site, std::vector<Verdict>& verdict, std::vector<Counts>& counts);
     void shares(const std::vector<Site>& site);
@@ -1093,19 +1100,24 @@ inline void Model::learn(const std::vector<Window>& windows) {
     // new, and then new gaps are common: either belief feeds itself. So the laws are learned from both ends, and those under
     // which all the molecules are likelier hold
     const Laws begin = law;
+    const auto begin_origin = origin_;
     Laws laws;
+    auto chosen_origin = origin_;
     Spread uneven;
     double best = kNo;
     for (const bool all_is_new : {false, true}) {
         law = begin;
+        origin_ = begin_origin;
         spread = Spread();
         const double log_p = learn_from(all_is_new, first, site, verdict, counts);
         if (!(log_p > best)) continue;
         best = log_p;
         laws = law;
+        chosen_origin = origin_;
         uneven = spread;
     }
     law = laws;
+    origin_ = chosen_origin;
     spread = uneven;
 }
 
@@ -1295,6 +1307,7 @@ inline void Model::shares(const std::vector<Site>& site) {
     if (site.empty()) {
         law.prior_rate = std::clamp(hints_.rate, 1e-9, 10.);
         law.rate = law.prior_rate;
+    law.long_rate = law.prior_rate;
         law.leak = hints_.leak;
         return;
     }
@@ -1328,6 +1341,7 @@ inline void Model::shares(const std::vector<Site>& site) {
     mix_shares();
     law.prior_rate = std::clamp(hints_.rate / std::max(seen_share, 1e-3), 1e-9, 10.);
     law.rate = law.prior_rate;
+    law.long_rate = law.prior_rate;
     law.leak = hints_.leak;
 }
 
@@ -1341,7 +1355,7 @@ inline void Model::whose_shares(const std::vector<Site>& site, const std::vector
     std::vector<One> one;
     for (size_t i = 0; i < site.size(); ++i) {
         const Verdict& v = verdict[i];
-        if (v.changed < 0 || site[i].lost) continue;
+        if (v.changed < 0 || site[i].lost || site[i].window->long_gap) continue;
         const double told = log_under(v.fresh, origin_.told.data()) + std::log(law.rate), any = log_under(v.fresh, origin_.any.data()) + std::log(law.rate), old = as_old(v), most = std::max({told, any, old});
         one.push_back({site[i].weight, std::exp(told - most), std::exp(any - most), std::exp(old - most)});
     }
@@ -1537,17 +1551,17 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         for (int k = 0; k < kShares; ++k) law.hidden[k] = std::clamp((sum[k] + 1. / kShares) / looked, 1e-9, .1);
     }
     double long_ones = 0;
-    for (int n = kLeastIntron; n < 3000; ++n) long_ones += std::exp(law.inherited.log_any_size(-n));
+    for (int n = kLeastIntron; n <= kLongestGap + 500; ++n) long_ones += std::exp(law.inherited.log_any_size(-n));
     law.spliced = outside > 0 ? hints_.spliced / (outside * long_ones) : 0;
     struct One {
         double weight, other, fresh, sister;
     };
-    std::vector<One> one;
+    std::vector<One> one, one_long;
     for (size_t i = 0; i < site.size(); ++i) {
         const Verdict& v = verdict[i];
         if (v.changed < 0 || site[i].lost) continue;
         const double fresh = log_under(v.fresh, law.share), other = log_sum(v.inherited, as_noise(v)), most = std::max(fresh, other);
-        one.push_back({site[i].weight, std::exp(other - most), std::exp(fresh - most), std::exp(v.sister - most)});
+        (site[i].window->long_gap ? one_long : one).push_back({site[i].weight, std::exp(other - most), std::exp(fresh - most), std::exp(v.sister - most)});
     }
     for (int it = 0; it < steps; ++it) {
         double sum = 0, shown = 1;
@@ -1557,6 +1571,16 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         const double next = rate_map(sum, exposure, law.prior_rate);
         law.rate = std::clamp(std::sqrt(law.rate * next), 1e-12, 1e3);
         if (std::fabs(std::log(law.rate / before)) < 1e-4) break;
+    }
+    double shown_long = 1;
+    for (const Planted& p : planted) shown_long += convincing(1 / (1 + std::exp(std::min(700., p.other - p.fresh - std::log(law.long_rate)))));
+    const double exp_long = chances * shown_long / (static_cast<double>(planted.size()) + 1);
+    for (int it = 0; it < steps; ++it) {
+        double sum_l = 0;
+        for (const One& x : one_long) sum_l += x.weight * convincing(law.long_rate * x.fresh / (x.other + law.long_rate * (x.sister + x.fresh)));
+        const double before_l = law.long_rate, next_l = long_rate_map(sum_l, exp_long, law.prior_rate);
+        law.long_rate = std::clamp(std::sqrt(law.long_rate * next_l), 1e-12, 1e3);
+        if (std::fabs(std::log(law.long_rate / before_l)) < 1e-4) break;
     }
 }
 
@@ -1574,7 +1598,13 @@ inline std::vector<Model::Planted> Model::plant(const std::vector<Site>& site, c
             const Site& s = site[i];
             const Window& w = *s.window;
             const Text& ref = s.allele[0];
-            detail::Dice dice{(static_cast<uint64_t>(w.from) * 2 + 1) * 0xD6E8FEB86659FD93ULL + static_cast<uint64_t>(k)};
+            uint64_t hf = 14695981039346656037ULL, hr = 14695981039346656037ULL;
+            for (char ch : ref.s) hf = (hf ^ static_cast<uint8_t>(ch)) * 1099511628211ULL;
+            for (auto it = ref.s.rbegin(); it != ref.s.rend(); ++it) {
+                const char c = *it == 'A' ? 'T' : *it == 'T' ? 'A' : *it == 'C' ? 'G' : *it == 'G' ? 'C' : *it;
+                hr = (hr ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+            }
+            detail::Dice dice{(std::min(hf, hr) * 2 + 1) * 0xD6E8FEB86659FD93ULL + static_cast<uint64_t>(std::min(k, n - 1 - k))};
             // where, by how much and with what share
             double y = dice() * chance_of_new(s);
             Repeat r;
@@ -1722,13 +1752,32 @@ inline void Model::how_uneven(const std::vector<Site>& site, const std::vector<V
         uint32_t seq;
         Spread::Seen seen;
     };
+    struct Fixed128 {  // non-negative fixed-point in 2^-20 units; associative across threads and overflow-proof up to 2^108
+        uint64_t hi = 0, lo = 0;
+        void add(double x) {
+            if (!(x > 0.) || !std::isfinite(x)) return;
+            constexpr double kTwo64 = 18446744073709551616.;
+            const double scaled = std::floor(x * Counts::kPart + .5);
+            const double top = std::floor(scaled * (1. / kTwo64));
+            const uint64_t h = static_cast<uint64_t>(top);
+            const uint64_t l = static_cast<uint64_t>(scaled - top * kTwo64);
+            lo += l;
+            hi += h + (lo < l ? 1ULL : 0ULL);
+        }
+        Fixed128& operator+=(const Fixed128& o) {
+            lo += o.lo;
+            hi += o.hi + (lo < o.lo ? 1ULL : 0ULL);
+            return *this;
+        }
+        double value() const { return (static_cast<double>(hi) * 18446744073709551616. + static_cast<double>(lo)) / Counts::kPart; }
+    };
     struct Places {  // of one kind and length: how many there are, their molecules, and the squares of their weights
-        int64_t n = 0, molecules[2] = {0, 0}, squares = 0, chance[2] = {0, 0};
+        Fixed128 n{}, molecules[2]{}, squares{}, chance[2]{};
         void add(double w, const double* m, int places, const std::array<double, 2>& c) {
-            n += Counts::whole(w * places);
-            squares += Counts::whole(w * w * places);
-            for (int l = 0; l < 2; ++l) molecules[l] += Counts::whole(w * places * m[l]);
-            for (int k = 0; k < 2; ++k) chance[k] += Counts::whole(w * places * c[static_cast<size_t>(k)]);
+            n.add(w * places);
+            squares.add(w * w * places);
+            for (int l = 0; l < 2; ++l) molecules[l].add(w * places * m[l]);
+            for (int k = 0; k < 2; ++k) chance[k].add(w * places * c[static_cast<size_t>(k)]);
         }
     };
     using Silent = std::vector<Places>;
@@ -1873,8 +1922,8 @@ inline void Model::how_uneven(const std::vector<Site>& site, const std::vector<V
                 silent[k].chance[l] += x[k].chance[l];
             }
         }
-        sum[k] = Counts::part(silent[k].n);
-        squares[k] = Counts::part(silent[k].squares);
+        sum[k] = silent[k].n.value();
+        squares[k] = silent[k].squares.value();
     }
     for (const One& x : seen) {
         if (x.cell >= outside) continue;  // where one change is seen no other one is
@@ -1885,20 +1934,21 @@ inline void Model::how_uneven(const std::vector<Site>& site, const std::vector<V
     std::vector<Spread::Seen> told[Spread::kClasses];
     for (size_t k = 0; k < silent.size(); ++k) {
         const Places& p = silent[k];
-        if (p.n <= 0) continue;
+        const double pn = p.n.value();
+        if (pn <= 0.) continue;
         const bool repeat = k < outside;
         const int kind = repeat ? static_cast<int>(k) / kSteps / kCopies : static_cast<int>(kPlain), copies = repeat ? static_cast<int>(k) / kSteps % kCopies : 1, step = static_cast<int>(k) % kSteps;
         Spread::Seen x{};
         for (int l = 0; l < 2; ++l) {
             const double* usual = law.usual(l, kind, copies);
             x.usual[l] = repeat ? usual[step] : std::accumulate(usual, usual + kSteps, 0.) - usual[kSame];
-            x.n[l] = std::round(static_cast<double>(p.molecules[l]) / static_cast<double>(p.n));
-            x.chance[static_cast<size_t>(l)] = static_cast<double>(p.chance[l]) / static_cast<double>(p.n);
+            x.n[l] = std::round(p.molecules[l].value() / pn);
+            x.chance[static_cast<size_t>(l)] = p.chance[l].value() / pn;
         }
         ByCopy none;
         none.n[0] = x.n[0];
         x.if_new = if_new(.5, x.usual[0], none);
-        x.weight = Counts::part(p.n) * sum[k] / squares[k];
+        x.weight = p.n.value() * sum[k] / squares[k];
         told[class_of(k)].push_back(x);
     }
     double all[Spread::kClasses] = {}, passed[Spread::kClasses] = {};

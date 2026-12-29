@@ -128,196 +128,150 @@ std::vector<double> precompute_baf_table(
     int threads
 ) {
     std::vector<double> table(n_segs * n_grid, 0.0);
-    if (n_segs == 0 || n_grid == 0) return table;
-    (void)threads;
+    if (!n_segs || !n_grid) return table;
+    const int64_t start = seg_offsets[0], end = seg_offsets[n_segs];
+    if (end <= start) return table;
 
-    // Precompute exact per-depth lgamma tables to eliminate redundant std::lgamma calls across SNPs.
-    constexpr int kLutMaxDepth = 4096;  // INFRA/TILE: cap per-depth lgamma cache (exact fallback above 4096)
-    constexpr size_t kLutMaxEntries = 2000000;  // INFRA/TILE: cap total cache footprint (~16 MB per table)
-    int max_d = 0;
-    for (size_t s = 0; s < n_segs; ++s) {
-        int64_t lo = seg_offsets[s];
-        int64_t hi = seg_offsets[s + 1];
-        for (int64_t i = lo; i < hi; ++i) {
-            int d = dp[i];
-            if (d > max_d) max_d = d;
-        }
+    // The raw depth range need not be materialized. Index the observed
+    // (depth, alternate) pairs; retain one key per input, in its original
+    // order, because even the unphased sum is order-sensitive.
+    const auto key = [&](int64_t i) {
+        const int d = dp[i];
+        return d <= 0 ? uint64_t{0} : (static_cast<uint64_t>(d) << 32) |
+            static_cast<uint32_t>(std::clamp(static_cast<int>(alt[i]), 0, d));
+    };
+    const auto distinct = [](auto& x) {
+        std::sort(x.begin(), x.end());
+        x.erase(std::unique(x.begin(), x.end()), x.end());
+    };
+    const auto rank = [](const auto& x, auto k) {
+        return static_cast<size_t>(std::lower_bound(x.begin(), x.end(), k) - x.begin());
+    };
+    std::vector<uint64_t> keys;
+    keys.reserve(static_cast<size_t>(end - start));
+    for (int64_t i = start; i < end; ++i)
+        if (dp[i] > 0) keys.push_back(key(i));
+    if (keys.empty()) return table;
+    distinct(keys);
+    std::vector<size_t> index(static_cast<size_t>(end - start));
+    for (int64_t i = start; i < end; ++i)
+        if (dp[i] > 0) index[static_cast<size_t>(i - start)] = rank(keys, key(i));
+
+    struct Pair {
+        size_t k, r, d;
+        double comb;
+    };
+    std::vector<int32_t> terms;
+    for (const uint64_t p : keys) {
+        const int d = static_cast<int>(p >> 32), k = static_cast<int32_t>(p);
+        terms.insert(terms.end(), {k, d - k, d});
     }
-    const bool use_lut = (max_d > 0) && (max_d <= kLutMaxDepth) &&
-                         (n_grid * static_cast<size_t>(max_d + 1) <= kLutMaxEntries) &&
-                         std::isfinite(conc);
-    const bool is_bb = (conc > 0.0 && conc < 1.0e7);
-    const size_t stride = use_lut ? static_cast<size_t>(max_d + 1) : 0;
-
-    std::vector<double> lg_fac;
-    std::vector<double> lg_dab;
-    std::vector<double> lg_a;
-    std::vector<double> lg_b;
-    std::vector<double> log_pm;
-    std::vector<double> log_pmin;
-    std::vector<uint8_t> is_half;
-    if (use_lut) {
-        lg_fac.resize(stride, 0.0);
-        for (size_t k = 1; k < stride; ++k) {
-            lg_fac[k] = std::lgamma(static_cast<double>(k) + 1.0);
-        }
-        is_half.resize(n_grid, 0);
-        if (is_bb) {
-            lg_dab.resize(stride, 0.0);
-            const double lg_c = std::lgamma(conc);
-            for (size_t d = 1; d < stride; ++d) {
-                lg_dab[d] = std::lgamma(static_cast<double>(d) + conc) - lg_c;
-            }
-            lg_a.resize(n_grid * stride, 0.0);
-            lg_b.resize(n_grid * stride, 0.0);
-            for (size_t g = 0; g < n_grid; ++g) {
-                constexpr double kPmLo = 0.5;  // Folded major-allele frequency domain lower bound
-                constexpr double kPmHi = 1.0 - 1.0e-12;  // Avoid log(0) at degenerate p_major = 1
-                double pm = std::clamp(p_grid[g], kPmLo, kPmHi);
-                double pmin = 1.0 - pm;
-                if (pm == 0.5) is_half[g] = 1;
-                constexpr double kBetaShapeLo = 1.0e-300;  // Strict positivity floor for lgamma shape argument
-                double a = std::isfinite(pm * conc) ? std::max(pm * conc, kBetaShapeLo) : kBetaShapeLo;
-                double b = std::isfinite(pmin * conc) ? std::max(pmin * conc, kBetaShapeLo) : kBetaShapeLo;
-                const double lga0 = std::lgamma(a);
-                const double lgb0 = std::lgamma(b);
-                double* row_a = lg_a.data() + g * stride;
-                double* row_b = lg_b.data() + g * stride;
-                for (size_t k = 1; k < stride; ++k) {
-                    const double dk = static_cast<double>(k);
-                    row_a[k] = std::lgamma(dk + a) - lga0;
-                    row_b[k] = std::lgamma(dk + b) - lgb0;
-                }
-            }
-        } else {
-            log_pm.resize(n_grid, 0.0);
-            log_pmin.resize(n_grid, 0.0);
-            for (size_t g = 0; g < n_grid; ++g) {
-                constexpr double kPmLo = 0.5;  // Folded major-allele frequency domain lower bound
-                constexpr double kPmHi = 1.0 - 1.0e-12;  // Avoid log(0) at degenerate p_major = 1
-                double pm = std::clamp(p_grid[g], kPmLo, kPmHi);
-                if (pm == 0.5) is_half[g] = 1;
-                log_pm[g] = std::log(pm);
-                log_pmin[g] = std::log1p(-pm);
-            }
-        }
+    distinct(terms);
+    std::vector<Pair> pairs;
+    pairs.reserve(keys.size());
+    for (const uint64_t p : keys) {
+        const int d = static_cast<int>(p >> 32), k = static_cast<int32_t>(p);
+        const double comb = std::lgamma(d + 1.) - std::lgamma(k + 1.) - std::lgamma(d - k + 1.);
+        pairs.push_back({rank(terms, k), rank(terms, d - k), rank(terms, d), comb});
     }
+    std::vector<uint64_t>().swap(keys);
 
-    constexpr double kSwLo = 1.0e-12;  // Avoid log(0) at zero switch error
-    constexpr double kSwHi = 0.5;  // Maximum random-phase switch rate
-    double sw = std::clamp(switch_err, kSwLo, kSwHi);
-    const double log_stay = std::log1p(-sw);
-    const double log_flip = std::log(sw);
-
-    size_t total_jobs = n_segs * n_grid;
+    const bool bb = std::isfinite(conc) && conc > 0.0 && conc < 1.0e7;
+    const double sw = std::clamp(switch_err, 1.0e-12, 0.5);
+    const double stay = std::log1p(-sw), flip = std::log(sw);
+    const int nt = static_cast<int>(std::min(n_grid, static_cast<size_t>(solvus::effective_threads(threads))));
+    struct Terms { double major, minor, total; };
+    struct Emission { double major, minor; };
+    struct Column {
+        std::vector<Terms> factor;
+        std::vector<Emission> values;
+    };
+    std::vector<Column> columns(static_cast<size_t>(nt));
+    for (auto& x : columns) {
+        x.factor.resize(terms.size());
+        x.values.resize(pairs.size());
+    }
+    // One column per worker, not one copy per grid point. All copies of
+    // the same observation have exactly the same emission at fixed p.
 #ifdef _OPENMP
-    int nt = solvus::effective_threads(threads);
-#pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
-    for (size_t job = 0; job < total_jobs; ++job) {
-        size_t s = job / n_grid;
-        size_t g = job % n_grid;
-        int64_t lo = seg_offsets[s];
-        int64_t hi = seg_offsets[s + 1];
-        size_t m = (hi > lo) ? static_cast<size_t>(hi - lo) : 0;
-        if (m == 0) {
-            table[job] = 0.0;
-        } else if (!use_lut) {
-            if (is_phased) {
-                table[job] = phased_baf_loglik(alt + lo, dp + lo, ps + lo, phase + lo, m, p_grid[g], switch_err, conc);
-            } else {
-                table[job] = unphased_baf_loglik(alt + lo, dp + lo, m, p_grid[g], conc);
+    for (size_t g = 0; g < n_grid; ++g) {
+#ifdef _OPENMP
+        auto& column = columns[static_cast<size_t>(omp_get_thread_num())];
+#else
+        auto& column = columns[0];
+#endif
+        const double pm = std::clamp(p_grid[g], 0.5, 1.0 - 1e-12);
+        auto& f = column.factor;
+        if (bb) {
+            const double a = pm * conc, b = (1 - pm) * conc;
+            const auto lg = [](double z) {
+#if defined(__GLIBC__)
+                int sign;
+                return ::lgamma_r(z, &sign);
+#else
+                return std::lgamma(z);
+#endif
+            };
+            // A subnormal product pc can round to zero. In that domain
+            // log Gamma(1 + pc) rounds to zero at the scale of log(pc).
+            // Separate the first factor rather than changing either shape.
+            const auto shape = [&](double x, double p) {
+                if (x >= std::numeric_limits<double>::min()) return lg(x);
+                return -(std::log(p) + std::log(conc));
+            };
+            const double la = shape(a, pm), lb = shape(b, 1 - pm), lab = shape(conc, 1);
+            for (size_t j = 0; j < terms.size(); ++j) {
+                const double n = terms[j];
+                if (n == 0) f[j] = {};
+                else f[j] = {lg(n + a) - la, lg(n + b) - lb, lg(n + conc) - lab};
             }
-        } else if (!is_phased) {
-            double total = 0.0;
-            const bool half = (is_half[g] != 0);
-            if (is_bb) {
-                const double* row_a = lg_a.data() + g * stride;
-                const double* row_b = lg_b.data() + g * stride;
-                for (int64_t i = lo; i < hi; ++i) {
-                    int d = dp[i];
-                    if (d <= 0) continue;
-                    int k = std::clamp(static_cast<int>(alt[i]), 0, d);
-                    int r = d - k;
-                    double base = lg_fac[d] - lg_fac[k] - lg_fac[r] - lg_dab[d];
-                    double e0 = row_a[k] + row_b[r];
-                    if (half) {
-                        total += base + e0;
-                    } else {
-                        double e1 = row_a[r] + row_b[k];
-                        total += base + logsumexp2(kLogHalf + e0, kLogHalf + e1);
-                    }
-                }
-            } else {
-                const double lpm = log_pm[g];
-                const double lpn = log_pmin[g];
-                for (int64_t i = lo; i < hi; ++i) {
-                    int d = dp[i];
-                    if (d <= 0) continue;
-                    int k = std::clamp(static_cast<int>(alt[i]), 0, d);
-                    int r = d - k;
-                    double base = lg_fac[d] - lg_fac[k] - lg_fac[r];
-                    if (half) {
-                        total += base + static_cast<double>(d) * lpm;
-                    } else {
-                        double e0 = static_cast<double>(k) * lpm + static_cast<double>(r) * lpn;
-                        double e1 = static_cast<double>(r) * lpm + static_cast<double>(k) * lpn;
-                        total += base + logsumexp2(kLogHalf + e0, kLogHalf + e1);
-                    }
-                }
-            }
-            table[job] = total;
         } else {
-            double total = 0.0;
-            bool in_block = false;
-            int64_t prev_ps = 0;
-            double a0 = 0.0;
-            double a1 = 0.0;
-            const double* row_a = is_bb ? (lg_a.data() + g * stride) : nullptr;
-            const double* row_b = is_bb ? (lg_b.data() + g * stride) : nullptr;
-            const double lpm = is_bb ? 0.0 : log_pm[g];
-            const double lpn = is_bb ? 0.0 : log_pmin[g];
-            for (int64_t i = lo; i < hi; ++i) {
-                int d = dp[i];
-                if (d <= 0) continue;
-                int k = std::clamp(static_cast<int>(alt[i]), 0, d);
-                int r = d - k;
-                double e_maj = 0.0;
-                double e_min = 0.0;
-                if (is_bb) {
-                    double base = lg_fac[d] - lg_fac[k] - lg_fac[r] - lg_dab[d];
-                    e_maj = base + row_a[k] + row_b[r];
-                    e_min = base + row_a[r] + row_b[k];
-                } else {
-                    double base = lg_fac[d] - lg_fac[k] - lg_fac[r];
-                    e_maj = base + static_cast<double>(k) * lpm + static_cast<double>(r) * lpn;
-                    e_min = base + static_cast<double>(r) * lpm + static_cast<double>(k) * lpn;
-                }
-                int64_t blk = ps[i];
-                int ph = (phase[i] != 0) ? 1 : 0;
-                double e0 = (ph == 0) ? e_maj : e_min;
-                double e1 = (ph == 0) ? e_min : e_maj;
-                if (blk <= 0) {
-                    if (in_block) {
-                        total += logsumexp2(a0, a1);
-                        in_block = false;
-                    }
-                    total += logsumexp2(kLogHalf + e0, kLogHalf + e1);
-                } else if (!in_block || blk != prev_ps) {
-                    if (in_block) total += logsumexp2(a0, a1);
-                    a0 = kLogHalf + e0;
-                    a1 = kLogHalf + e1;
-                    prev_ps = blk;
-                    in_block = true;
-                } else {
-                    double na0 = logsumexp2(a0 + log_stay, a1 + log_flip) + e0;
-                    double na1 = logsumexp2(a1 + log_stay, a0 + log_flip) + e1;
-                    a0 = na0;
-                    a1 = na1;
-                }
+            const double yes = std::log(pm), no = std::log1p(-pm);
+            for (size_t j = 0; j < terms.size(); ++j)
+                f[j] = {terms[j] * yes, terms[j] * no, 0};
+        }
+        auto& v = column.values;
+        for (size_t j = 0; j < pairs.size(); ++j) {
+            const auto [k, r, d, comb] = pairs[j];
+            const double base = comb - f[d].total;
+            if (is_phased) {
+                v[j] = {base + f[k].major + f[r].minor, base + f[r].major + f[k].minor};
+            } else if (pm == 0.5) {
+                v[j].major = base + (bb ? f[k].major + f[r].minor : f[d].major);
+            } else {
+                const double u = f[k].major + f[r].minor, w = f[r].major + f[k].minor;
+                v[j].major = base + logsumexp2(kLogHalf + u, kLogHalf + w);
             }
-            if (in_block) total += logsumexp2(a0, a1);
-            table[job] = total;
+        }
+        for (size_t s = 0; s < n_segs; ++s) {
+            double sum = 0, a0 = 0, a1 = 0;
+            int64_t prev = 0;
+            for (int64_t i = seg_offsets[s]; i < seg_offsets[s + 1]; ++i) {
+                if (dp[i] <= 0) continue;
+                const auto e = v[index[static_cast<size_t>(i - start)]];
+                if (!is_phased) {
+                    sum += e.major;
+                    continue;
+                }
+                const int64_t block = ps[i];
+                const double u = phase[i] ? e.minor : e.major, w = phase[i] ? e.major : e.minor;
+                if (block <= 0 || block != prev) {
+                    if (prev > 0) sum += logsumexp2(a0, a1);
+                    if (block > 0) {
+                        a0 = kLogHalf + u;
+                        a1 = kLogHalf + w;
+                    } else sum += logsumexp2(kLogHalf + u, kLogHalf + w);
+                } else {
+                    const double left = logsumexp2(a0 + stay, a1 + flip) + u;
+                    a1 = logsumexp2(a1 + stay, a0 + flip) + w;
+                    a0 = left;
+                }
+                prev = block;
+            }
+            if (prev > 0) sum += logsumexp2(a0, a1);
+            table[s * n_grid + g] = sum;
         }
     }
     return table;

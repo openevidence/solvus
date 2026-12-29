@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+import os
+from pathlib import Path
+from typing import Any, Sequence
 
 import numpy as np
+
+from solvus._pbx import PbxError, PbxReader, is_pbx_source
 try:
     from . import _core
 except Exception:
@@ -415,11 +419,268 @@ def _empty_result(n_cells: int, warnings: list[str]) -> dict[str, Any]:
     }
 
 
+
+def _to_dense_f64(mat: Any) -> np.ndarray:
+    """Convert a dense array or scipy.sparse matrix to a float64 2D ndarray."""
+    if hasattr(mat, "toarray") and callable(mat.toarray):
+        return np.asarray(mat.toarray(), dtype=np.float64)
+    return np.asarray(mat, dtype=np.float64)
+
+
+def _load_gene_coords_map(
+    gene_coords: dict[str, tuple[str, float]] | str | os.PathLike[str],
+) -> dict[str, tuple[str, float]]:
+    """Load gene -> (chrom, midpoint_pos) from a dict or TSV/BED file (gene, chrom, start[, end])."""
+    if isinstance(gene_coords, dict):
+        return {str(k): (str(v[0]), float(v[1])) for k, v in gene_coords.items()}
+    out: dict[str, tuple[str, float]] = {}
+    with open(os.fspath(gene_coords), "r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split("\t")
+            if len(parts) < 3:
+                continue
+            # Support both (gene, chrom, start[, end]) and BED-like (chrom, start, end, gene)
+            if parts[0].lower() in ("gene", "gene_name", "gene_id", "chrom", "chr"):
+                continue
+            try:
+                pos_a = float(parts[1])
+                pos_b = float(parts[2])
+                if len(parts) >= 4:
+                    out[parts[3]] = (parts[0], 0.5 * (pos_a + pos_b))
+                continue
+            except ValueError:
+                pass
+            try:
+                start = float(parts[2])
+                end = float(parts[3]) if len(parts) >= 4 else start
+                out[parts[0]] = (parts[1], 0.5 * (start + end))
+            except ValueError:
+                continue
+    return out
+
+
+def _read_pbx_gene_coords(
+    reader: PbxReader,
+    gene_chr: np.ndarray | None,
+    gene_pos: np.ndarray | None,
+    gene_coords: dict[str, tuple[str, float]] | str | os.PathLike[str] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve (gene_chr, gene_pos, keep_mask) from explicit arrays, PBX gene blocks, or gene_coords map."""
+    n_genes = reader.n_genes
+    if gene_chr is not None and gene_pos is not None:
+        return (
+            np.asarray(gene_chr, dtype=str).ravel(),
+            np.asarray(gene_pos, dtype=np.float64).ravel(),
+            np.ones(n_genes, dtype=bool),
+        )
+    gcols = set(reader.gene_columns)
+    chr_key = next((k for k in ("chrom", "chr", "chromosome") if k in gcols), None)
+    if chr_key is not None and ("pos" in gcols or "mid" in gcols or ("start" in gcols and "end" in gcols) or "start" in gcols):
+        gchr = np.asarray(reader.gene_column(chr_key), dtype=str).ravel()
+        if "pos" in gcols:
+            gpos = np.asarray(reader.gene_column("pos"), dtype=np.float64).ravel()
+        elif "mid" in gcols:
+            gpos = np.asarray(reader.gene_column("mid"), dtype=np.float64).ravel()
+        elif "start" in gcols and "end" in gcols:
+            gpos = 0.5 * (
+                np.asarray(reader.gene_column("start"), dtype=np.float64).ravel()
+                + np.asarray(reader.gene_column("end"), dtype=np.float64).ravel()
+            )
+        else:
+            gpos = np.asarray(reader.gene_column("start"), dtype=np.float64).ravel()
+        keep = (gchr != "") & np.isfinite(gpos)
+        return gchr[keep], gpos[keep], keep
+    if gene_coords is not None:
+        cmap = _load_gene_coords_map(gene_coords)
+        names = reader.gene_names()
+        ids = reader.gene_ids()
+        gchr_l: list[str] = []
+        gpos_l: list[float] = []
+        keep = np.zeros(n_genes, dtype=bool)
+        for i, (nm, gid) in enumerate(zip(names, ids)):
+            hit = cmap.get(nm) or cmap.get(gid)
+            if hit is not None:
+                keep[i] = True
+                gchr_l.append(hit[0])
+                gpos_l.append(hit[1])
+        if not np.any(keep):
+            raise ValueError("gene_coords matched zero genes in the .pbx file")
+        return np.asarray(gchr_l, dtype=str), np.asarray(gpos_l, dtype=np.float64), keep
+    raise ValueError(
+        "PBX input has no gene/chrom + gene/pos (or gene/start, gene/end) blocks; "
+        "pass gene_chr and gene_pos or gene_coords."
+    )
+
+
+def load_pbx_sccnv(
+    source: str | os.PathLike[str] | PbxReader,
+    *,
+    ref_source: str | os.PathLike[str] | PbxReader | None = None,
+    ref_column: str | None = None,
+    ref_values: Sequence[Any] | None = None,
+    gene_chr: np.ndarray | None = None,
+    gene_pos: np.ndarray | None = None,
+    gene_coords: dict[str, tuple[str, float]] | str | os.PathLike[str] | None = None,
+    ref_clusters: np.ndarray | None = None,
+    load_ref: bool = True,
+) -> dict[str, Any]:
+    """Load query/reference CSR matrices, gene coordinates, and metadata from PBX v1 (.pbx) file(s) or URL(s)."""
+    own_q = not isinstance(source, PbxReader)
+    rq = PbxReader(source) if own_q else source
+    try:
+        Xq_csr = rq.read_counts_csr()
+        gchr, gpos, keep = _read_pbx_gene_coords(rq, gene_chr, gene_pos, gene_coords)
+        q_names = rq.gene_names()
+        q_ids = rq.gene_ids()
+        q_barcodes = rq.barcodes()
+
+        if not load_ref:
+            if not np.all(keep):
+                Xq_csr = Xq_csr[:, keep]
+            return {
+                "X_query": Xq_csr,
+                "X_ref": None,
+                "gene_chr": gchr,
+                "gene_pos": gpos,
+                "ref_clusters": ref_clusters,
+                "query_barcodes": q_barcodes,
+                "ref_barcodes": [],
+            }
+        elif ref_source is not None:
+            own_r = not isinstance(ref_source, PbxReader)
+            rr = PbxReader(ref_source) if own_r else ref_source
+            try:
+                Xr_csr = rr.read_counts_csr()
+                r_names = rr.gene_names()
+                r_ids = rr.gene_ids()
+                if r_names == q_names or r_ids == q_ids:
+                    if not np.all(keep):
+                        Xq_csr = Xq_csr[:, keep]
+                        Xr_csr = Xr_csr[:, keep]
+                else:
+                    # Align reference genes onto kept query genes by gene_name then gene_id
+                    r_idx_by_name = {g: i for i, g in enumerate(r_names)}
+                    r_idx_by_id = {g: i for i, g in enumerate(r_ids)}
+                    q_keep_idx, r_keep_idx, c_keep = [], [], []
+                    for pos_k, i in enumerate(np.flatnonzero(keep)):
+                        j = r_idx_by_name.get(q_names[i], r_idx_by_id.get(q_ids[i]))
+                        if j is not None:
+                            q_keep_idx.append(int(i))
+                            r_keep_idx.append(int(j))
+                            c_keep.append(pos_k)
+                    if not q_keep_idx:
+                        raise ValueError("Query and reference .pbx files share zero genes")
+                    Xq_csr = Xq_csr[:, q_keep_idx]
+                    Xr_csr = Xr_csr[:, r_keep_idx]
+                    gchr = gchr[c_keep]
+                    gpos = gpos[c_keep]
+                rc = ref_clusters
+                if rc is None:
+                    for col in ("cluster", "cell_type"):
+                        if col in rr.cell_columns:
+                            rc = np.asarray(rr.cell_column(col))
+                            break
+                return {
+                    "X_query": Xq_csr,
+                    "X_ref": Xr_csr,
+                    "gene_chr": gchr,
+                    "gene_pos": gpos,
+                    "ref_clusters": rc,
+                    "query_barcodes": q_barcodes,
+                    "ref_barcodes": rr.barcodes(),
+                }
+            finally:
+                if own_r:
+                    rr.close()
+
+        # Single .pbx file split into reference vs query cells via ref_column + ref_values
+        if not np.all(keep):
+            Xq_csr = Xq_csr[:, keep]
+        if ref_column is None:
+            for cand in ("cell_type", "cluster"):
+                if cand in rq.cell_columns:
+                    ref_column = cand
+                    break
+        if ref_column is None or ref_values is None:
+            raise ValueError(
+                "Single-.pbx scCNV requires ref_source (a normal .pbx) or ref_column + ref_values "
+                "identifying diploid reference cells."
+            )
+        labels = np.asarray(rq.cell_column(ref_column))
+        val_set = {str(v) for v in ref_values}
+        is_ref = np.asarray([str(x) in val_set for x in labels], dtype=bool)
+        if not np.any(is_ref) or np.all(is_ref):
+            raise ValueError(
+                f"ref_column={ref_column!r} with ref_values={sorted(val_set)!r} must select "
+                f"both reference and query cells (selected {int(is_ref.sum())}/{labels.size})"
+            )
+        rc = ref_clusters
+        if rc is None:
+            for col in ("cluster", "cell_type"):
+                if col in rq.cell_columns:
+                    rc = np.asarray(rq.cell_column(col))[is_ref]
+                    break
+        return {
+            "X_query": Xq_csr[~is_ref],
+            "X_ref": Xq_csr[is_ref],
+            "gene_chr": gchr,
+            "gene_pos": gpos,
+            "ref_clusters": rc,
+            "query_barcodes": [b for b, m in zip(q_barcodes, ~is_ref) if m],
+            "ref_barcodes": [b for b, m in zip(q_barcodes, is_ref) if m],
+        }
+    finally:
+        if own_q:
+            rq.close()
+
+
+def call_sc_cnv_pbx(
+    source: str | os.PathLike[str] | PbxReader,
+    *,
+    ref_source: str | os.PathLike[str] | PbxReader | None = None,
+    ref_column: str | None = None,
+    ref_values: Sequence[Any] | None = None,
+    gene_chr: np.ndarray | None = None,
+    gene_pos: np.ndarray | None = None,
+    gene_coords: dict[str, tuple[str, float]] | str | os.PathLike[str] | None = None,
+    allele_chr: np.ndarray | None = None,
+    allele_dp: np.ndarray | None = None,
+    allele_alt: np.ndarray | None = None,
+    ref_clusters: np.ndarray | None = None,
+    threads: int = 1,
+) -> dict[str, Any]:
+    """Call single-cell CNVs directly from PBX v1 (.pbx) local file(s), HTTP(S) Range URL(s), or PbxReader."""
+    loaded = load_pbx_sccnv(
+        source,
+        ref_source=ref_source,
+        ref_column=ref_column,
+        ref_values=ref_values,
+        gene_chr=gene_chr,
+        gene_pos=gene_pos,
+        gene_coords=gene_coords,
+        ref_clusters=ref_clusters,
+    )
+    return call_sc_cnv(
+        loaded["X_query"],
+        loaded["X_ref"],
+        loaded["gene_chr"],
+        loaded["gene_pos"],
+        allele_chr=allele_chr,
+        allele_dp=allele_dp,
+        allele_alt=allele_alt,
+        ref_clusters=loaded["ref_clusters"],
+        threads=threads,
+    )
+
+
 def call_sc_cnv(
-    X_query: np.ndarray,
-    X_ref: np.ndarray,
-    gene_chr: np.ndarray,
-    gene_pos: np.ndarray,
+    X_query: Any,
+    X_ref: Any = None,
+    gene_chr: np.ndarray | None = None,
+    gene_pos: np.ndarray | None = None,
     *,
     allele_chr: np.ndarray | None = None,
     allele_dp: np.ndarray | None = None,
@@ -435,10 +696,29 @@ def call_sc_cnv(
     on their allele counts alone. calls[*]["cell_fraction"] is computed over the observed (fitted) query cells.
     """
     del threads
-    Xq = np.asarray(X_query, dtype=np.float64)
-    Xr = np.asarray(X_ref, dtype=np.float64)
-    gchr = np.asarray(gene_chr, dtype=str).ravel()
-    gpos = np.asarray(gene_pos, dtype=np.float64).ravel()
+    if is_pbx_source(X_query):
+        ref_is_external_array = X_ref is not None and not is_pbx_source(X_ref)
+        loaded = load_pbx_sccnv(
+            X_query,
+            ref_source=X_ref if (X_ref is not None and is_pbx_source(X_ref)) else None,
+            gene_chr=gene_chr,
+            gene_pos=gene_pos,
+            ref_clusters=ref_clusters,
+            load_ref=not ref_is_external_array,
+        )
+        Xq = _to_dense_f64(loaded["X_query"])
+        Xr = _to_dense_f64(X_ref) if ref_is_external_array else _to_dense_f64(loaded["X_ref"])
+        gchr = loaded["gene_chr"]
+        gpos = loaded["gene_pos"]
+        if ref_clusters is None:
+            ref_clusters = loaded["ref_clusters"]
+    else:
+        if X_ref is None or gene_chr is None or gene_pos is None:
+            raise ValueError("X_ref, gene_chr, and gene_pos are required for non-.pbx inputs")
+        Xq = _to_dense_f64(X_query)
+        Xr = _to_dense_f64(X_ref)
+        gchr = np.asarray(gene_chr, dtype=str).ravel()
+        gpos = np.asarray(gene_pos, dtype=np.float64).ravel()
     if not (np.all(np.isfinite(Xq)) and np.all(np.isfinite(Xr)) and np.all(np.isfinite(gpos))):
         raise ValueError("Non-finite value (NaN/Inf) in call_sc_cnv input arrays")
     if np.any(Xq < 0.0) or np.any(Xr < 0.0):

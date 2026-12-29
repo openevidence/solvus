@@ -115,6 +115,7 @@ def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, shar
     kept: of the molecules of the second copy, those that the tumour and the normal still have; long: bases of a molecule that is
     read from one end to the other, 0: pairs of reads; old: inherited edits to plant, and on which copy each is, 2 for both; slips:
     how many times as often repeats stutter in either library; damaged: of the C on one strand of a molecule, those read as T"""
+
     rng = np.random.default_rng(seed)
     ref, where, born, taken = person(rng, size, repeats, het)
     planted = [left_most(ref, e) for e in extra]

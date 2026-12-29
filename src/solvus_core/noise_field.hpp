@@ -1078,7 +1078,10 @@ class NoiseField {
     std::array<double, kClasses6> spec_s{}, spec_n{}, spec_m{};
     std::array<std::array<std::array<double, kClasses6>, kNoiseClasses>, kStates>
         spec_a{};                              // share of each substitution class
-    double prefer[kNoiseClasses][kMaxLevels];  // m: relative visibility of an artifact by read level
+    double prefer[kNoiseClasses][kMaxLevels];   // m: relative visibility of an artifact by read level
+    double bq_pos[2][kMaxLevels];               // continuous monotone library-intrinsic BQ coordinate in [l, kLevels[kBaseQ]-1]
+    double prefer_bq[2][kMaxLevels];            // log-linear interpolation of prefer[1] at bq_pos[w][l]
+    double pref_at(int w, int k, int l) const { return k == 1 ? prefer_bq[w][l] : prefer[k][l]; }
     struct PlaceLaw {
         std::array<double, 12> repeat{};
         std::array<double, 4> mapping{};
@@ -1365,7 +1368,7 @@ class NoiseField {
     };
     enum Real { rSomatic, rHet, rHom, rPrivate, rMirror, rMosaic, rYoung };  // of Work::real
     // logarithms that change once per round
-    Row kFraction, cell_width, log_prefer[kNoiseClasses][kMaxLevels], log_somatic, log_private, log_mirror, log_mosaic,
+    Row kFraction, cell_width, log_prefer[kNoiseClasses][kMaxLevels], log_prefer_bq[2][kMaxLevels], log_somatic, log_private, log_mirror, log_mosaic,
         log_young, log_hom_row, log_het_t, log_het_n, log_artifact[kStates][kNoiseClasses];
     // Within a class of substitutions, how often events occur in a sequence context against how often that context
     // does: by the base on either side, or how long the runs there are, on the strand that has the pyrimidine
@@ -1423,6 +1426,7 @@ class NoiseField {
     // P(it shows the allele) / P(it does not carry the event)
     static constexpr int kFirstRow[kNoiseClasses + 1] = {0, 1, 9, 13, 16, 19, 24, 28, 31, 33, 35};
     std::vector<Row> gain;
+    std::vector<Row> gain_bq[2];
     int rate_used[2] = {0, kRateBins - 1};
     void prepare();
     // A byte for every level of every covariate, 44 of them in six words: adding the words of a molecule counts it
@@ -1585,7 +1589,7 @@ inline double NoiseField::visibility(int k, int w) const {
     double h = 0;
     const int ax = kClass[k].axis;
     for (int x = 0; x < kLevels[ax]; ++x)
-        h += level_share[w][ax][x] * (k >= 8 ? .5 * (prefer[k][0] + prefer[k][1]) : prefer[k][x]);
+        h += level_share[w][ax][x] * (k >= 8 ? .5 * (prefer[k][0] + prefer[k][1]) : pref_at(w, k, x));
     return h;
 }
 // Events per base at every fraction, from those seen there (n: with what is expected beforehand, prior_weight() or so many
@@ -1698,6 +1702,15 @@ inline void NoiseField::setup() {
         credible_share[w] = good / all;
         for (auto& a : level_share[w])
             for (double& x : a) x /= all;
+        double s_bq = 0, upper_bq = 0;
+        for (int j = 0; j < kLevels[kBaseQ]; ++j) s_bq += level_share[w][kBaseQ][j];
+        for (int j = kLevels[kBaseQ] - 1; j >= 0; --j) {
+            const double y = s_bq > 0 ? std::max(static_cast<double>(j), (kLevels[kBaseQ] - 1) * (1.0 - upper_bq))
+                                      : static_cast<double>(j);
+            bq_pos[w][j] = y;
+            if (s_bq > 0) upper_bq += level_share[w][kBaseQ][j] / s_bq;
+        }
+        for (int j = kLevels[kBaseQ]; j < kMaxLevels; ++j) bq_pos[w][j] = static_cast<double>(j);
     }
     {
         double gc = 0, at = 0;
@@ -1757,6 +1770,17 @@ inline void NoiseField::setup() {
         for (int l = 0; l < kMaxLevels; ++l) {
             const int n = k ? kLevels[kClass[k].axis] : 1, good = kClass[k].dir > 0 ? n - 1 - l : l;
             prefer[k][l] = k && l < n ? std::pow(kContrast, static_cast<double>(good) / (n - 1)) : 1.0;
+            if (k == 1 && l == kMaxLevels - 1) {
+                for (int w = 0; w < 2; ++w)
+                    for (int j = 0; j < kMaxLevels; ++j) {
+                        const double y = bq_pos[w][j];
+                        const int i0 = std::min(kLevels[kBaseQ] - 2, std::max(0, static_cast<int>(std::floor(y))));
+                        const double a = std::clamp(y - i0, 0.0, 1.0);
+                        prefer_bq[w][j] = j < kLevels[kBaseQ]
+                            ? std::exp((1.0 - a) * std::log(std::max(1e-12, prefer[1][i0])) + a * std::log(std::max(1e-12, prefer[1][i0 + 1])))
+                            : prefer[1][j];
+                    }
+            }
         }
     lay_out();
     std::fill(shape, shape + kErrorKinds, 1.0);
@@ -2330,10 +2354,25 @@ inline void NoiseField::prepare() {
     for (int k = 0; k < kNoiseClasses; ++k)
         for (int l = 0; l < kMaxLevels; ++l)
             log_prefer[k][l] = row_of([&](int g) { return std::log1p(-std::min(.999, kF[g] * prefer[k][l])); }, 0.0);
+    for (int w = 0; w < 2; ++w) {
+        for (int l = 0; l < kMaxLevels; ++l) {
+            if (l < kLevels[kBaseQ]) {
+                const double y = bq_pos[w][l];
+                const int i0 = std::min(kLevels[kBaseQ] - 2, std::max(0, static_cast<int>(std::floor(y))));
+                const double a = std::clamp(y - i0, 0.0, 1.0);
+                prefer_bq[w][l] = std::exp((1.0 - a) * std::log(std::max(1e-12, prefer[1][i0])) +
+                                           a * std::log(std::max(1e-12, prefer[1][i0 + 1])));
+            } else {
+                prefer_bq[w][l] = prefer[1][l];
+            }
+            log_prefer_bq[w][l] = row_of([&](int g) { return std::log1p(-std::min(.999, kF[g] * prefer_bq[w][l])); }, 0.0);
+        }
+        gain_bq[w].resize(static_cast<size_t>(kRateBins * kLevels[kBaseQ]));
+    }
     gain.resize(static_cast<size_t>(kRateBins * kFirstRow[kNoiseClasses]));
     const RateScale& scale = rate_scale();
     NOISE_OMP(omp parallel for schedule(static) num_threads(nt))
-    for (int b = rate_used[0]; b <= rate_used[1]; ++b)
+    for (int b = rate_used[0]; b <= rate_used[1]; ++b) {
         for (int k = 0; k < kNoiseClasses; ++k)
             for (int l = kFirstRow[k]; l < kFirstRow[k + 1]; ++l) {
                 Row& r = gain[static_cast<size_t>(b * kFirstRow[kNoiseClasses] + l)];
@@ -2345,6 +2384,18 @@ inline void NoiseField::prepare() {
                 }
                 for (int g = kGrid; g < kRow; ++g) r[g] = 0;
             }
+        for (int w = 0; w < 2; ++w)
+            for (int l = 0; l < kLevels[kBaseQ]; ++l) {
+                Row& r = gain_bq[w][static_cast<size_t>(b * kLevels[kBaseQ] + l)];
+                const Row& q = log_prefer_bq[w][l];
+                const double m = prefer_bq[w][l], e = scale.rate[b];
+                for (int g = 0; g < kRow; ++g) {
+                    const double f = std::min(.999, (g < kGrid ? kF[g] : .5) * m);
+                    r[g] = quick_log(f + (1 - f) * e) - q[g];
+                }
+                for (int g = kGrid; g < kRow; ++g) r[g] = 0;
+            }
+    }
     for (int c = 0; c < kClasses6; ++c) {
         log_spec_s[c] = std::log(relative(spec_s, c));
         log_spec_n[c] = std::log(relative(spec_n, c));
@@ -2642,16 +2693,17 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
                 const int y = kFlip[v] ? 1 - x : x;
                 const double t = ax < 0 ? n[l] : w.all[l][ax][x];
                 if (t <= 0) continue;
-                m += t * prefer[cls][y];
-                const Row& q = log_prefer[cls][y];
+                m += t * (cls == 1 ? prefer_bq[l][x] : prefer[cls][y]);
+                const Row& q = cls == 1 ? log_prefer_bq[l][x] : log_prefer[cls][y];
                 row_axpy(silent.v, q.v, t, kRow);
             }
             seen_by[v] += m;
             for (int g = 0; g < kRow; ++g) shows[g] = silent[g] - honest;
             for (const auto& q : w.alt[l]) {
                 const int x = ax < 0 ? 0 : level(q.code, ax);
-                const Row& add = gain[static_cast<size_t>(q.bin * kFirstRow[kNoiseClasses] + kFirstRow[cls] +
-                                                          (kFlip[v] ? 1 - x : x))];
+                const Row& add = cls == 1
+                    ? gain_bq[l][static_cast<size_t>(q.bin * kLevels[kBaseQ] + x)]
+                    : gain[static_cast<size_t>(q.bin * kFirstRow[kNoiseClasses] + kFirstRow[cls] + (kFlip[v] ? 1 - x : x))];
                 row_axpy(shows.v, add.v, q.n, kRow);
             }
             // The copy likelihood reads the correction at just one fraction.
@@ -2926,14 +2978,35 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
             for (int g = 0; g < kGrid; ++g) xf[g] = x[g] * kF[g];
             const double f = u * lane_sum(xf, kGrid) / r;
             for (int l = st == kNormalOnly; l < 2; ++l) {
-                for (int z = 0; z < kLevels[ax]; ++z) {
-                    const int y = kFlip[v] ? 1 - z : z;
-                    t.den[k][y] += r * std::min(.999, f * prefer[k][y]) * w.all[l][ax][z];
-                }
-                for (const auto& g : w.alt[l]) {
-                    const int z = level(g.code, ax), y = kFlip[v] ? 1 - z : z;
-                    const double m = std::min(.999, f * prefer[k][y]);
-                    t.num[k][y] += r * g.n * m / (m + (1 - m) * g.rate);
+                if (k == 1) {
+                    for (int z = 0; z < kLevels[ax]; ++z) {
+                        const double pos = bq_pos[l][z];
+                        const int i0 = std::min(kLevels[kBaseQ] - 2, std::max(0, static_cast<int>(std::floor(pos))));
+                        const double a = std::clamp(pos - i0, 0.0, 1.0);
+                        const double add = r * std::min(.999, f * prefer_bq[l][z]) * w.all[l][ax][z];
+                        t.den[1][i0] += (1.0 - a) * add;
+                        t.den[1][i0 + 1] += a * add;
+                    }
+                    for (const auto& g : w.alt[l]) {
+                        const int z = level(g.code, ax);
+                        const double pos = bq_pos[l][z];
+                        const int i0 = std::min(kLevels[kBaseQ] - 2, std::max(0, static_cast<int>(std::floor(pos))));
+                        const double a = std::clamp(pos - i0, 0.0, 1.0);
+                        const double m = std::min(.999, f * prefer_bq[l][z]);
+                        const double add = r * g.n * m / (m + (1 - m) * g.rate);
+                        t.num[1][i0] += (1.0 - a) * add;
+                        t.num[1][i0 + 1] += a * add;
+                    }
+                } else {
+                    for (int z = 0; z < kLevels[ax]; ++z) {
+                        const int y = kFlip[v] ? 1 - z : z;
+                        t.den[k][y] += r * std::min(.999, f * prefer[k][y]) * w.all[l][ax][z];
+                    }
+                    for (const auto& g : w.alt[l]) {
+                        const int z = level(g.code, ax), y = kFlip[v] ? 1 - z : z;
+                        const double m = std::min(.999, f * prefer[k][y]);
+                        t.num[k][y] += r * g.n * m / (m + (1 - m) * g.rate);
+                    }
                 }
             }
         }
@@ -3539,8 +3612,8 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
     using ByClass = std::array<std::array<Spectrum, kNoiseClasses>, kStates>;
     ByClass got{}, due{};
     Spectrum got_s{}, due_s{}, got_n{}, due_n{};
-    const auto mean_pref = [&](int k, int l) {
-        return k == 0 ? 1.0 : k >= 8 ? .5 * (prefer[k][0] + prefer[k][1]) : prefer[k][l];
+    const auto mean_pref = [&](int lib_w, int k, int l) {
+        return k == 0 ? 1.0 : k >= 8 ? .5 * (prefer[k][0] + prefer[k][1]) : pref_at(lib_w, k, l);
     };
     const auto absent = [](int st, int w) {
         return (st == kTumourOnly && w == 1) || (st == kNormalOnly && w == 0);
@@ -3558,7 +3631,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
                 for (int l = 0; l < 2; ++l) {
                     double a = 0, b = 0;
                     for (int x = 0; x < kLevels[kClass[k].axis]; ++x) {
-                        a += level_share[l][kClass[k].axis][x] * mean_pref(k, x);
+                        a += level_share[l][kClass[k].axis][x] * mean_pref(l, k, x);
                         b += level_share[l][kClass[k].axis][x];
                     }
                     h[l] = a / std::max(1e-9, b);
@@ -3586,7 +3659,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
                              alone[static_cast<size_t>(st * kNoiseClasses + k)][g];
                     x += y * relative(spec_a[static_cast<size_t>(st)][static_cast<size_t>(k)], c);
                 }
-                for (int l = 0; l < (k ? kLevels[kClass[k].axis] : 1); ++l) rate[at(c, k, l)] = x * mean_pref(k, l);
+                for (int l = 0; l < (k ? kLevels[kClass[k].axis] : 1); ++l) rate[at(c, k, l)] = x * mean_pref(w, k, l);
             }
         }
         not_errors[w] = rate;
@@ -3629,8 +3702,8 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
                     if (absent(st, w)) continue;
                     double a = 0, b = 0;
                     for (int l = 0; l < (k ? kLevels[kClass[k].axis] : 1); ++l) {
-                        a += mean_pref(k, l) * s.got[at(c, k, l)];
-                        b += mean_pref(k, l) * s.due[at(c, k, l)];
+                        a += mean_pref(w, k, l) * s.got[at(c, k, l)];
+                        b += mean_pref(w, k, l) * s.due[at(c, k, l)];
                     }
                     const size_t ss = static_cast<size_t>(st), kk = static_cast<size_t>(k);
                     const double r = relative(spec_a[ss][kk], c);
@@ -3645,15 +3718,19 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
     // ---- does the sample hold a somatic population at all? log Bayes factor of some rate and spectrum against none
     // ----
     if (!admitted) {
-        double gain = t.gain, total = 0, price = 0;
-        for (size_t g = 0; g < kGrid; ++g) {
+        double gain = t.gain, total = 0, price = 0, p_sum = 0;
+        size_t lo_g = 0;
+        while (lo_g + 1 < static_cast<size_t>(kHalf) && kF[lo_g] * usual_tumour < 1) ++lo_g;
+        for (size_t g = lo_g; g < kGrid; ++g) {
             gain += somatic[g] * (got_s[g] - callable * detect_s[0][g] - due_s[g]);
             total += t.som[g] + somatic[g] * got_s[g];
+            p_sum += prior[g];
         }
         const double pt = digamma(total + 1);
         price += gamma_log(total + 1);
-        for (size_t g = 0; g < kGrid; ++g) {
-            const double r = t.som[g] + somatic[g] * got_s[g], a = std::max(1e-3, prior[g]);
+        for (size_t g = lo_g; g < kGrid; ++g) {
+            const double r = t.som[g] + somatic[g] * got_s[g],
+                         a = std::max(1e-3, p_sum > 0 ? prior[g] / p_sum : prior[g]);
             price += gamma_log(a) - gamma_log(a + r) + r * (digamma(a + r) - pt);
         }
         fit.log_evidence = gain - price + .5 * std::log(2 * M_PI / std::max(1.0, total)) -
@@ -3994,7 +4071,7 @@ inline void NoiseField::fit_availability(const double (*n)[kShares]) {
             for (int l = 0; l < kLevels[ax]; ++l) {
                 const double x = p.n[static_cast<size_t>(ax)][static_cast<size_t>(l)];
                 m += x;
-                h += x * prefer[k][l];
+                h += x * (molecules_at[0] * pref_at(0, k, l) + molecules_at[1] * pref_at(1, k, l)) / (molecules_at[0] + molecules_at[1]);
             }
             const int b = bin[i][static_cast<size_t>(k)] =
                 static_cast<uint8_t>(share_bin((h - good * m) / (1 - good), m));

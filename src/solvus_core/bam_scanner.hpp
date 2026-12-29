@@ -44,7 +44,7 @@ inline constexpr int kMinMidMapq = 15;                 // Lower boundary of mid-
 inline constexpr int kDiscordantMapqCap = kMinMidMapq - 1; // Derived cap (14) keeping discordant pairs strictly in the low-MAPQ bin.
 inline constexpr int kSuboptMapqSlope = 2;             // Empirical conservative MAPQ slope per (AS - XS) point (Karlin-Altschul 10*log10(e)*lambda = 6.01 for (+1, -4)).
 inline constexpr int kMinNormalSnvBq = 10;             // Canonical Phred Q10 floor (P_err <= 0.1) for normal SNV pileup counting.
-inline constexpr int kLongestPairedGap = 900;          // Longest insertion or deletion the paired engine reads itself (gap::kLongestGap); longer ones are left to this scanner.
+inline constexpr int kLongestPairedGap = 2500;          // Longest insertion or deletion the paired engine reads itself (gap::kLongestGap); longer ones are left to this scanner.
 inline constexpr int kMaxCalChunks = 16;               // Equal-basepair calibration bucket count spanning the full target region.
 inline constexpr int kNoiseTiles = 8;                  // Tiles per calibration bucket whose error dispersion is fitted on its own (at most 128 over the region).
 inline constexpr uint64_t kMinCalChunkSites = 1000;    // Minimum interior normal sites in a chunk for per-chunk robust RT-BB pooling.

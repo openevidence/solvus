@@ -29,7 +29,7 @@ from solvus.ploidy import _infer_cnv_ploidy_impl, segment_bins_joint
 
 
 # Gaps of more bases than this, gained or lost, are the scanner's to call; so far it follows deletions of that size only.
-_LONGEST_GAP = 900
+_LONGEST_GAP = 2500
 
 
 def _weigh_lost_copy_call(c: tuple, lost: list[tuple[str, int, int]], chance: float) -> tuple:
