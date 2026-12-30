@@ -21,12 +21,13 @@ struct IndelReport {  // how the model fitted this pair
     double stretches = 0;  // repeats and other places that were looked at allele by allele
     double somatic = 0, normal_only = 0, both = 0,
            tumour_errors = 0;  // further alleles by sort, those of errors included
-    std::vector<CopyGain> copies;  // for every base in SnvReport::doubtful, what the inherited copies of its molecules tell
+    std::vector<CopyGain> copies;
+    double wrong_label = .005;  // for every base in SnvReport::doubtful, what the inherited copies of its molecules tell
 };
 
 // told: what the single bases of the same pair have told. Throws std::runtime_error on unreadable input.
 std::vector<IndelCall> call_indels(const std::string& tumour, const std::string& normal, const std::string& fasta,
                                    const std::vector<SnvInterval>& intervals, int threads, const SnvReport& told,
-                                   IndelReport& report);
+                                   IndelReport& report, const TumorOnlyConfig& to_cfg = {});
 
 }  // namespace solvus

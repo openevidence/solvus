@@ -14,6 +14,8 @@ struct SnvCall {
     const char* filter = "PASS";
     double vaf = 0, log_bf = 0, post = 0;
     int t_dp = 0, t_ref = 0, t_alt = 0, n_dp = 0, n_alt = 0, f1r2 = 0, f2r1 = 0, fwd = 0, rev = 0, segment = 0;
+    bool emit_filtered = false, single_lib = false;
+    float stack_rate = 0.f, het_rate = 1e-3f;
     std::array<float, 22> chance{};  // of every explanation, and of every kind of artifact, see noise::Posterior
 };
 
@@ -27,6 +29,13 @@ struct SnvInterval {
     std::string chrom;
     int64_t start = 0, end = 0;
     int segment = 0;
+};
+
+struct TumorOnlyConfig {
+    mutable std::vector<double> seg_mu;      // per-segment major germline BAF in [0.50, 0.997]
+    mutable std::vector<uint8_t> seg_is_loh; // 1 if segment is pure LOH (0 interior germline hets)
+    std::string germline_vcf;
+    std::string pon_vcf;
 };
 
 struct SnvReport {  // how the noise model fitted this pair
@@ -61,16 +70,42 @@ struct SnvReport {  // how the noise model fitted this pair
     std::vector<Split> splits;     // where the person is heterozygous: how many of the normal's molecules show either
                                    // allele, the chance that it is so, and that a molecule shows the wrong one
     std::vector<Allele> doubtful;  // the bases that call_snvs returns, in its order
+    struct HetObs {
+        int32_t seg = 0;
+        int64_t pos0 = 0;
+        int32_t dp = 0, alt = 0;
+    };
+    struct PairedHetObs {
+        int32_t seg = 0;
+        int64_t pos0 = 0;
+        int32_t t_dp = 0, t_alt = 0, n_dp = 0;
+    };
+    struct CnvDepthBin {
+        int32_t seg_id = 0;
+        std::string chrom;
+        int64_t start0 = 0, end0 = 0;
+        uint64_t t_reads = 0, n_reads = 0;
+        uint32_t gc_bases = 0, acgt_bases = 0;
+    };
+    std::vector<HetObs> to_hets;
+    std::vector<PairedHetObs> paired_hets;
+    std::vector<CnvDepthBin> depth_bins;
+    bool no_qual[2] = {false, false};
+    bool unmarked_dups[2] = {false, false};
+    double est_dup_rate[2] = {0.0, 0.0};
+    double tumor_error_rate = 5e-4, plain_del_rate = 1.2e-4, median_chunk_k2_rate = 0.0;
+    double unlisted_het_share = 1.0;
     std::vector<double> shared;    // of the normal's molecules over a place, those that also lie over another one, by
                                    // noise::distances()
 };
 
 // Every base that may be new by what molecules show there. Throws std::runtime_error on unreadable input.
 std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& normal, const std::string& fasta,
-                               const std::vector<SnvInterval>& intervals, int threads, SnvReport& report);
+                               const std::vector<SnvInterval>& intervals, int threads, SnvReport& report,
+                               const TumorOnlyConfig& to_cfg = {});
 
 // The calls: what the inherited copies tell (nothing, or one for every base found) weighs the explanations, and what has less
 // than one chance in twenty is left out
-void conclude(std::vector<SnvCall>& found, const std::vector<CopyGain>& copies);
+void conclude(std::vector<SnvCall>& found, const std::vector<CopyGain>& copies, double wrong_label = .005);
 
 }  // namespace solvus

@@ -90,11 +90,14 @@ struct Verdict {  // on a site: logarithms of the likelihood times what is known
 };
 
 struct Hints {  // what the single bases of the same pair tell
+    bool has_normal = true;
+    double unlisted_het_share = 1.0;
     double rate = 0;                         // new bases for every inherited one
     double leak = 0;                         // share of the tumour's DNA in the normal
     double spliced = 0;                      // places where molecules lack an intron, from the gaps themselves
     std::vector<double> fraction, found;     // allele fractions, and how many new bases have each
     std::vector<Span> lost;                  // where the normal has lost one of the two copies
+    std::vector<Span> tumor_loh;             // tumor-only pure LOH segments
 };
 
 constexpr double kChangedBase = 1e-3;  // chance of a changed base that is left in a string
@@ -236,6 +239,7 @@ class Beforehand {
     double as_noise(const Verdict& v) const { return log_sum(log_sum(log_sum(as_hidden(v), as_alike(v)), as_spliced(v)), as_mistake(v)); }
     double as_old(const Verdict& v) const { return log_sum(log_sum(v.inherited, as_sister(v)), as_noise(v)); }
     double log_odds(const Verdict& v) const { return v.changed < 0 ? kNo : as_new(v) - as_old(v); }  // that the likeliest new allele is one
+    bool has_normal = true;
     double posterior(const Verdict& v) const { return v.changed < 0 ? 0 : 1 / (1 + std::exp(std::clamp(-log_odds(v), -700., 700.))); }
 
   protected:
@@ -552,7 +556,7 @@ class Case {  // a site under every explanation
         for (const Pair& q : pair_) best_of_normal = std::max(best_of_normal, q.of_normal);
         std::vector<More> more;
         for (Pair& q : pair_) {
-            if (law_.leak <= 0 && q.of_normal < best_of_normal - 16) continue;  // the normal does not have these alleles
+            if (known_.has_normal && law_.leak <= 0 && q.of_normal < best_of_normal - 16) continue;  // the normal does not have these alleles
             const bool twice = no_labels_ && alike(q);        // either copy may be the one
             more.clear();
             excess_.clear();
@@ -953,6 +957,7 @@ class Model : public Beforehand {
     int rounds = 0;
 
     Model(std::vector<Bin> bins, const Labels& labels, Hints hints, int threads) : map_(std::move(bins)), hints_(std::move(hints)), threads_(threads) {
+        has_normal = hints_.has_normal;
         for (int v = 0; v < 3; ++v) law.wrong_label[v] = std::clamp((static_cast<double>(labels.wrong[v]) + 1) / (static_cast<double>(labels.wrong[v] + labels.right[v]) + 100), 1e-5, .3);
         map_.learn(law.wrong_label);
     }
@@ -984,7 +989,8 @@ class Model : public Beforehand {
     Stands stands_;
 
     void settle(Site& s) const {
-        map_.place(s, law.no_labels);
+        const bool in_loh = !hints_.has_normal && std::any_of(hints_.tumor_loh.begin(), hints_.tumor_loh.end(), [&](const Span& x) { return x.chrom == s.window->chrom && x.from <= s.window->from && s.window->to <= x.to; });
+        map_.place(s, law.no_labels, in_loh);
         s.lost = std::any_of(hints_.lost.begin(), hints_.lost.end(), [&](const Span& x) { return x.chrom == s.window->chrom && x.from <= s.window->from && s.window->from < x.to; });
     }
     template <class F>
@@ -1106,6 +1112,7 @@ inline void Model::learn(const std::vector<Window>& windows) {
     Spread uneven;
     double best = kNo;
     for (const bool all_is_new : {false, true}) {
+        if (all_is_new && !hints_.has_normal) continue;
         law = begin;
         origin_ = begin_origin;
         spread = Spread();
@@ -1152,14 +1159,14 @@ inline double Model::learn_from(bool all_is_new, const Counts& first, std::vecto
             if (round == kFirst) law.rate = std::max(law.rate, law.prior_rate);
             whose_shares(site, verdict);
             rates(site, verdict, planted, last ? 400 : 100);
-            if (last) what_is_alike(site, verdict);
+            if (last && hints_.has_normal) what_is_alike(site, verdict);
             what_is_mistaken(site, verdict);
         }
         ++rounds;
         if (last) break;
         const bool as_the_normal = all_is_new && round <= kFirst;
         differences(site, verdict, planted, more);
-        if (more) what_is_alike(site, verdict);
+        if (more && hints_.has_normal) what_is_alike(site, verdict);
         if (more && !as_the_normal) how_uneven(site, verdict, all_is_new);
         const Counts& t = together(counts);
         Learner::odds(law, as_the_normal ? t.as_the_normal() : t, stands_, threads_);
@@ -1528,18 +1535,33 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         if (s.window->long_gap) continue;
         chances += 2 * s.weight * chance_of_new(s);
         outside += 2 * s.weight * s.allele[0].slots() * law.turnover[kPlain][1];
-        looked += s.weight * v.hidden_chance;
-        if (!v.more) {  // no molecule shows anything more
-            Copy x{s.weight, 1, {}};
-            for (int c = 1; c < 3; ++c)
-                for (int k = 0; k < kShares; ++k) x.by[k] += .5 * v.hidden_chance * std::pow(1 - kShare[k], s.depth[1][c] + .5 * s.depth[1][0]);
+        if (hints_.has_normal) {
+            looked += s.weight * v.hidden_chance;
+            if (!v.more) {  // no molecule shows anything more
+                Copy x{s.weight, 1, {}};
+                for (int c = 1; c < 3; ++c)
+                    for (int k = 0; k < kShares; ++k) x.by[k] += .5 * v.hidden_chance * std::pow(1 - kShare[k], s.depth[1][c] + .5 * s.depth[1][0]);
+                copy.push_back(x);
+                continue;
+            }
+            const double most = std::max(v.normal_inherited, v.normal_hidden.peak);
+            Copy x{s.weight, std::exp(v.normal_inherited - most), {}};
+            for (size_t k = 0; k < kShares; ++k) x.by[k] = v.normal_hidden.at[k] * std::exp(v.normal_hidden.peak - most);
             copy.push_back(x);
-            continue;
+        } else if (s.window->elsewhere > 0) {
+            looked += s.weight * v.hidden_chance;
+            if (!v.more) {
+                Copy x{s.weight, 1, {}};
+                for (int c = 1; c < 3; ++c)
+                    for (int k = 0; k < kShares; ++k) x.by[k] += .5 * v.hidden_chance * std::pow(1 - kShare[k], s.depth[0][c] + .5 * s.depth[0][0]);
+                copy.push_back(x);
+                continue;
+            }
+            const double most = std::max(v.inherited, v.hidden.peak);
+            Copy x{s.weight, std::exp(v.inherited - most), {}};
+            for (size_t k = 0; k < kShares; ++k) x.by[k] = v.hidden.at[k] * std::exp(v.hidden.peak - most);
+            copy.push_back(x);
         }
-        const double most = std::max(v.normal_inherited, v.normal_hidden.peak);
-        Copy x{s.weight, std::exp(v.normal_inherited - most), {}};
-        for (size_t k = 0; k < kShares; ++k) x.by[k] = v.normal_hidden.at[k] * std::exp(v.normal_hidden.peak - most);
-        copy.push_back(x);
     }
     for (int it = 0; it < 200; ++it) {
         double sum[kShares] = {};
@@ -1561,7 +1583,13 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         const Verdict& v = verdict[i];
         if (v.changed < 0 || site[i].lost) continue;
         const double fresh = log_under(v.fresh, law.share), other = log_sum(v.inherited, as_noise(v)), most = std::max(fresh, other);
-        (site[i].window->long_gap ? one_long : one).push_back({site[i].weight, std::exp(other - most), std::exp(fresh - most), std::exp(v.sister - most)});
+        double w_eff = site[i].weight;
+        if (!hints_.has_normal && site[i].no_labels() && v.inherited > fresh) {
+            const bool in_loh = std::any_of(hints_.tumor_loh.begin(), hints_.tumor_loh.end(), [&](const Span& x) { return x.chrom == site[i].window->chrom && x.from <= site[i].window->from && site[i].window->to <= x.to; });
+            if (!in_loh) w_eff *= (1.0 - std::clamp(hints_.unlisted_het_share, 0.0, 1.0));
+        }
+        if (w_eff <= 0.0) continue;
+        (site[i].window->long_gap ? one_long : one).push_back({w_eff, std::exp(other - most), std::exp(fresh - most), std::exp(v.sister - most)});
     }
     for (int it = 0; it < steps; ++it) {
         double sum = 0, shown = 1;

@@ -199,24 +199,63 @@ def validate_bam_and_fasta(
     return contigs
 
 
-def write_vcf_gz_atomic(out_dir: Path, vcf_text: str) -> Path:
-    """Atomically write somatic.vcf.gz (BGZF if available, else gzip) and .tbi index."""
+def write_vcf_gz_atomic(out_dir: Path, vcf_text: str, *, threads: int = 4) -> Path:
+    """Atomically write BGZF-compressed somatic.vcf.gz and its tabix (.tbi/.csi) index."""
     vcf_gz = out_dir / "somatic.vcf.gz"
     vcf_tbi = out_dir / "somatic.vcf.gz.tbi"
+    vcf_csi = out_dir / "somatic.vcf.gz.csi"
     check_safe_output_path(vcf_gz)
     check_safe_output_path(vcf_tbi)
+    check_safe_output_path(vcf_csi)
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_bytes = vcf_text.encode("utf-8")
 
-    bgzip_bin = shutil.which("bgzip")
-    tabix_bin = shutil.which("tabix")
-    if bgzip_bin:
+    # 1. Preferred path: SOLVUS's linked libhts multi-threaded BGZF + native tbx_index_build3 (zero CLI dependency!)
+    from . import _core
+    native_writer = getattr(_core, "write_bgzf_vcf_and_index", None)
+    if native_writer is not None:
         fd_tmp, tmp_gz = tempfile.mkstemp(prefix=".somatic.vcf.gz.", suffix=".tmp", dir=str(out_dir))
         os.close(fd_tmp)
         tmp_tbi = f"{tmp_gz}.tbi"
+        tmp_csi = f"{tmp_gz}.csi"
         try:
+            idx_ext = native_writer(raw_bytes, tmp_gz, max(1, int(threads)))
+            check_safe_output_path(vcf_gz)
+            check_safe_output_path(vcf_tbi)
+            check_safe_output_path(vcf_csi)
+            if idx_ext == ".csi":
+                if not os.path.isfile(tmp_csi):
+                    raise RuntimeError("Native libhts CSI index was not created")
+                os.replace(tmp_gz, vcf_gz)
+                os.replace(tmp_csi, vcf_csi)
+                if os.path.lexists(vcf_tbi):
+                    os.unlink(vcf_tbi)
+            else:
+                if not os.path.isfile(tmp_tbi):
+                    raise RuntimeError("Native libhts tabix index was not created")
+                os.replace(tmp_gz, vcf_gz)
+                os.replace(tmp_tbi, vcf_tbi)
+                if os.path.lexists(vcf_csi):
+                    os.unlink(vcf_csi)
+            return vcf_gz
+        except Exception:
+            for p in (tmp_gz, tmp_tbi, tmp_csi):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            raise
+
+    # 2. Fallback for no-htslib builds: pysam.tabix_compress/index or bgzip+tabix CLI (NEVER silent plain gzip!)
+    bgzip_bin = shutil.which("bgzip")
+    tabix_bin = shutil.which("tabix")
+    fd_tmp, tmp_gz = tempfile.mkstemp(prefix=".somatic.vcf.gz.", suffix=".tmp", dir=str(out_dir))
+    os.close(fd_tmp)
+    tmp_tbi = f"{tmp_gz}.tbi"
+    try:
+        if bgzip_bin and tabix_bin:
             proc = subprocess.run(
-                [bgzip_bin, "-c", "-@", "1"],
+                [bgzip_bin, "-c", "-@", str(max(1, min(8, int(threads))))],
                 input=raw_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -226,45 +265,56 @@ def write_vcf_gz_atomic(out_dir: Path, vcf_text: str) -> Path:
                 f.write(proc.stdout)
                 f.flush()
                 os.fsync(f.fileno())
-            if tabix_bin:
-                subprocess.run([tabix_bin, "-f", "-p", "vcf", str(tmp_gz)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            check_safe_output_path(vcf_gz)
-            check_safe_output_path(vcf_tbi)
-            os.replace(tmp_gz, vcf_gz)
-            if os.path.isfile(tmp_tbi):
-                os.replace(tmp_tbi, vcf_tbi)
-            elif os.path.lexists(vcf_tbi):
-                os.unlink(vcf_tbi)
-            return vcf_gz
-        except UnsafeOutputError:
-            for p in (tmp_gz, tmp_tbi):
+            subprocess.run([tabix_bin, "-f", "-p", "vcf", str(tmp_gz)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+        else:
+            try:
+                import pysam
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Writing BGZF-compressed indexed VCF requires SOLVUS linked with htslib, "
+                    "pysam, or bgzip+tabix on PATH."
+                ) from exc
+            tmp_raw = f"{tmp_gz}.raw"
+            try:
+                with open(tmp_raw, "wb") as f:
+                    f.write(raw_bytes)
+                pysam.tabix_compress(tmp_raw, tmp_gz, force=True)
+                pysam.tabix_index(tmp_gz, preset="vcf", force=True)
+            finally:
                 try:
-                    os.unlink(p)
+                    os.unlink(tmp_raw)
                 except OSError:
                     pass
-            raise
-        except Exception:
-            for p in (tmp_gz, tmp_tbi):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-            # Fallback to deterministic gzip below
-    import io
-
-    buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
-        gz.write(raw_bytes)
-    check_safe_output_path(vcf_tbi)
-    atomic_write_bytes(vcf_gz, buf.getvalue())
-    if os.path.lexists(vcf_tbi):
-        os.unlink(vcf_tbi)
-    return vcf_gz
+        check_safe_output_path(vcf_gz)
+        check_safe_output_path(vcf_tbi)
+        os.replace(tmp_gz, vcf_gz)
+        if not os.path.isfile(tmp_tbi):
+            raise RuntimeError("Tabix index was not created for somatic.vcf.gz")
+        os.replace(tmp_tbi, vcf_tbi)
+        return vcf_gz
+    except Exception:
+        for p in (tmp_gz, tmp_tbi):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        raise
 
 
-def build_vcf_v43(contigs: list[tuple[str, int]], records: list[dict[str, Any]]) -> str:
-    """Format deterministic VCF v4.3 text."""
+def build_vcf_v43(
+    contigs: list[tuple[str, int]],
+    records: list[dict[str, Any]],
+    *,
+    tumor_sample: str = "TUMOR",
+    normal_sample: str | None = None,
+) -> str:
+    """Format deterministic 10/11-column VCF v4.3 text with standard FORMAT (GT:AD:AF:DP) and sample columns."""
     from . import __version__
+    t_sm = (tumor_sample or "TUMOR").strip() or "TUMOR"
+    n_sm = None if normal_sample is None else ((normal_sample or "NORMAL").strip() or "NORMAL")
+    if n_sm is not None and n_sm == t_sm:
+        t_sm = f"{t_sm}_TUMOR"
+        n_sm = f"{n_sm}_NORMAL"
     lines = [
         "##fileformat=VCFv4.3",
         f"##source=SOLVUSv{__version__}",
@@ -298,18 +348,37 @@ def build_vcf_v43(contigs: list[tuple[str, int]], records: list[dict[str, Any]])
         '##INFO=<ID=F2R1,Number=1,Type=Integer,Description="Single-strand F2R1 alt molecule count">',
         '##INFO=<ID=STRAND,Number=2,Type=Integer,Description="Single-strand alt counts (fwd,rev)">',
         '##INFO=<ID=DUPLEX,Number=1,Type=Integer,Description="Duplex-confirmed alt molecule count">',
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths for the ref and alt alleles">',
+        '##FORMAT=<ID=AF,Number=A,Type=Float,Description="Allele fraction of the alternate allele">',
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Approximate read depth">',
+        f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{t_sm}" + (f"\t{n_sm}" if n_sm is not None else ""),
     ])
     for r in records:
         post = max(0.0, min(1.0, float(r["post"])))
         qual_val = min(999.0, -10.0 * math.log10(max(1e-100, 1.0 - post))) if post < 1.0 else 999.0
+        dp = int(r["dp"])
+        t_ref = int(r["t_ref"])
+        t_alt = int(r["t_alt"])
+        vaf = float(r["vaf"])
+        ndp = int(r["ndp"])
+        nad = int(r["nad"])
         info = (
-            f"VAF={r['vaf']:.6f};DP={int(r['dp'])};AD={int(r['t_ref'])},{int(r['t_alt'])};"
-            f"NDP={int(r['ndp'])};NAD={int(r['nad'])};LOGBF={r['log_bf']:.4f};POST={post:.6f};"
+            f"VAF={vaf:.6f};DP={dp};AD={t_ref},{t_alt};"
+            f"NDP={ndp};NAD={nad};LOGBF={r['log_bf']:.4f};POST={post:.6f};"
             f"CCF={r['ccf']:.4f};MULT={int(r['mult'])};F1R2={int(r['f1r2'])};F2R1={int(r['f2r1'])};"
             f"STRAND={int(r['fwd'])},{int(r['rev'])};DUPLEX={int(r['duplex'])}"
         )
-        lines.append(
-            f"{r['chrom']}\t{int(r['pos1'])}\t.\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}"
-        )
+        t_col = f"0/1:{t_ref},{t_alt}:{vaf:.4f}:{dp}"
+        if n_sm is not None:
+            n_ref = max(0, ndp - nad)
+            n_af = (nad / ndp) if ndp > 0 else 0.0
+            n_col = f"0/0:{n_ref},{nad}:{n_af:.4f}:{ndp}"
+            lines.append(
+                f"{r['chrom']}\t{int(r['pos1'])}\t.\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}\tGT:AD:AF:DP\t{t_col}\t{n_col}"
+            )
+        else:
+            lines.append(
+                f"{r['chrom']}\t{int(r['pos1'])}\t.\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}\tGT:AD:AF:DP\t{t_col}"
+            )
     return "\n".join(lines) + "\n"

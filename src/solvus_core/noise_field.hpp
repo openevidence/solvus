@@ -228,6 +228,9 @@ struct Site {
         {};  // where their groups begin: those with the alternative, those with the reference, those of the next site
     int fwd = 0, rev = 0, f1r2 = 0, f2r1 = 0;  // tumour alternative molecules by strand and orientation
     bool event[2] = {false, false};            // enough credible molecules in the library to be a candidate by itself
+    int32_t seg = 0;                           // copy-number segment index
+    float pop_af = -1.f;                       // population allele frequency from --germline-vcf (-1: unlisted)
+    bool in_pon = false;                       // listed in --pon-vcf
 };
 struct Probe {  // a callable position drawn at random, whatever it shows: what kinds of molecules cover it
     uint8_t cell = 0;
@@ -346,7 +349,11 @@ inline std::array<double, kFewSeen> by_neighbours(const std::vector<Split>& spli
     return out;
 }
 struct Evidence {
-    double callable = 0;            // positions with molecules in both libraries
+    bool has_normal = true;
+    std::vector<double> seg_mu;       // per-segment major germline BAF in [0.50, 0.997]
+    std::vector<uint8_t> seg_is_loh;  // per-segment pure LOH indicator
+    std::vector<double> seg_dp;       // per-segment mean single-copy tumor depth
+    double callable = 0;              // positions with molecules in both libraries
     std::array<int, 2> believed{};  // the lowest level of base quality whose bases count as support, by library
     std::array<double, 2> error{};  // chance that a molecule shows a given wrong base
     std::array<double, 2> span{};   // positions from one end of a molecule to the other, on average, by library
@@ -993,6 +1000,10 @@ class NoiseField {
     std::vector<Posterior> run(
         int max_iterations = 1000);  // learns from the evidence, and judges it; a fit settles after 30 to 200 rounds
     std::vector<Posterior> judge(const Evidence& more);  // another part of the same genome, by what has been learned
+    double usual_tumour_depth() const { return usual_tumour; }
+    double unlisted_het_share() const { return f_unlisted_het; }
+    double stack_rate_at(double d) const { return stack_of(d, 0.0).rate; }
+    double het_rate_per_bp() const { return std::max(1e-9, std::exp(log_het)); }
     Fit fit;
 
   private:
@@ -1134,8 +1145,8 @@ class NoiseField {
         double low, high, rate;
     };
     Level stack_of(double in_tumour, double in_normal) const {
-        const double x = std::log2(
-            std::clamp(std::min(in_tumour / usual_tumour, in_normal / typical), 1.0, std::exp2(kStacks - 1.001)));
+        const double ratio = ev->has_normal ? std::min(in_tumour / usual_tumour, in_normal / typical) : (in_tumour / usual_tumour);
+        const double x = std::log2(std::clamp(ratio, 1.0, std::exp2(kStacks - 1.001)));
         const size_t b = static_cast<size_t>(x);
         const double part = x - static_cast<double>(b), low = (1 - part) * stacked[b], high = part * stacked[b + 1];
         return {b, 1 - part, part, low + high};
@@ -1370,6 +1381,8 @@ class NoiseField {
     // logarithms that change once per round
     Row kFraction, cell_width, log_prefer[kNoiseClasses][kMaxLevels], log_prefer_bq[2][kMaxLevels], log_somatic, log_private, log_mirror, log_mosaic,
         log_young, log_hom_row, log_het_t, log_het_n, log_artifact[kStates][kNoiseClasses];
+    std::vector<Row> log_het_seg;
+    double f_unlisted_het = 1.0, f_unlisted_hom = 1.0;
     // Within a class of substitutions, how often events occur in a sequence context against how often that context
     // does: by the base on either side, or how long the runs there are, on the strand that has the pyrimidine
     static constexpr int kChannels = kClasses6 * ErrorRates::kNeighbours;
@@ -1483,7 +1496,7 @@ class NoiseField {
         return std::max(half, all) - best > std::log(kInherited);
     }
     bool inherited_like(int k, int n) const {
-        return n < 256 ? like_inherited[static_cast<size_t>(n * 256 + k)] != 0 : may_be_inherited(k, n, ev->error[1]);
+        return n < 256 ? like_inherited[static_cast<size_t>(n * 256 + k)] != 0 : may_be_inherited(k, n, ev->error[ev->has_normal ? 1 : 0]);
     }
     static constexpr int kFine = 97;
     std::array<double, kFine> odd_share{};  // chance that an allele at a share f of the normal's molecules does not
@@ -1652,7 +1665,7 @@ inline void NoiseField::setup() {
     // The usual depth of a library is the one that half of its molecules see. Not half of the places: most of an exome
     // read without the list of its targets is hardly covered. A fraction of less than one molecule in the usual depth of
     // the normal is none that its private events are told at
-    for (int w = 0; w < 2; ++w) {
+    for (int w = 0; w < (ev->has_normal ? 2 : 1); ++w) {
         double below = 0, all = 0;
         for (int d = 0; d < kDepthBins; ++d) all += margin[w][d] * cell_depth[d];
         int d = 0;
@@ -1661,6 +1674,25 @@ inline void NoiseField::setup() {
         molecules_at[w] = std::max(1.0, all);
         if (w)
             while (lowest + 1 < static_cast<size_t>(kHalf) && kF[lowest] * cell_depth[d] < 1) ++lowest;
+    }
+    if (!ev->has_normal) {
+        typical = usual_tumour;
+        molecules_at[1] = 0.0;
+        whole = 1.0;
+        double b_tot = 0, b_unl = 0, h_tot = 0, h_unl = 0;
+        for (const Site& s : ev->sites) {
+            const int kt = s.k[0], nt_d = kt + s.r[0];
+            if (nt_d < 12 || s.copy > 0 || s.in_pon) continue;
+            if (kt >= 4 && s.r[0] >= 4 && 3 * kt >= nt_d && 3 * s.r[0] >= nt_d) {
+                b_tot += 1.0;
+                if (s.pop_af < 0.f) b_unl += 1.0;
+            } else if (10 * kt >= 9 * nt_d) {
+                h_tot += 1.0;
+                if (s.pop_af < 0.f) h_unl += 1.0;
+            }
+        }
+        f_unlisted_het = std::clamp((b_unl + 0.5) / (b_tot + 1.0), 1e-4, 1.0);
+        f_unlisted_hom = std::clamp((h_unl + 0.5) / (h_tot + 1.0), 1e-4, 1.0);
     }
     // The tumour's prior has no lowest fraction: a rare allele that the usual depth cannot show, a deeper place can.
     // How much each fraction is seen of comes from all depths, by detection()
@@ -1675,9 +1707,14 @@ inline void NoiseField::setup() {
     }
     tell_inherited();
     tell_copies();
-    find_kin();
-    find_reach();
-    find_missed();
+    if (ev->has_normal) {
+        find_kin();
+        find_reach();
+        find_missed();
+    } else {
+        kin = {1.0, 0, 0, 0, 0, 0, 0, 0};
+        find_reach();
+    }
     // design effect: composition evidence is worth 1 / (1 + rho H) of its face value, H the harmonic mean of the
     // molecules with and without the allele
     for (int ax = 0; ax < kAxes; ++ax) {
@@ -1736,17 +1773,19 @@ inline void NoiseField::setup() {
     for (size_t g = 0; g < kGrid; ++g) {
         count[g] = 10 * prior[g];
         somatic[g] = count[g] / (callable * shown);
-        mirror[g] = std::max(1e-300, prior[g] / ((callable + kPrivateBases) * detect_s[1][g]));
+        mirror[g] = ev->has_normal ? std::max(1e-300, prior[g] / ((callable + kPrivateBases) * std::max(1e-12, detect_s[1][g]))) : 0.0;
         for (auto& a : artifact)
             for (auto& b : a) b[g] = prior[g] / (kNoiseClasses * callable * std::max(detect_s[0][g], 1e-3));
     }
     {
         double room = 0;
         for (size_t g = 0; g < kGrid; ++g)
-            room += neutral[g] * (callable * unclear(kF[g]) + kPrivateBases) * detect_s[1][g];
+            room += neutral[g] * (ev->has_normal
+                                      ? (callable * unclear(kF[g]) + kPrivateBases) * std::max(1e-12, detect_s[1][g])
+                                      : callable * std::max(1e-3, detect_s[0][g]));
         for (size_t g = 0; g < kGrid; ++g) {
-            young[g] = neutral[g] / room;
-            private_n[g] = prior_n[g] / ((callable + kPrivateBases) * detect_s[1][g]) + young[g];
+            young[g] = neutral[g] / std::max(1e-30, room);
+            private_n[g] = (ev->has_normal ? prior_n[g] / ((callable + kPrivateBases) * std::max(1e-12, detect_s[1][g])) : 0.0) + young[g];
         }
     }
     fit_germline(Tally{}, false);
@@ -1843,10 +1882,11 @@ inline void NoiseField::lay_out() {
     }
     for (size_t i = 0; i < ev->sites.size(); ++i) {
         const Site& s = ev->sites[i];
-        const int n = s.k[1] + s.r[1];
+        const int sl = ev->has_normal ? 1 : 0;
+        const int n = s.k[sl] + s.r[sl];
         if (n > 0)
-            lib[i][1].stacked =
-                log_copies(s.k[1], n) - log_ways[static_cast<size_t>(depth_bin(static_cast<uint32_t>(n)))];
+            lib[i][static_cast<size_t>(sl)].stacked =
+                log_copies(s.k[sl], n) - log_ways[static_cast<size_t>(depth_bin(static_cast<uint32_t>(n)))];
     }
 }
 
@@ -2023,7 +2063,7 @@ inline void NoiseField::fit_rates(bool first) {
 inline void NoiseField::tell_inherited() {
     for (int n = 1; n < 256; ++n)
         for (int k = 1; k <= n; ++k)
-            like_inherited[static_cast<size_t>(n * 256 + k)] = may_be_inherited(k, n, ev->error[1]);
+            like_inherited[static_cast<size_t>(n * 256 + k)] = may_be_inherited(k, n, ev->error[ev->has_normal ? 1 : 0]);
     for (int n = 0; n < 256; ++n)
         for (size_t g = 0; g < kGrid; ++g) {
             double odd = 0, p = kF[g], term = std::exp(n * std::log1p(-p));
@@ -2036,8 +2076,9 @@ inline void NoiseField::tell_inherited() {
                 if (!inherited_like(turn ? n - j : j, n)) odd += term;
             unlike[static_cast<size_t>(n)][g] = std::clamp(odd, 0.0, 1.0);
         }
-    odd_share.fill(0);
-    told_share.fill(0);
+    odd_share.fill(ev->has_normal ? 0.0 : 1.0);
+    told_share.fill(ev->has_normal ? 0.0 : 1.0);
+    if (ev->has_normal)
     for (int d = 0; d < kDepthBins; ++d) {
         if (margin[1][d] <= 0) continue;
         const int n = static_cast<int>(std::lround(cell_depth[d]));
@@ -2102,20 +2143,22 @@ inline void NoiseField::fit_uneven(Spectrum seen) {
                 std::log(.005), std::log(3.0), 24));
     het_n = cells(uneven[0], uneven[1]);
     like_het = like_hom = 0;
+    const int ml = ev->has_normal ? 1 : 0;
     for (int d = 0; d < kDepthBins; ++d)
-        if (margin[1][d] > 0) {
+        if (margin[ml][d] > 0) {
             const size_t n = static_cast<size_t>(std::min(255L, std::lround(cell_depth[d])));
-            for (size_t g = 0; g < kGrid; ++g) like_het += margin[1][d] / positions * het_n[g] * (1 - unlike[n][g]);
-            like_hom += margin[1][d] / positions * (n > 0);
+            for (size_t g = 0; g < kGrid; ++g) like_het += margin[ml][d] / positions * het_n[g] * (1 - unlike[n][g]);
+            like_hom += margin[ml][d] / positions * (n > 0);
         }
 }
 // the law of an allele's molecules among stacked copies, from the depths that the normal's molecules see: every
 // callable position is one place where two copies share the molecules
 inline void NoiseField::tell_copies() {
     one_copy.assign(kMostMolecules, 0.0);
+    const int sl_cp = ev->has_normal ? 1 : 0;
     for (int d = 0; d < kDepthBins; ++d) {
-        if (margin[1][d] <= 0) continue;
-        const double m = .5 * cell_depth[d], share = margin[1][d] * cell_depth[d] / molecules_at[1],
+        if (margin[sl_cp][d] <= 0) continue;
+        const double m = .5 * cell_depth[d], share = margin[sl_cp][d] * cell_depth[d] / std::max(1.0, molecules_at[sl_cp]),
                      reach = 8 * std::sqrt(m) + 8;
         const int lo = std::max(0, static_cast<int>(m - reach)),
                   hi = std::min(kMostMolecules - 1, static_cast<int>(m + reach));
@@ -2137,7 +2180,7 @@ inline void NoiseField::tell_copies() {
     }
     stack_room.fill(0);
     for (const DepthCell& c : depth_cells) {
-        const Level l = stack_of(cell_depth[c.t], cell_depth[c.n]);
+        const Level l = stack_of(cell_depth[c.t], ev->has_normal ? cell_depth[c.n] : cell_depth[c.t]);
         stack_room[l.from] += l.low * c.positions;
         stack_room[l.from + 1] += l.high * c.positions;
     }
@@ -2187,7 +2230,7 @@ inline void NoiseField::fit_contexts(const ByChannel& somatic_seen, const ByChan
         Factor both;
         for (size_t j = 0; j < n; ++j) both[j] = std::sqrt(err[0][j] * err[1][j]);
         both = even_out(both);
-        const Factor own = learn(both, artifacts), g = learn(flat, inherited), s = learn(g, somatic_seen);
+        const Factor own = learn(ev->has_normal ? both : err[0], artifacts), g = learn(flat, inherited), s = learn(g, somatic_seen);
         Factor a[kStates];
         a[kBoth] = own;
         for (int st : {kTumourOnly, kNormalOnly}) {
@@ -2344,6 +2387,34 @@ inline void NoiseField::prepare() {
     log_young = logs(young);
     log_het_t = logs(het_t);
     log_het_n = logs(het_n);
+    if (!ev->has_normal) {
+        const auto log_odds_fn = [](double f) { return f <= 0 ? -1e9 : f >= 1 ? 1e9 : std::log(f / (1 - f)); };
+        const auto lap_mass = [](double a, double b, double center, double s_l, double s_r) {
+            const double u = a - center, v = b - center;
+            return std::max(1e-300, ((u < 0 ? s_l * (std::exp(std::min(v, 0.0) / s_l) - std::exp(u / s_l)) : 0) +
+                                     (v > 0 ? s_r * (std::exp(-std::max(u, 0.0) / s_r) - std::exp(-v / s_r)) : 0)) /
+                                        (s_l + s_r));
+        };
+        const size_t n_seg = std::max<size_t>(1, ev->seg_mu.size());
+        log_het_seg.resize(n_seg);
+        const double sl = std::clamp(uneven[0], .03, .35), sr = std::clamp(uneven[1], .03, .35);
+        for (size_t si = 0; si < n_seg; ++si) {
+            const double mu = si < ev->seg_mu.size() ? std::clamp(ev->seg_mu[si], .5, .997) : .5;
+            const bool is_loh = si < ev->seg_is_loh.size() && ev->seg_is_loh[si] != 0;
+            const double center = is_loh ? log_odds_fn(.995) : log_odds_fn(mu);
+            Spectrum sp{};
+            double tot_sp = 0;
+            for (size_t g = 0; g < kGrid; ++g) {
+                const double a = log_odds_fn(g ? .5 * (kF[g - 1] + kF[g]) : 0),
+                             b = log_odds_fn(g + 1 < kGrid ? .5 * (kF[g] + kF[g + 1]) : 1);
+                sp[g] = is_loh ? lap_mass(a, b, center, sl, sr)
+                               : (.5 * lap_mass(a, b, center, sl, sr) + .5 * lap_mass(a, b, -center, sr, sl));
+                tot_sp += sp[g];
+            }
+            for (size_t g = 0; g < kGrid; ++g) sp[g] = std::max(1e-300, .999 * (sp[g] / std::max(1e-300, tot_sp)) + .001 * prior[g]);
+            log_het_seg[si] = logs(sp);
+        }
+    }
     log_hom_row = row_of([&](int g) { return log_hom_f[static_cast<size_t>(g)]; });
     for (int st = 0; st < kStates; ++st)
         for (int k = 0; k < kNoiseClasses; ++k)
@@ -2645,15 +2716,17 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
     const double m_som = or_by_chance(mark(meet(kReal, quiet[0], L[0]), drag[0], plain[0] - L[0].unlike) + plain[1]),
                  m_private = mark(meet(kReal, quiet[1], L[1]), drag[1], plain[1] - L[1].unlike) + plain[0],
                  m_mosaic = mark(meet(kReal, quiet[2], L[0], &L[1]), drags, plains - L[0].unlike - L[1].unlike),
-                 m_kin = or_by_chance(inherited_like(s.k[1], s.k[1] + s.r[1])
-                                          ? mark(meet(kNear, quiet[2], L[0], &L[1]), drags, plains)
-                                          : as_missed(s, L, shown.both, plains));
+                 m_kin = !ev->has_normal
+                             ? m_som
+                             : or_by_chance(inherited_like(s.k[1], s.k[1] + s.r[1])
+                                                ? mark(meet(kNear, quiet[2], L[0], &L[1]), drags, plains)
+                                                : as_missed(s, L, shown.both, plains));
     // or the normal's molecules that show it have partners as often as the tumour's that do: they are those of one
     // chromosome, whose number is not that of all others
     const double often = (L[0].linked_n + .5) / (k[0] + 1),
                  as_tumour = by_chance - plain[1] + L[1].linked_n * std::log(often) +
                              (k[1] - L[1].linked_n) * std::log1p(-often),
-                 germ[2] = {m_kin, as_tumour}, m_germ = k[1] > 0 ? log_sum(germ, 2) : m_kin;
+                 germ[2] = {m_kin, as_tumour}, m_germ = (!ev->has_normal || k[1] <= 0) ? m_kin : log_sum(germ, 2);
     const double m_plain = mark(meet(kForeign, quiet[2], L[0], &L[1]), drags, plains),
                  m_plain_n = mark(meet(kForeign, quiet[1], L[1]), drag[1], plain[1]) + plain[0];
     const double m_art[kStates] = {mark(meet(kDamage, quiet[2], L[0], &L[1]), drags, plains),
@@ -2707,7 +2780,7 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
                 row_axpy(shows.v, add.v, q.n, kRow);
             }
             // The copy likelihood reads the correction at just one fraction.
-            if (!v && n[1] > 0) {
+            if (!v && (n[1] > 0 || !ev->has_normal)) {
                 const double f = (k[l] + .5) / (n[l] + 1);
                 int g = 0;
                 while (g + 1 < kGrid && std::abs(kF[g + 1] - f) < std::abs(kF[g] - f)) ++g;
@@ -2744,22 +2817,28 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
     // a heterozygous allele is on about half of the normal's molecules, a homozygous one on nearly all
     Row all_copies;
     double unused;
-    for (int g = 0; g < kRow; ++g) all_copies[g] = log_hom_row[g] + w.show[1][0][g];
-    for (int g = 0; g < kRow; ++g) w.half[g] = log_het_n[g] + w.show[1][0][g];
-    const double both_n =
-                     sum_rows(&w.half, 1, unused) +
-                     (beside.empty() ? 0.0 : static_cast<double>(beside[static_cast<size_t>(&s - ev->sites.data())])),
-                 hom_n = sum_rows(&all_copies, 1, unused),
-                 lost = gone.empty() ? 0.0 : gone[static_cast<size_t>(s.place)];
-    double half_n = both_n;  // where the normal has lost a copy, on all of its molecules or on none
-    if (lost > 0) {
-        const double way[3] = {both_n + std::log1p(-std::min(lost, 1 - 1e-12)), hom_n + std::log(.5 * lost),
-                               err[1] + std::log(.5 * lost)};
-        half_n = log_sum(way, 3);
+    double both_n = 0, hom_n = 0, half_n = 0;
+    if (ev->has_normal) {
+        for (int g = 0; g < kRow; ++g) all_copies[g] = log_hom_row[g] + w.show[1][0][g];
+        for (int g = 0; g < kRow; ++g) w.half[g] = log_het_n[g] + w.show[1][0][g];
+        both_n = sum_rows(&w.half, 1, unused) +
+                 (beside.empty() ? 0.0 : static_cast<double>(beside[static_cast<size_t>(&s - ev->sites.data())]));
+        hom_n = sum_rows(&all_copies, 1, unused);
+        const double lost = gone.empty() ? 0.0 : gone[static_cast<size_t>(s.place)];
+        half_n = both_n;  // where the normal has lost a copy, on all of its molecules or on none
+        if (lost > 0) {
+            const double way[3] = {both_n + std::log1p(-std::min(lost, 1 - 1e-12)), hom_n + std::log(.5 * lost),
+                                   err[1] + std::log(.5 * lost)};
+            half_n = log_sum(way, 3);
+        }
+        w.both = both_n - half_n;
+        w.one = hom_n - half_n;
+        w.two = (1 - lost) * std::exp(std::min(700.0, w.both));
+    } else {
+        for (int g = 0; g < kRow; ++g) w.half[g] = 0;
+        w.both = w.one = 0;
+        w.two = 1;
     }
-    w.both = both_n - half_n;
-    w.one = hom_n - half_n;
-    w.two = (1 - lost) * std::exp(std::min(700.0, w.both));
     // tumour DNA in the normal
     Row leaked;
     for (int g = 0; g < kRow; ++g) leaked[g] = m_som;
@@ -2838,26 +2917,48 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
             for (int g = 0; g < kRow; ++g)
                 w.real[rPrivate][g] = log_private[g] + x[g] + log_spec_n[c] + log_ctx_g[ch] + err[0] + m_private;
     }
-    const double het = log_het + log_spec_g[c] + log_ctx_g[ch] + half_n + m_germ,
-                 hom = log_hom + log_spec_g[c] + log_ctx_g[ch] + hom_n + m_germ;
+    double eff_log_het = log_het, eff_log_hom = log_hom;
+    if (!ev->has_normal) {
+        const size_t si_l = ev->seg_is_loh.empty() ? 0 : static_cast<size_t>(std::clamp<int32_t>(s.seg, 0, static_cast<int32_t>(ev->seg_is_loh.size()) - 1));
+        const bool seg_loh = !ev->seg_is_loh.empty() && ev->seg_is_loh[si_l] != 0;
+        if (s.pop_af >= 0.f) {
+            const double q = std::clamp(static_cast<double>(s.pop_af), 1e-12, 1.0 - 1e-12);
+            eff_log_het = std::log(std::clamp((seg_loh ? 1.0 : 2.0) * q * (1.0 - q), 1e-12, .5));
+            eff_log_hom = std::log(std::clamp(q * q, 1e-15, .99));
+        } else {
+            eff_log_het += (seg_loh ? std::log(.5) : 0.0) + std::log(f_unlisted_het);
+            eff_log_hom += std::log(f_unlisted_hom);
+        }
+    }
+    const double het = eff_log_het + log_spec_g[c] + log_ctx_g[ch] + half_n + m_germ,
+                 hom = eff_log_hom + log_spec_g[c] + log_ctx_g[ch] + hom_n + m_germ;
+    const Row& het_shape = (!ev->has_normal && !log_het_seg.empty())
+                               ? log_het_seg[static_cast<size_t>(std::clamp<int32_t>(
+                                     s.seg, 0, static_cast<int32_t>(log_het_seg.size()) - 1))]
+                               : log_het_t;
+    const bool pop_common = !ev->has_normal && s.pop_af >= .005f;
     for (int g = 0; g < kRow; ++g) {
-        w.real[rHet][g] = log_het_t[g] + w.show[0][0][g] + het;
+        const double hs = (pop_common && g < kGrid)
+                              ? std::log(.97 * std::exp(het_shape[g]) + .03 * std::max(1e-30, prior[static_cast<size_t>(g)]))
+                              : het_shape[g];
+        w.real[rHet][g] = hs + w.show[0][0][g] + het;
         w.real[rHom][g] = log_hom_row[g] + w.show[0][0][g] + hom;
+        if (!ev->has_normal && s.in_pon) w.art[kTumourOnly][0][g] += 35.0;
     }
     w.z[kError] = L[0].sum_log + L[1].sum_log + log_errors(a, free[0] + free[1], loose[0] + loose[1]) - fixed[0] -
                   fixed[1] + plain[0] + plain[1];
     w.peak[kError] = 0;
     const bool in[2] = {k[0] > 0, k[1] > 0};
     w.z[kSomatic] = sum_rows(&w.real[rSomatic], 1, w.peak[kSomatic], in[0]);
-    w.z[kMirrorT] = sum_rows(&w.real[rMirror], 1, w.peak[kMirrorT], in[0]);
+    w.z[kMirrorT] = sum_rows(&w.real[rMirror], 1, w.peak[kMirrorT], ev->has_normal && in[0]);
     w.z[kYoung] = sum_rows(&w.real[rYoung], 1, w.peak[kYoung], in[0]);
-    w.z[kPrivateN] = sum_rows(&w.real[rPrivate], 1, w.peak[kPrivateN], in[1]);
-    w.z[kArtBoth] = sum_rows(w.art[kBoth], kVersions, w.peak[kArtBoth]);
+    w.z[kPrivateN] = sum_rows(&w.real[rPrivate], 1, w.peak[kPrivateN], ev->has_normal && in[1]);
+    w.z[kArtBoth] = sum_rows(w.art[kBoth], kVersions, w.peak[kArtBoth], ev->has_normal);
     w.z[kArtTumour] = sum_rows(w.art[kTumourOnly], kVersions, w.peak[kArtTumour], in[0]);
-    w.z[kArtNormal] = sum_rows(w.art[kNormalOnly], kVersions, w.peak[kArtNormal], in[1]);
+    w.z[kArtNormal] = sum_rows(w.art[kNormalOnly], kVersions, w.peak[kArtNormal], ev->has_normal && in[1]);
     w.z[kHet] = sum_rows(&w.real[rHet], 1, w.peak[kHet]);
     w.z[kHom] = sum_rows(&w.real[rHom], 1, w.peak[kHom]);
-    w.z[kMosaic] = sum_rows(&w.real[rMosaic], 1, w.peak[kMosaic]);
+    w.z[kMosaic] = sum_rows(&w.real[rMosaic], 1, w.peak[kMosaic], ev->has_normal);
     // inherited, on some of the copies stacked here: the tumour has the normal's odds, times what a change in the
     // number of copies does to them, as heterozygous sites show it
     w.z[kCopies] = kNone;
@@ -2885,6 +2986,11 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
             stack += sum_rows(&x, 1, unused_peak);
         }
         w.z[kCopies] = stack + std::log(std::max(1e-300, stack_of(n[0], n[1]).rate)) + log_spec_g[c] +
+                       log_ctx_g[static_cast<size_t>(channel_of(s))] + m_any;
+    } else if (!ev->has_normal && n[0] > 0 &&
+               (n[0] >= 1.35 * usual_tumour || L[0].partners > 0 || s.copy > 0 || (s.cell % 4) > 0)) {
+        const double stack = L[0].stacked + code[0];
+        w.z[kCopies] = stack + std::log(std::max(1e-300, stack_of(n[0], n[0]).rate)) + log_spec_g[c] +
                        log_ctx_g[static_cast<size_t>(channel_of(s))] + m_any;
     }
     w.total = log_sum(w.z, kExplanations);
@@ -2941,9 +3047,42 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
         q.p[e] = e == kSomatic && !admitted ? 0.0f : static_cast<float>(p[e]);
         p[e] *= weight;
     }
-    const bool deep = s.k[0] + s.r[0] >= callable_depth() && s.k[1] + s.r[1] >= callable_depth(),
-               plain_sight = inherited_like(s.k[1], s.k[1] + s.r[1]), odd = !plain_sight,
-               telling = !may_be(s.k[1], s.k[1] + s.r[1]);  // telling: neither does it look inherited, nor would an
+    bool to_germ_like = false, to_bal_het = false;
+    double to_odd_w = 1.0;
+    if (!ev->has_normal) {
+        const size_t si = static_cast<size_t>(std::max<int32_t>(0, s.seg));
+        const double mu = si < ev->seg_mu.size() ? std::clamp(ev->seg_mu[si], .5, .95) : .5;
+        const bool is_loh = si < ev->seg_is_loh.size() && ev->seg_is_loh[si] != 0;
+        const int kt = s.k[0], nt_d = s.k[0] + s.r[0];
+        if (nt_d > 0) {
+            const double xk = kt, yr = nt_d - kt,
+                         best_ll = (kt > 0 ? xk * std::log(xk / nt_d) : 0.0) + (kt < nt_d ? yr * std::log(yr / nt_d) : 0.0),
+                         e_t = std::clamp(ev->error[0], 1e-4, .05),
+                         hom_ll = xk * std::log1p(-e_t) + yr * std::log(e_t);
+            double het_ll = kNone;
+            if (!is_loh) {
+                het_ll = std::max(xk * std::log(mu) + yr * std::log1p(-mu),
+                                  xk * std::log1p(-mu) + yr * std::log(mu));
+            }
+            const bool is_hom_band = (10 * kt >= 9 * nt_d);
+            const bool is_germ_band = (std::max(hom_ll, het_ll) - best_ll > -4.605) || is_hom_band;
+            const bool is_listed_germ = (s.pop_af >= .005f || s.in_pon);
+            to_germ_like = is_listed_germ || is_germ_band;
+            // Single smooth continuous non-germline teaching weight across [0, 1] panel completeness (zero cliff!)
+            if (is_listed_germ) {
+                to_odd_w = 0.0;
+            } else if (is_hom_band) {
+                to_odd_w = 1.0 - f_unlisted_hom;
+            } else if (is_germ_band) {
+                to_odd_w = 1.0 - f_unlisted_het;
+            }
+            to_bal_het = !is_loh && mu <= .525 && inherited_like(kt, nt_d) && kt < nt_d;
+        }
+    }
+    const bool deep = s.k[0] + s.r[0] >= callable_depth() && (!ev->has_normal || s.k[1] + s.r[1] >= callable_depth()),
+               plain_sight = ev->has_normal ? inherited_like(s.k[1], s.k[1] + s.r[1]) : to_germ_like,
+               odd = !plain_sight,
+               telling = ev->has_normal ? !may_be(s.k[1], s.k[1] + s.r[1]) : !to_germ_like;  // telling: neither does it look inherited, nor would an
                                                             // inherited allele be missed that often
     const size_t c = s.cls;
     const auto scale = [&](int e) {
@@ -2959,25 +3098,28 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
         for (int v = 0; v < kVersions; ++v) {
             const int k = kVersionClass[v], ax = kClass[k].axis;
             const size_t kk = static_cast<size_t>(k), ss = static_cast<size_t>(st);
-            const bool teaches = deep && (k > 0 || odd);
+            const double art_w = !deep ? 0.0 : (k > 0 ? 1.0 : (ev->has_normal ? (odd ? 1.0 : 0.0) : to_odd_w));
+            const bool teaches = art_w > 0.0;
             const double* x = w.art[st][v].v;
             const double r = u * lane_sum(x, kGrid);
+            const double rw = art_w * r;
             if (teaches)
-                for (int g = 0; g < kGrid; ++g) t.art[ss][kk][static_cast<size_t>(g)] += u * x[g] * whole_cluster[st];
+                for (int g = 0; g < kGrid; ++g) t.art[ss][kk][static_cast<size_t>(g)] += art_w * u * x[g] * whole_cluster[st];
             by_class[k] += r;
-            if (teaches && st != kTumourOnly) t.locus[k > 0][s.cell][s.copy] += r * whole_cluster[st];
+            const bool learn_art = !ev->has_normal || st != kTumourOnly;
+            if (teaches && learn_art) t.locus[k > 0][s.cell][s.copy] += rw * whole_cluster[st];
             if (teaches) {
-                t.cls_a[ss][kk][c] += r;
-                if (st != kTumourOnly) t.ctx_a[static_cast<size_t>(channel_of(s))] += r;
+                t.cls_a[ss][kk][c] += rw;
+                if (learn_art) t.ctx_a[static_cast<size_t>(channel_of(s))] += rw;
             }
-            if (teaches && st != kTumourOnly && k > 0 && kClass[k].dir) t.available[k][w.share[k]] += r;
-            if (!teaches || r < 1e-3 || ax < 0 || st == kTumourOnly)
+            if (teaches && learn_art && k > 0 && kClass[k].dir) t.available[k][w.share[k]] += rw;
+            if (!teaches || r < 1e-3 || ax < 0 || !learn_art)
                 continue;  // what artifacts look like is learned where they are proven: in both libraries or in the
-                           // normal
+                           // normal (or from tumor artifacts when tumor-only)
             double xf[kGrid];
             for (int g = 0; g < kGrid; ++g) xf[g] = x[g] * kF[g];
             const double f = u * lane_sum(xf, kGrid) / r;
-            for (int l = st == kNormalOnly; l < 2; ++l) {
+            for (int l = st == kNormalOnly; l < (ev->has_normal ? 2 : 1); ++l) {
                 if (k == 1) {
                     for (int z = 0; z < kLevels[ax]; ++z) {
                         const double pos = bq_pos[l][z];
@@ -3015,12 +3157,14 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
     q.young = 0;
     if (!deep) return;
     t.errors[s.group] += p[kError];
-    if (const Level l = stack_of(s.k[0] + s.r[0], s.k[1] + s.r[1]); l.rate > 0) {
+    if (const Level l = stack_of(s.k[0] + s.r[0], ev->has_normal ? (s.k[1] + s.r[1]) : (s.k[0] + s.r[0])); l.rate > 0) {
         t.stack[l.from] += p[kCopies] * l.low * stacked[l.from] / l.rate;
         t.stack[l.from + 1] += p[kCopies] * l.high * stacked[l.from + 1] / l.rate;
     }
-    if (s.event[0])
-        t.gain += weight * std::log1p(std::exp(std::min(700.0, w.z[kSomatic] - w.others)));
+    if (s.event[0]) {
+        const double gw = ev->has_normal ? 1.0 : to_odd_w;
+        if (gw > 0.0) t.gain += gw * weight * std::log1p(std::exp(std::min(700.0, w.z[kSomatic] - w.others)));
+    }
     double plain[2];
     const Ride& shown = w.shown;
     const auto& drag = shown.drag;
@@ -3049,17 +3193,23 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
         return w.art[st][0].v[0] >= 0 ? scale(e) * lane_sum(w.art[st][0].v, kGrid) : 0.0;
     };
     if (plain_sight) learn(kNear, germ, drags, plains, L[0], &L[1]);
-    if (odd) {
-        learn(kForeign, of_plain(kArtBoth, kBoth), drags, plains, L[0], &L[1]);
-        learn(kForeign, of_plain(kArtTumour, kTumourOnly), drag[0], plain[0], L[0], nullptr);
+    {
+        const double fw = ev->has_normal ? (odd ? 1.0 : 0.0) : to_odd_w;
+        if (fw > 0.0) {
+            learn(kForeign, fw * of_plain(kArtBoth, kBoth), drags, plains, L[0], &L[1]);
+            learn(kForeign, fw * of_plain(kArtTumour, kTumourOnly), drag[0], plain[0], L[0], nullptr);
+        }
     }
     learn(kDamage, std::max(0.0, p[kArtBoth] - of_plain(kArtBoth, kBoth)), drags, plains, L[0], &L[1]);
     learn(kDamage, p[kArtNormal], drag[1], plain[1], L[1], nullptr);
-    if (plain_sight) {
+    if (plain_sight || !ev->has_normal) {
         const double u = scale(kHet), all_half = lane_sum(w.half.v, kGrid);
         for (int g = 0; g < kGrid; ++g) {
             t.het[static_cast<size_t>(g)] += u * w.real[rHet][g];
-            t.half[static_cast<size_t>(g)] += p[kHet] * w.two * w.half[g] / all_half;
+            if (ev->has_normal)
+                t.half[static_cast<size_t>(g)] += p[kHet] * w.two * w.half[g] / all_half;
+            else if (to_bal_het)
+                t.half[static_cast<size_t>(g)] += u * w.real[rHet][g];
         }
         t.hom += p[kHom];
         t.cls_g[c] += germ;
@@ -3067,24 +3217,33 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
     }
     if (s.event[0]) {
         const double us = scale(kSomatic), um = scale(kMirrorT),
-                     both_copies = gone.empty() ? 1.0 : 1 - gone[static_cast<size_t>(s.place)];
+                     both_copies = gone.empty() ? 1.0 : 1 - gone[static_cast<size_t>(s.place)],
+                     som_w = ev->has_normal ? ((odd && telling) ? 1.0 : 0.0) : to_odd_w;
         double strays = 0, sum = 0;
         for (int g = 0; g < kGrid; ++g) {
-            const double x = (odd && telling)
-                                 ? us * w.real[rSomatic][g] * both_copies
+            const double x = som_w > 0.0
+                                 ? som_w * us * w.real[rSomatic][g] * both_copies
                                  : 0.0;  // whatever may be inherited teaches nothing about somatic variants
             strays += w.real[rSomatic][g] * w.leaked[g];
             sum += w.real[rSomatic][g];
             t.som[static_cast<size_t>(g)] += x;
             t.found[static_cast<size_t>(g)] += us * w.real[rSomatic][g];
-            if (odd) t.som_all += us * w.real[rSomatic][g] * both_copies;
+            if (ev->has_normal ? odd : (som_w > 0.0)) t.som_all += (ev->has_normal ? 1.0 : som_w) * us * w.real[rSomatic][g] * both_copies;
             t.both_t[static_cast<size_t>(g)] += (admitted ? x : 0.0) + um * w.real[rMirror][g];
         }
-        if (odd && telling) {
-            t.cls_s[c] += p[kSomatic] * both_copies;
-            t.ctx_s[static_cast<size_t>(channel_of(s))] += p[kSomatic] * both_copies;
+        if (som_w > 0.0) {
+            t.cls_s[c] += som_w * p[kSomatic] * both_copies;
+            t.ctx_s[static_cast<size_t>(channel_of(s))] += som_w * p[kSomatic] * both_copies;
         }
         q.own = static_cast<float>(sum > 0 ? std::max(0.0, s.k[1] - strays / sum) : s.k[1]);
+    }
+    if (!ev->has_normal && to_odd_w > 0.0 && s.event[0]) {
+        // Normalize against w.total once somatic is admitted so real clonal/subclonal somatic SNVs never inflate kYoung (t.priv)
+        const double y_den = admitted ? w.total : rest;
+        const double uy = w.peak[kYoung] < -1e299 ? 0.0 : to_odd_w * weight * std::exp(w.peak[kYoung] - y_den);
+        const double py = to_odd_w * std::exp(w.z[kYoung] - y_den);
+        for (size_t g = 0; g < kGrid; ++g) t.priv[g] += uy * w.real[rYoung][g];
+        t.cls_n[c] += py;
     }
     if (odd && s.event[1]) {
         const double u = scale(kPrivateN);
@@ -3098,23 +3257,42 @@ inline void NoiseField::tally(const Site& s, const std::array<Library, 2>& L, co
         q.young = all > 0 ? static_cast<float>(few / all) : 0.0f;
         t.cls_n[c] += p[kPrivateN];
     }
-    if (odd) {
-        const double u = scale(kMosaic);
-        for (int g = 0; g < kGrid; ++g) t.mos[static_cast<size_t>(g)] += u * w.real[rMosaic][g];
-        t.cls_m[c] += p[kMosaic];
+    {
+        const double mw = ev->has_normal ? (odd ? 1.0 : 0.0) : to_odd_w;
+        if (mw > 0.0) {
+            const double u = mw * scale(kMosaic);
+            for (int g = 0; g < kGrid; ++g) t.mos[static_cast<size_t>(g)] += u * w.real[rMosaic][g];
+            t.cls_m[c] += mw * p[kMosaic];
+        }
     }
 }
 
 // germline alleles, in plain sight or not
 inline void NoiseField::fit_germline(const Tally& t, bool looked) {
     het_depth.fill(0);
-    if (looked)
+    if (looked) {
+        double b_tot = 0, b_unl = 0, h_tot = 0, h_unl = 0;
         for (size_t i = 0; i < ev->sites.size(); ++i) {
             const Site& s = ev->sites[i];
-            const int n = s.k[1] + s.r[1];
-            if (n < 256 && inherited_like(s.k[1], n))
+            const int hl = ev->has_normal ? 1 : 0;
+            const int n = s.k[hl] + s.r[hl];
+            if (n < 256 && inherited_like(s.k[hl], n))
                 het_depth[static_cast<size_t>(n)] += static_cast<double>(post[i].p[kHet]);
+            if (!ev->has_normal && !s.in_pon && s.copy == 0) {
+                const double ph = static_cast<double>(post[i].p[kHet]), pm = static_cast<double>(post[i].p[kHom]);
+                b_tot += ph;
+                h_tot += pm;
+                if (s.pop_af < 0.f) {
+                    b_unl += ph;
+                    h_unl += pm;
+                }
+            }
         }
+        if (!ev->has_normal && (b_tot > 0 || h_tot > 0)) {
+            f_unlisted_het = std::clamp((b_unl + 0.5) / (b_tot + 1.0), 1e-4, 1.0);
+            f_unlisted_hom = std::clamp((h_unl + 0.5) / (h_tot + 1.0), 1e-4, 1.0);
+        }
+    }
     fit_uneven(t.half);
     double all = 0, classed = 0, b6 = 0;
     for (double x : t.het) all += x;
@@ -3618,7 +3796,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
     const auto absent = [](int st, int w) {
         return (st == kTumourOnly && w == 1) || (st == kNormalOnly && w == 0);
     };
-    for (int w = 0; w < 2; ++w) {
+    for (int w = 0; w < (ev->has_normal ? 2 : 1); ++w) {
         double alone_s[kGrid];
         others_silent(1, 1, w ? kNormalOnly : kTumourOnly, w, alone_s);
         std::vector<std::array<double, kGrid>> alone(static_cast<size_t>(kStates * kNoiseClasses));
@@ -3787,13 +3965,21 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
         };
         std::vector<Pool> pool;
         double all = 0;
+        size_t y_lo = lowest;
+        if (!ev->has_normal) {
+            const double min_k = std::max(2.0, static_cast<double>(ev->need[0][static_cast<size_t>(depth_bin(static_cast<uint32_t>(std::max(1.0, usual_tumour))))]));
+            y_lo = 0;
+            while (y_lo + 1 < static_cast<size_t>(kHalf) && kF[y_lo] * usual_tumour < .95 * min_k) ++y_lo;
+        }
         const auto seen_at = [&](size_t g) {
-            return (callable * unclear(kF[g]) + kPrivateBases) * detect_s[1][g] + due_n[g];
+            return ev->has_normal ? ((callable * unclear(kF[g]) + kPrivateBases) * detect_s[1][g] + due_n[g])
+                                  : ((callable + kPrivateBases) * detect_s[0][g] + due_s[g]);
         };
-        for (size_t g = lowest; g < kGrid; ++g) all += neutral[g] * seen_at(g);
-        for (size_t g = lowest; g < kGrid; ++g) {
+        for (size_t g = y_lo; g < kGrid; ++g) all += neutral[g] * seen_at(g);
+        for (size_t g = y_lo; g < kGrid; ++g) {
             const double room = neutral[g] * seen_at(g);
-            pool.push_back({t.priv[g] + private_n[g] * got_n[g] + room / all, room, 1});
+            const double missed = ev->has_normal ? (private_n[g] * got_n[g]) : (young[g] * got_s[g]);
+            pool.push_back({t.priv[g] + missed + room / std::max(1e-30, all), room, 1});
             while (pool.size() > 1 &&
                    pool[pool.size() - 2].seen * pool.back().room > pool.back().seen * pool[pool.size() - 2].room) {
                 const Pool y = pool.back();
@@ -3806,7 +3992,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
         const double A = pool.front().seen / pool.front().room;
         private_seen = 0;
         size_t g = 0;
-        for (; g < lowest; ++g) {
+        for (; g < y_lo; ++g) {
             own_n[g] = 0;
             private_n[g] = A * neutral[g];
         }
@@ -3820,18 +4006,20 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
         fit.young = 0;
         for (g = 0; g < kGrid; ++g) {
             young[g] = A * neutral[g];
-            fit.young += young[g] * callable * detect_s[1][g];
+            fit.young += young[g] * callable * (ev->has_normal ? detect_s[1][g] : detect_s[0][g]);
         }
     }
     // The others have mirror images in the tumour, as many, plus one, at fractions known from the normal's as far as
     // those are many
-    {
+    if (ev->has_normal) {
         Spectrum n, room;
         for (size_t g = 0; g < kGrid; ++g) {
             n[g] = own_n[g] + kPrivateSpectrum * (tumour_only > 1 ? t.both_t[g] / tumour_only : prior[g]);
             room[g] = (callable + kPrivateBases) * detect_s[1][g] + due_n[g];
         }
         share_out(n, kPrivateSpectrum, room, mirror);
+    } else {
+        mirror.fill(0.0);
     }
     fit_mosaic(t);
     fit_regions(private_seen);
@@ -3853,7 +4041,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
     fit_contexts(t.ctx_s, t.ctx_g, t.ctx_a);
     for (size_t st = 0; st < kStates; ++st) {
         auto n = t.cls_a[st];
-        if (st == kTumourOnly)
+        if (ev->has_normal && st == kTumourOnly)
             for (size_t k = 0; k < kNoiseClasses; ++k)
                 for (size_t c = 0; c < kClasses6; ++c) n[k][c] = t.cls_a[kBoth][k][c] + t.cls_a[kNormalOnly][k][c];
         std::array<double, kClasses6> all{};
@@ -3965,8 +4153,12 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
             std::max(1e-300, artifact[kBoth][0][g] * loss);  // a clean germline allele of both libraries, lost in the
                                                              // tumour as often as heterozygous sites are
     // tumour-only artifacts: as in the normal, times a factor common to the library; kinds scatter around it by an
-    // amount read off the kinds themselves (Paule-Mandel)
-    {
+    // amount read off the kinds themselves (Paule-Mandel). Without a normal library, learned directly from exposure.
+    if (!ev->has_normal) {
+        for (size_t k = 1; k < kNoiseClasses; ++k)
+            for (size_t g = 0; g < kGrid; ++g)
+                artifact[kTumourOnly][k][g] = std::max(1e-300, events[kTumourOnly][k][g] / std::max(1.0, exposure[kTumourOnly][k][g]));
+    } else {
         double r[kNoiseClasses], e[kNoiseClasses], x[kNoiseClasses], v[kNoiseClasses], mu = 0;
         for (size_t k = 1; k < kNoiseClasses; ++k) {
             r[k] = e[k] = 0;
@@ -4704,7 +4896,7 @@ inline std::vector<Posterior> NoiseField::run(int max_iterations) {
             fit_rates(false);
             expected_nulls();
             prepare();
-            find_losses();
+            if (ev->has_normal) find_losses();
         }
         const double now = std::accumulate(t.som.begin(), t.som.end(), 0.0);
         found.push_back(now);
@@ -4725,11 +4917,15 @@ inline std::vector<Posterior> NoiseField::run(int max_iterations) {
             if (it + 1 >= kWatch) {
                 admitted = true;
                 since = -1;
+                if (!ev->has_normal) {
+                    for (size_t g = 0; g < kGrid; ++g)
+                        somatic[g] = std::max(somatic[g], 25.0 / (static_cast<double>(kGrid) * callable * std::max(1e-3, detect_s[0][g])));
+                }
             }
             continue;
         }
         if (since >= kSettle && settled(since)) {
-            if (asked < 6 && find_leak()) {
+            if (ev->has_normal && asked < 6 && find_leak()) {
                 ++asked;
                 since = 0;
                 continue;
@@ -4740,7 +4936,7 @@ inline std::vector<Posterior> NoiseField::run(int max_iterations) {
     admitted = true;
     rate_sites();
     prepare();
-    find_losses();
+    if (ev->has_normal) find_losses();
     // Two-component hierarchical BMA after M1 converges unhandicapped: mix the converged somatic
     // population M1 (weight pop_w) with a conservative sporadic single-variant baseline M0.
     // If find_leak() confirmed tumor-in-normal contamination (leak_odds > 0), refresh fit.log_evidence
@@ -4795,7 +4991,7 @@ inline std::vector<Posterior> NoiseField::judge(const Evidence& more) {
     whole = 1;
     rate_sites();
     prepare();
-    find_losses();
+    if (ev->has_normal) find_losses();
     // Only normal events contribute to the two regional updates. Of
     // these, the ones without an alternative in the tumour do not have a
     // mirror term, the sole term depending on the region: their entry is

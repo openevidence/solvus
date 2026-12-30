@@ -14147,5 +14147,151 @@
         }
       }
     }
+  },
+  "v016_release": {
+    "version": "0.16.0",
+    "base_commit": "7e10a61b0e678e63a784854fcc93f4b6147f9272",
+    "source_sha256": "50f18696ce25bf17614b5b18d50c210360048ad86cdacc1204e568d1968c02c8",
+    "top_level_note": "Top-level version/source_sha256 fields remain frozen at v0.14.0 for strictly append-only historical provenance; all v0.16.0 metrics live in this v016_release block.",
+    "paired_25_wall_s": {
+      "v015": 2171.8,
+      "v016": 2030.8,
+      "speedup": 1.069,
+      "faster_count": "23/25",
+      "order_agreement": "25/25",
+      "max_repeat_diff_pct": 15.6,
+      "slowest": {
+        "dataset": "seqc2_wes_fd1",
+        "v015_s": 45.71,
+        "v016_s": 60.74,
+        "speedup": 0.753
+      },
+      "fastest": {
+        "dataset": "giab_ctdna_vaf_05pct",
+        "speedup": 1.79
+      },
+      "max_repeat_diff_v016_pct": 7.1,
+      "max_repeat_diff_v015_pct": 15.6
+    },
+    "paired_20_core_wall_s": {
+      "v015": 1157.5,
+      "v016": 1061.1,
+      "speedup": 1.091
+    },
+    "paired_lr5_wall_s": {
+      "v015": 1014.3,
+      "v016": 969.8,
+      "speedup": 1.046
+    },
+    "paired_rss_under_1gib": "22/25",
+    "paired_call_parity": "23/24 same calls (hg008_ont_c20_15m indel F1 0.3636 -> 0.3200, +6 false indels); colo829_illumina_multichr_cnv ploidy 3.2445 -> 3.2296 (purity 0.99491 unchanged)",
+    "tumor_only_germline_list_protocol": "98.5% of SNPs called in each donor's matched normal with true somatic sites excluded (AF=0.05 stand-in for gnomAD; gnomAD itself was not run)",
+    "tumor_only_gains": {
+      "colo20_mix25_gvcf985_snv_f1": {
+        "v015": 0.0669,
+        "v016": 0.7578
+      },
+      "colo20_gvcf985_snv_f1": {
+        "v015": 0.002,
+        "v016": 0.487
+      },
+      "colo20_mix25_bam_only_snv_f1": {
+        "v015": 0.161,
+        "v016": 0.6101
+      },
+      "wesfd1_bam_only_snv_f1": {
+        "v015": 0.0,
+        "v016": 0.202
+      },
+      "coloont20_gvcf985_snv_f1": {
+        "v015": 0.0098,
+        "v016": 0.1664
+      },
+      "null_colo20N_fp": {
+        "v015": [
+          5195,
+          360
+        ],
+        "v016": [
+          0,
+          0
+        ]
+      },
+      "null_colo22N_fp": {
+        "v015": [
+          2537,
+          407
+        ],
+        "v016": [
+          0,
+          0
+        ]
+      },
+      "null_wesfdN_fp": {
+        "v015": [
+          0,
+          0
+        ],
+        "v016": [
+          0,
+          0
+        ]
+      },
+      "rss_reduction_colo_hg008_pct": "45% to 70%"
+    },
+    "tumor_only_losses_and_limits": {
+      "germline_list_low_f1_count": "3/6 remain at SNV F1 0.03-0.04 (hg008_sr, hg008_hifi, colo829_hifi)",
+      "true_indels_across_11_tumors": {
+        "v015": 12,
+        "v016": 2,
+        "total_truth_indels": 471,
+        "zero_indel_tumors": "9/11"
+      },
+      "false_snvs_rose_on_tumors": "5/11 (e.g. seqc2_chr16 88 -> 826, colo829_hifi 2713 -> 6655)",
+      "normal_only_false_calls_without_germline_vcf": {
+        "null_ffpeN": [
+          138,
+          5
+        ],
+        "null_wgs16N": [
+          130,
+          5
+        ],
+        "four_higher_normals_total_range": "971 to 2620"
+      },
+      "total_20_run_wall_s": {
+        "v015": 1039.5,
+        "v016": 1423.1,
+        "slower_count": "16/20",
+        "max_slowdown": "7.1x (null_colo20N)"
+      },
+      "unmixed_colo829_bam_only_snv_f1": {
+        "chr20": 0.0382,
+        "chr22": 0.0226
+      },
+      "purity_0_ploidy_2_count": "6/11 tumor-only runs (all COLO829)",
+      "seqc2_chr16_rss_change_pct": "+4.7% (tumor), +9.5% (normal)"
+    },
+    "workflow_hardening_checks": {
+      "v015": "0/5",
+      "v016": "5/5",
+      "germline_200k_rss_mib": 151.0,
+      "csi_gt_512mb_verified": true
+    },
+    "determinism": {
+      "hifi_chr20_threads": "16t == 7t exact",
+      "synthetic_threads": "1t == 4t exact",
+      "max_benchmarked_threads": 16
+    },
+    "asan_ubsan_fco": "10 full-corpus + 22 TO/workflow/pbx + HG008_NP_HiFi_chr20 PASS",
+    "c3_literals_total": 246,
+    "c3_counts": {
+      "DERIVED": 43,
+      "INFRA/TILE": 135,
+      "CLIFF/HEURISTIC": 34,
+      "HARMLESS_FLAT": 34
+    },
+    "c3_untested_new_tumor_only_constants": 6,
+    "exact_release_code_runs": "65/65"
   }
 }

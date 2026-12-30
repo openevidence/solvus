@@ -24,6 +24,7 @@
 
 #include "solvus_core/math_utils.hpp"
 #include "solvus_core/models.hpp"
+#include "solvus_core/vcf_priors.hpp"
 #include "solvus_core/haplotype_realign.hpp"
 
 #ifdef SOLVUS_HAVE_HTSLIB
@@ -45,7 +46,7 @@ inline constexpr int kDiscordantMapqCap = kMinMidMapq - 1; // Derived cap (14) k
 inline constexpr int kSuboptMapqSlope = 2;             // Empirical conservative MAPQ slope per (AS - XS) point (Karlin-Altschul 10*log10(e)*lambda = 6.01 for (+1, -4)).
 inline constexpr int kMinNormalSnvBq = 10;             // Canonical Phred Q10 floor (P_err <= 0.1) for normal SNV pileup counting.
 inline constexpr int kLongestPairedGap = 2500;          // Longest insertion or deletion the paired engine reads itself (gap::kLongestGap); longer ones are left to this scanner.
-inline constexpr int kMaxCalChunks = 16;               // Equal-basepair calibration bucket count spanning the full target region.
+inline constexpr int kCalBuckets = 16;               // Equal-basepair calibration bucket count spanning the full target region.
 inline constexpr int kNoiseTiles = 8;                  // Tiles per calibration bucket whose error dispersion is fitted on its own (at most 128 over the region).
 inline constexpr uint64_t kMinCalChunkSites = 1000;    // Minimum interior normal sites in a chunk for per-chunk robust RT-BB pooling.
 inline constexpr double kRtbbPriorKappa = 2500.0;      // Log-normal hyperprior median for kappa_sub (open C3 cliff in v0.5.0; moves tumor-only 131->142 at 0.5x/2x).
@@ -8790,12 +8791,11 @@ inline ScanResult scan_and_call_htslib(
     const bool to_use_loc_pr = (to_has_germ || to_has_pon);
     std::unordered_map<std::string, float> gmap;
     std::unordered_map<std::string, float> pmap;
-    if (to_has_germ) gmap = load_vcf_af_htslib(germline_vcf, intervals);
-    if (to_has_pon) pmap = load_vcf_af_htslib(pon_vcf, intervals);
+    // Bounded-RAM: germline/PON VCFs are queried strictly for emitted candidate sites after scanning (O(n_candidates) RAM).
 
-    // Deterministic full-region calibration: partition ALL chunks into up to kMaxCalChunks equal-bp buckets
+    // Deterministic full-region calibration: partition ALL chunks into up to kCalBuckets equal-bp buckets
     // so calibration uses 100% of the target region regardless of whether input is 1 chromosome or 250k BED intervals.
-    int n_cal = std::min(n_chunks, kMaxCalChunks);
+    int n_cal = std::min(n_chunks, kCalBuckets);
     std::vector<std::vector<int>> cal_buckets(static_cast<std::size_t>(n_cal));
     // Error dispersion is told tile by tile, kNoiseTiles of them to a bucket, so a noisy stretch is never averaged away.
     std::vector<NoiseTally> noise_tiles(static_cast<std::size_t>(n_cal * kNoiseTiles));
@@ -8803,7 +8803,7 @@ inline ScanResult scan_and_call_htslib(
     std::vector<double> tile_kappa;
     std::vector<int> cal_idx(static_cast<std::size_t>(n_cal), -1);
     std::vector<int> cal_slot(static_cast<std::size_t>(n_chunks), -1);
-    const bool use_fused_cal = (n_chunks <= kMaxCalChunks * 2);
+    const bool use_fused_cal = (n_chunks <= kCalBuckets * 2);
     if (n_cal > 0) {
         int64_t cum_bp = 0;
         const int64_t denom_bp = std::max<int64_t>(1, total_bp);
@@ -8834,6 +8834,19 @@ inline ScanResult scan_and_call_htslib(
     std::vector<CalStats> cal_parts(static_cast<std::size_t>(n_cal));
     std::vector<DeferredChunk> cal_deferred(static_cast<std::size_t>(n_cal));
     std::vector<uint8_t> cal_n_saw_mi(static_cast<std::size_t>(n_cal), 0);
+    struct CalWorkItem { int bkt; int ci; bool fused; };
+    std::vector<CalWorkItem> cal_work;
+    for (int bi = 0; bi < n_cal; ++bi) {
+        const auto& bkt = cal_buckets[static_cast<std::size_t>(bi)];
+        for (std::size_t j = 0; j < bkt.size(); ++j) {
+            const int ci = bkt[j];
+            cal_work.push_back({bi, ci, use_fused_cal && j == 0 && cal_slot[static_cast<std::size_t>(ci)] == bi});
+        }
+    }
+    const int n_cal_work = static_cast<int>(cal_work.size());
+    std::vector<CalStats> cal_item_parts(static_cast<std::size_t>(n_cal_work));
+    std::vector<uint8_t> cal_item_n_mi(static_cast<std::size_t>(n_cal_work), 0);
+    std::vector<std::pair<uint64_t, int>> lpt_weights;
     std::array<uint64_t, 512> global_tdp_hist{};
     CalStats merged_cal;
     std::vector<ChunkOut> chunk_outs(static_cast<std::size_t>(n_chunks));
@@ -9004,27 +9017,20 @@ inline ScanResult scan_and_call_htslib(
         }
         std::array<uint64_t, 512> loc_tdp_hist{};
         #pragma omp for schedule(dynamic, 1)
-        for (int i = 0; i < n_cal; ++i) {
+        for (int wi = 0; wi < n_cal_work; ++wi) {
             if (!ok) continue;
             try {
-                bool n_mi_any = false;
-                const auto& bkt = cal_buckets[static_cast<std::size_t>(i)];
-                for (std::size_t j = 0; j < bkt.size(); ++j) {
-                    const int ci = bkt[j];
-                    const NoiseTally before(cal_parts[static_cast<std::size_t>(i)]);
-                    if (use_fused_cal && j == 0 && cal_slot[static_cast<std::size_t>(ci)] == i) {
-                        bool n_mi = false;
-                        process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
-                                      chunk_outs[static_cast<std::size_t>(ci)],
-                                      &cal_parts[static_cast<std::size_t>(i)],
-                                      &cal_deferred[static_cast<std::size_t>(i)], &n_mi, loc_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(ci)].chrom));
-                        if (n_mi) n_mi_any = true;
-                    } else {
-                        calibrate_chunk(th, chunks[static_cast<std::size_t>(ci)], cal_parts[static_cast<std::size_t>(i)]);
-                    }
-                    noise_tiles[static_cast<std::size_t>(noise_tile[static_cast<std::size_t>(ci)])].add_since(cal_parts[static_cast<std::size_t>(i)], before);
+                const auto& item = cal_work[static_cast<std::size_t>(wi)];
+                if (item.fused) {
+                    bool n_mi = false;
+                    process_chunk(th, chunks[static_cast<std::size_t>(item.ci)], empty_ch, nullptr, has_normal,
+                                  chunk_outs[static_cast<std::size_t>(item.ci)],
+                                  &cal_item_parts[static_cast<std::size_t>(wi)],
+                                  &cal_deferred[static_cast<std::size_t>(item.bkt)], &n_mi, loc_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(item.ci)].chrom));
+                    cal_item_n_mi[static_cast<std::size_t>(wi)] = static_cast<uint8_t>(n_mi);
+                } else {
+                    calibrate_chunk(th, chunks[static_cast<std::size_t>(item.ci)], cal_item_parts[static_cast<std::size_t>(wi)]);
                 }
-                cal_n_saw_mi[static_cast<std::size_t>(i)] = static_cast<uint8_t>(n_mi_any);
             } catch (const std::exception& ex) {
                 #pragma omp critical
                 { if (err_msg.empty()) err_msg = ex.what(); }
@@ -9034,6 +9040,14 @@ inline ScanResult scan_and_call_htslib(
         {
             if (err_msg.empty()) {
                 bool any_n_mi = false;
+                for (int wi = 0; wi < n_cal_work; ++wi) {
+                    const auto& item = cal_work[static_cast<std::size_t>(wi)];
+                    const NoiseTally before(cal_parts[static_cast<std::size_t>(item.bkt)]);
+                    cal_parts[static_cast<std::size_t>(item.bkt)].add(cal_item_parts[static_cast<std::size_t>(wi)]);
+                    noise_tiles[static_cast<std::size_t>(noise_tile[static_cast<std::size_t>(item.ci)])].add_since(
+                        cal_parts[static_cast<std::size_t>(item.bkt)], before);
+                    if (cal_item_n_mi[static_cast<std::size_t>(wi)]) cal_n_saw_mi[static_cast<std::size_t>(item.bkt)] = 1;
+                }
                 for (int i = 0; i < n_cal; ++i) {
                     merged_cal.add(cal_parts[static_cast<std::size_t>(i)]);
                     if (cal_n_saw_mi[static_cast<std::size_t>(i)]) any_n_mi = true;
@@ -9060,39 +9074,46 @@ inline ScanResult scan_and_call_htslib(
                 }
                 if (ok && n_threads > 1 && static_cast<int>(rem_chunks.size()) > n_threads &&
                     total_bp / n_chunks >= kTileBp) {
-                    auto span_bytes = [](hts_idx_t* idx, int qtid, int64_t s0, int64_t e0) -> uint64_t {
-                        if (!idx || qtid < 0) return 0;
-                        HtsItrPtr it(sam_itr_queryi(idx, qtid, static_cast<hts_pos_t>(s0), static_cast<hts_pos_t>(e0)));
-                        if (!it || !it->off || it->n_off <= 0) return 0;
-                        uint64_t tot = 0;
-                        for (int k = 0; k < it->n_off; ++k) {
-                            uint64_t u = it->off[k].u >> 16;
-                            uint64_t v = it->off[k].v >> 16;
-                            if (v >= u) tot += (v - u);
-                        }
-                        return tot;
-                    };
-                    std::vector<std::pair<uint64_t, int>> weights(rem_chunks.size());
-                    for (std::size_t k = 0; k < rem_chunks.size(); ++k) {
-                        const int ci = rem_chunks[k];
-                        const auto& ivc = chunks[static_cast<std::size_t>(ci)];
-                        int qtt = sam_hdr_name2tid(th.th.get(), ivc.chrom.c_str());
-                        uint64_t w = span_bytes(th.ti.get(), qtt, ivc.start0, ivc.end0);
-                        if (has_normal && th.ni && th.nh) {
-                            int qtn = sam_hdr_name2tid(th.nh.get(), ivc.chrom.c_str());
-                            w += span_bytes(th.ni.get(), qtn, ivc.start0, ivc.end0);
-                        }
-                        if (w == 0) w = 1;
-                        weights[k] = {w, ci};
-                    }
-                    std::sort(weights.begin(), weights.end(), [](const auto& a, const auto& c) {
-                        if (a.first != c.first) return a.first > c.first;
-                        return a.second < c.second;
-                    });
-                    for (std::size_t k = 0; k < rem_chunks.size(); ++k) rem_chunks[k] = weights[k].second;
+                    lpt_weights.resize(rem_chunks.size());
                 }
             } else {
                 cal_ok = false;
+            }
+        }
+        if (cal_ok && !lpt_weights.empty()) {
+            auto span_bytes = [](hts_idx_t* idx, int qtid, int64_t s0, int64_t e0) -> uint64_t {
+                if (!idx || qtid < 0) return 0;
+                HtsItrPtr it(sam_itr_queryi(idx, qtid, static_cast<hts_pos_t>(s0), static_cast<hts_pos_t>(e0)));
+                if (!it || !it->off || it->n_off <= 0) return 0;
+                uint64_t tot = 0;
+                for (int k = 0; k < it->n_off; ++k) {
+                    uint64_t u = it->off[k].u >> 16;
+                    uint64_t v = it->off[k].v >> 16;
+                    if (v >= u) tot += (v - u);
+                }
+                return tot;
+            };
+            const int n_rem_w = static_cast<int>(rem_chunks.size());
+            #pragma omp for schedule(dynamic, 16)
+            for (int k = 0; k < n_rem_w; ++k) {
+                const int ci = rem_chunks[static_cast<std::size_t>(k)];
+                const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+                int qtt = sam_hdr_name2tid(th.th.get(), ivc.chrom.c_str());
+                uint64_t w = span_bytes(th.ti.get(), qtt, ivc.start0, ivc.end0);
+                if (has_normal && th.ni && th.nh) {
+                    int qtn = sam_hdr_name2tid(th.nh.get(), ivc.chrom.c_str());
+                    w += span_bytes(th.ni.get(), qtn, ivc.start0, ivc.end0);
+                }
+                if (w == 0) w = 1;
+                lpt_weights[static_cast<std::size_t>(k)] = {w, ci};
+            }
+            #pragma omp single
+            {
+                std::sort(lpt_weights.begin(), lpt_weights.end(), [](const auto& a, const auto& c) {
+                    if (a.first != c.first) return a.first > c.first;
+                    return a.second < c.second;
+                });
+                for (std::size_t k = 0; k < rem_chunks.size(); ++k) rem_chunks[k] = lpt_weights[k].second;
             }
         }
         th.sc.release_calibration();
@@ -9264,9 +9285,40 @@ inline ScanResult scan_and_call_htslib(
             co.shrink_compact();
         }
     }
-    // Population-AF and PON hash tables are no longer needed after ingestion completes.
-    gmap.clear();
-    pmap.clear();
+    // Bounded-RAM candidate-only VCF query for barcoded tumor-only scanner mode (O(n_full_sites) RAM even on 700M gnomAD!)
+    if (to_use_loc_pr) {
+        std::vector<VcfPriorEntry> keys;
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            const std::string& ch_s = chunks[static_cast<std::size_t>(ci)].chrom;
+            co.full_sites.for_each([&](const CompactFullSite& fs) {
+                std::string r_s = (fs.flags & 1u) ? co.indel_alleles[fs.indel_idx].first : std::string(1, idx_to_base(fs.ref_idx));
+                std::string a_s = (fs.flags & 1u) ? co.indel_alleles[fs.indel_idx].second : std::string(1, idx_to_base(fs.alt_idx));
+                keys.push_back({ch_s, fs.pos0, std::move(r_s), std::move(a_s), 0.f});
+            });
+        }
+        VcfPriorTable scan_priors;
+        if (to_has_germ) query_vcf_entries_for_keys(germline_vcf, keys, true, -1.0f, scan_priors.germ);
+        if (to_has_pon) query_vcf_entries_for_keys(pon_vcf, keys, false, 1.0f, scan_priors.pon);
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            const std::string& ch_s = chunks[static_cast<std::size_t>(ci)].chrom;
+            co.full_sites.for_each_mut([&](CompactFullSite& fs) {
+                std::string r_s = (fs.flags & 1u) ? co.indel_alleles[fs.indel_idx].first : std::string(1, idx_to_base(fs.ref_idx));
+                std::string a_s = (fs.flags & 1u) ? co.indel_alleles[fs.indel_idx].second : std::string(1, idx_to_base(fs.alt_idx));
+                const auto* ge = to_has_germ ? scan_priors.find_germ(ch_s, fs.pos0, r_s, a_s) : nullptr;
+                const bool in_p = to_has_pon && scan_priors.has_pon(ch_s, fs.pos0, r_s, a_s);
+                if (ge != nullptr || in_p) {
+                    ToPrMeta pm;
+                    pm.in_germ = (ge != nullptr) ? 1 : 0;
+                    pm.in_pon = in_p ? 1 : 0;
+                    pm.germ_af = (ge != nullptr) ? ge->af : -1.0f;
+                    fs.to_pr_idx = static_cast<uint32_t>(co.to_pr_meta.size());
+                    co.to_pr_meta.push_back(pm);
+                }
+            });
+        }
+    }
 
     // Update per-locus tumor-only Hardy-Weinberg / PON overrides only for matched Tier-1 sites.
     auto refresh_to_loc_priors = [&]() {

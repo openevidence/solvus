@@ -13,6 +13,7 @@
 #include "solvus_core/gap_copies.hpp"
 #include "solvus_core/gap_model.hpp"
 #include "solvus_core/regions.hpp"
+#include "solvus_core/vcf_priors.hpp"
 
 namespace solvus {
 
@@ -64,7 +65,7 @@ Support count(const Model& model, const Site& s, const Verdict& v, const std::ve
 
 std::vector<IndelCall> call_indels(const std::string& tumour, const std::string& normal, const std::string& fasta,
                                    const std::vector<SnvInterval>& intervals, int threads, const SnvReport& told,
-                                   IndelReport& report) {
+                                   IndelReport& report, const TumorOnlyConfig& to_cfg) {
     const std::vector<SnvInterval> sorted = in_order(intervals);
     const std::vector<noise::Interval> regions = joined(sorted);
     std::vector<std::string> chroms;
@@ -76,12 +77,22 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     for (const std::string& c : told.contigs) number.push_back(index(c));
     for (const auto& a : told.variants) known.push_back(known_key(number[static_cast<size_t>(a.contig)], a.pos0, a.base));
     std::sort(known.begin(), known.end());
+    const bool has_normal = !normal.empty();
+
     Hints hints;
-    hints.rate = std::exp(noise::digamma(told.somatic + .5)) / std::max(1., told.callable) / std::clamp(told.inherited, 1e-5, .1);
+    hints.has_normal = has_normal;
+    hints.unlisted_het_share = told.unlisted_het_share;
+    const double eff_inh = has_normal ? told.inherited : std::max(1e-6, told.inherited * std::clamp(told.unlisted_het_share, 1e-4, 1.0));
+    hints.rate = std::exp(noise::digamma(told.somatic + .5)) / std::max(1., told.callable) / std::clamp(eff_inh, 1e-5, .1);
     hints.leak = told.tumour_in_normal;
     hints.fraction = told.fractions;
     hints.found = told.found;
     for (const auto& v : told.lost) hints.lost.push_back({index(v.chrom), v.start, v.end});
+    if (!has_normal && !to_cfg.seg_is_loh.empty()) {
+        for (const auto& iv : sorted)
+            if (iv.segment >= 0 && static_cast<size_t>(iv.segment) < to_cfg.seg_is_loh.size() && to_cfg.seg_is_loh[static_cast<size_t>(iv.segment)])
+                hints.tumor_loh.push_back({index(iv.chrom), iv.start, iv.end});
+    }
 
     threads = std::max(1, threads);
     std::vector<std::vector<noise::Interval>> asked(chroms.size());
@@ -99,8 +110,9 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     report.copies.resize(order.size());
     NOISE_OMP(omp parallel for num_threads(threads) schedule(dynamic, 64))
     for (int64_t k = 0; k < static_cast<int64_t>(order.size()); ++k) report.copies[order[static_cast<size_t>(k)].second] = on_copies(reader.base[static_cast<size_t>(k)]);
-    model.learn(sample);
+    if (!sample.empty()) model.learn(sample);
     report.rounds = model.rounds;
+    report.wrong_label = model.law.wrong_label[2];
     if (!reader.complete) {
         std::vector<Window>().swap(sample);
         trim_heap_pages();
@@ -197,6 +209,28 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+    if (!has_normal && !out.empty() && (!to_cfg.germline_vcf.empty() || !to_cfg.pon_vcf.empty())) {
+        VcfPriorTable vcf_priors;
+        std::vector<VcfPriorEntry> keys;
+        keys.reserve(out.size());
+        for (const auto& qc : out) keys.push_back({qc.chrom, qc.pos0, qc.ref, qc.alt, 0.f});
+        if (!to_cfg.germline_vcf.empty()) query_vcf_entries_for_keys(to_cfg.germline_vcf, keys, true, 0.05f, vcf_priors.germ);
+        if (!to_cfg.pon_vcf.empty()) query_vcf_entries_for_keys(to_cfg.pon_vcf, keys, false, 1.0f, vcf_priors.pon);
+        for (auto& qc : out) {
+            if (vcf_priors.has_pon(qc.chrom, qc.pos0, qc.ref, qc.alt)) {
+                qc.post = std::min(qc.post, 1e-6);
+                qc.filter = "ARTIFACT_SHARED";
+                qc.log_bf = -30.0;
+            } else if (const auto* ge = vcf_priors.find_germ(qc.chrom, qc.pos0, qc.ref, qc.alt)) {
+                const double q_af = std::clamp(static_cast<double>(ge->af), 1e-12, 1.0 - 1e-12);
+                const double hwe_boost = std::log(std::clamp(2.0 * q_af * (1.0 - q_af) + q_af * q_af, 1e-12, 1.0)) - std::log(1e-4 * told.unlisted_het_share);
+                const double odds = (std::clamp(qc.post, 1e-9, 1.0 - 1e-9) / (1.0 - std::clamp(qc.post, 1e-9, 1.0 - 1e-9))) * std::exp(-hwe_boost);
+                qc.post = odds / (1.0 + odds);
+                if (qc.post < .5) qc.filter = "GERMLINE";
+                qc.log_bf -= hwe_boost;
+            }
+        }
+    }
     return out;
 }
 

@@ -434,3 +434,41 @@ def test_mixed_pbx_query_with_dense_reference_matrix(tmp_path):
     res_mem = call_sc_cnv(X_q, X_ref, gene_chr, gene_pos)
     assert len(res_pbx["calls"]) == len(res_mem["calls"])
     assert np.allclose(res_pbx["cell_posterior"], res_mem["cell_posterior"], atol=1e-6)
+
+
+
+def test_pbx_forged_file_length_and_malformed_cells_table_raise_pbx_error(tmp_path: Path) -> None:
+    """Guard local file_length > fstat st_size and non-dict/bool counts.cells.codec with PbxError."""
+    import struct, zlib
+    from solvus._pbx import HEADER, HEADER_LENGTH, MAGIC, PbxError, PbxReader, VERSION
+
+    def _pack_hdr(n_cells: int, n_genes: int, d_cmp: bytes, d_raw_len: int, file_len: int) -> bytes:
+        doff = HEADER_LENGTH + len(d_cmp)
+        h_wo = HEADER.pack(
+            MAGIC, VERSION, 0, 0, n_cells, n_genes,
+            HEADER_LENGTH, len(d_cmp), d_raw_len, zlib.crc32(d_cmp) & 0xFFFFFFFF,
+            doff, file_len, doff, 0,
+        )[:-4]
+        return h_wo + struct.pack("<I", zlib.crc32(h_wo) & 0xFFFFFFFF) + d_cmp
+
+    dir_raw = json.dumps({"meta": {}, "blocks": []}).encode("utf-8")
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    dir_cmp = co.compress(dir_raw) + co.flush()
+    bad_fl = tmp_path / "forged_file_length.pbx"
+    bad_fl.write_bytes(_pack_hdr(10, 5, dir_cmp, len(dir_raw), 10_000_000_000))
+    with pytest.raises(PbxError, match="exceeds actual file size"):
+        with PbxReader(bad_fl):
+            pass
+
+    for label, counts_obj in [
+        ("non_dict_cells", {"dictionary": "AACAPw==", "cells": [1, 2, 3]}),
+        ("bool_codec", {"dictionary": "AACAPw==", "cells": {"codec": True}}),
+    ]:
+        d_raw = json.dumps({"meta": {}, "blocks": [], "counts": counts_obj}).encode("utf-8")
+        c2 = zlib.compressobj(6, zlib.DEFLATED, -15)
+        d_cmp = c2.compress(d_raw) + c2.flush()
+        p_bad = tmp_path / f"{label}.pbx"
+        p_bad.write_bytes(_pack_hdr(2, 2, d_cmp, len(d_raw), HEADER_LENGTH + len(d_cmp)))
+        with PbxReader(p_bad) as r:
+            with pytest.raises(PbxError):
+                r.read_counts_csr()

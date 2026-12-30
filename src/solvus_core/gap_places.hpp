@@ -332,7 +332,8 @@ class Preparer {
             for (size_t a = 0; a < s.allele.size(); ++a) {
                 const Text& t = s.allele[a];
                 const EditView d = s.from(static_cast<int>(a), s.left_of[static_cast<size_t>(s.with_bases[b])]);
-                uint8_t* run = &s.run[b * s.tiers + s.tier_at[a]];
+                if (t.repeats.empty()) continue;
+                uint8_t* run = s.run.data() + b * s.tiers + s.tier_at[a];
                 std::vector<int> within(t.repeats.size(), -1);
                 for (size_t r = 0; r < t.repeats.size(); ++r) {
                     const Repeat& x = t.repeats[r];
@@ -726,6 +727,11 @@ class CopyMap {
         std::vector<std::array<double, kMissing>> normal(n);
         for (size_t i = 0; i < n; ++i)
             for (size_t m = 0; m < kMissing; ++m) normal[i][m] = log_l(of_normal[m], bin_[i].n.data() + 6);
+        int64_t norm_tot = 0;
+        for (size_t i = 0; i < n; ++i)
+            for (int v = 6; v < 12; ++v) norm_tot += bin_[i].n[static_cast<size_t>(v)];
+        if (norm_tot == 0) missing_ = 1e-4;
+        else
         for (int it = 0; it < 20; ++it) {
             double sum = .5;
             for (const auto& x : normal) {
@@ -852,7 +858,7 @@ class CopyMap {
     }
 
     // What the map says about a site. The labels of its own molecules are the evidence, the map is the prior
-    void place(Site& s, double no_labels) const {
+    void place(Site& s, double no_labels, bool in_tumor_loh = false) const {
         const Window& w = *s.window;
         const int64_t mid = w.from - 1000;
         std::array<double, kLevels> prior = usual_;
@@ -872,8 +878,12 @@ class CopyMap {
                 if (y == by_place_.end() || bin_[*y].chrom != w.chrom) y = y == by_place_.begin() ? by_place_.end() : y - 1;
                 if (y != by_place_.end() && bin_[*y].chrom == w.chrom) k = *y;
             }
-            if (k < bin_.size())
+            if (k < bin_.size() && !in_tumor_loh)
                 for (size_t z = 0; z < kLevels; ++z) prior[z] = (1 - kWrong) * (own ? share_[k][z] : .5 * (share_[k][z] + share_[k][kLevels - 1 - z])) + kWrong * usual_[z];
+        }
+        if (in_tumor_loh) {
+            prior.fill(1e-6);
+            prior[0] = prior[kLevels - 1] = .5;
         }
         // the normal has both copies alike, unless molecules of one go missing, in the tumour as well
         const double a = s.depth[1][1], b = s.depth[1][2];

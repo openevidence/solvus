@@ -15,3 +15,5 @@ include tests/sequencer.py
 include docs/c3_v013_literal_classification.tsv
 include docs/c3_v014_literal_classification.tsv
 include docs/c3_v015_literal_classification.tsv
+include benchmarks/reproduce.py
+include docs/c3_v016_literal_classification.tsv

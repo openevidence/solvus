@@ -1,3 +1,11 @@
+## v0.16.0 Update (Unified Tumor-Only Engine & Clinical Workflow Hardening)
+
+The complete literal table for `v0.16.0` is recorded in `docs/c3_v016_literal_classification.tsv` (`246` literals: `43` `DERIVED`, `135` `INFRA/TILE`, `34` `HARMLESS_FLAT`, `34` `CLIFF/HEURISTIC`). Every single row (`246/246`) was programmatically verified against its exact line in the frozen `v0.16.0` source (zero stale line numbers, zero `line 1` placeholders).
+
+- **Synced & audited:** Refreshed all shifted carry-over line numbers, deduplicated `Counts::kPart` (`gap_laws.hpp`), updated `kCauses = 2` (`gap_model.hpp`), added `kCalBuckets` (`bam_scanner.hpp:49`), `kBinBp = 100000` (`snv_caller.cpp:197`), `kTbiMaxBp = (1LL << 29)` (`bindings.cpp:961`), Jeffreys `Beta(1/2, 1/2)` prior (`noise_field.hpp`), and all surviving inline `v0.16.0` tumor-only & summary-diagnostic literals. Removed all discontinuous tumor-only completeness switches (`f_unlisted_het < 0.15`, `unlisted_het_share >= 0.20`, `< 0.5`, and `1.001e-4` point spike), replacing them with one smooth continuous weight `to_odd_w` and `w.total`-normalized `kYoung`.
+- **Open cliffs tracked honestly (`CLIFF/HEURISTIC`):** Unswept `kKap = 60.0`, LOH segment thresholds (`.40`, `.22`, `15.0`), `kCopies` depth-ratio multiplier (`1.35`), and post-warmup somatic seed floor (`25.0`) are explicitly classed as `CLIFF/HEURISTIC`.
+- **Tumor-only sensitivity sweeps (`0.5x / 1.0x / 2.0x` on COLO829 25% mix tumor-only & `null_colo20N`):** `kCrypticDup = 2e-4`, `single_copy_sigma = 3.0`, `rep_dup_stack_mult = 4.0`, and `rep_dup_other_ratio = 10` remain flat (`<= 0.09 pp`) with `0/0` false calls on `null_colo20N` (`HARMLESS_FLAT`).
+
 ## v0.15.0 Constant Audit Update (`docs/c3_v015_literal_classification.tsv`)
 
 - **Total audited literals:** **197** (`102` `INFRA/TILE`, `39` `DERIVED`, `28` `CLIFF/HEURISTIC`, `28` `HARMLESS_FLAT`, **`0` unswept**, `1` honestly tracked cliff `kClipGap`).

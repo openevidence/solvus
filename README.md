@@ -1,84 +1,71 @@
 # SOLVUS
 
-SOLVUS is an open-source somatic variant caller that detects substitutions, insertions, deletions, structural variants up to 2,500 bp (tested to 2,000 bp), allele-specific copy number, tumor purity, ploidy, whole-genome doubling, and clonal structure from aligned sequencing reads with zero tuning knobs.
+**SOLVUS** calls somatic SNVs, indels, structural insertions/deletions/duplications up to 2,000 bp, tumour purity, ploidy, allele-specific copy number, and single-cell copy number directly from BAM or `.pbx` inputs with no dataset-specific tuning.
 
-It learns each sample's sequencing errors, base-quality scale, alignment artifacts, mapping biases, copy-number landscape, and repeat slippage directly from the data itself, running identically across short-read whole genomes, exomes, amplicon panels, FFPE specimens, low-VAF circulating tumor DNA, PacBio HiFi, Oxford Nanopore, and single-cell RNA-seq.
+![SOLVUS 0.16.0 against 0.15.0: tumour-only calling, clinical workflow tests, 25 paired runs and controls](figures/fig10_v016_benchmarks.png)
 
-![SOLVUS v0.15.0 against v0.14.0: false calls, planted indels, 25 paired runs and checks](figures/fig9_v015_benchmarks.png)
-
-*Figure 9. SOLVUS 0.15.0 against 0.14.0. (A) False calls without a tumour, on simulated FFPE damage, thin normals and long reads, and on 21 runs of two real normals. (B) Planted indels of 51 to 2,000 bp and SNVs found in simulated long reads, and SNVs found when base qualities differ. (C) Indel F1, speed and peak memory on 25 paired runs. (D) Calls under different threads, file compression and strand; checks run on both versions; one .pbx file.*
+*Figure 1. SOLVUS 0.16.0 against 0.15.0: tumour-only calling on 11 tumour runs and 9 normals, clinical workflow tests on simulated reads, 25 paired runs, and controls with no tumour. The germline list is made from each patient's own normal and stands in for a population database.*
 
 ## Why SOLVUS
 
-- **One unified model across every assay:** Handles Illumina WGS, WES, amplicon panels, FFPE, low-VAF ctDNA, PacBio HiFi, and Oxford Nanopore without assay-specific presets or hand-tuned filters, including continuous library-intrinsic base-quality alignment when tumor and normal files carry different quality scales or missing qualities.
-- **Unified short indels and 51–2,000 bp structural variants:** Combines CIGAR gaps, soft-clip consensus, and split-read alignments in one phased caller to resolve deletions, insertions, and tandem duplications up to 2,500 bp (tested to 2,000 bp), recovering 99.3% on high-purity HiFi and 98.9% on ONT planted benchmarks with zero normal false calls.
-- **Strong control of false positives:** Produces zero false calls across all 21 real normal-vs-normal negative controls (including cross-preparation fresh versus FFPE exome and genome pairs, unmarked duplicates, and thinned coverage) and eliminates runaway indel false calls on simulated FFPE chimeric and slippage damage via a decoupled unimodal long-gap rate prior.
-- **Sub-gigabyte peak memory and deterministic execution:** Streaming window and site projection keeps 22 of 25 open chromosome benchmarks under 1 GiB of RAM with identical calls across thread counts and file compression levels.
-- **Joint somatic, copy-number, and single-cell inference:** Infers somatic SNVs, indels, structural variants, allele-specific copy number (with exact optimal segmentation and full-support Beta-Binomial likelihoods), purity, ploidy, whole-genome doubling, clonal fractions, and single-cell copy number directly from `.npz`, `.h5ad`, sparse matrices, or native zero-dependency `.pbx` files.
+- **One unified model across technologies:** Runs on paired tumour/normal or tumour-only Illumina WGS, WES, AmpliSeq, FFPE, ctDNA, PacBio HiFi, and Oxford Nanopore BAMs without platform presets or training checkpoints.
+- **Unified C++20 tumour-only engine:** Models germline heterozygous/homozygous alleles, paralogous sequence variants, and Mendelian LOH conservation directly from a single BAM with continuous germline-panel weighting, plus bounded-RAM tabix `--germline-vcf` and `--pon-vcf` filtering that protects rare somatic hotspots (such as variants at AF 1e-6).
+- **Clinical VCF and workflow ready:** Emits standard 10-column (tumour-only) or 11-column (paired) VCF v4.3 with `@RG SM:` sample headers and `FORMAT` (`GT:AD:AF:DP`), compressed and indexed natively through linked `libhts` BGZF (`.tbi`, automatic `.csi` fallback above 512 Mb) without external CLI tools, plus automatic capture-target `.bed`/`.bed.gz` super-binning for WES copy-number segmentation.
+- **Single-pass paired speed and memory:** Non-barcoded paired runs complete in a single read pass (1.07x faster across all 25 paired runs, 1.09x across the 20 core runs, 22 of 25 under 1 GiB RAM) with the 16-part calibration cap removed (benchmarked at up to 16 threads; identical across 16t vs 7t on HiFi and 1t vs 4t on synthetic reads).
+- **Strict paired negative controls:** Zero false somatic calls across all 21 real paired normal-vs-normal controls (fresh, FFPE, WES, HiFi, ONT) and diploid single-cell CNV nulls, plus native zero-dependency `.pbx` single-cell CNV input.
 
-## Installation
+## Install
 
 ```bash
 pip install solvus
 ```
 
-Building from source requires `htslib` (`libhts-dev` on Debian/Ubuntu, `brew install htslib` on macOS, or `conda install -c bioconda htslib`). If system `libhts-dev` is unavailable, you can link against `pysam`'s bundled `htslib`:
-
-```bash
-pip install pysam numpy scipy setuptools pybind11 && pip install --no-build-isolation solvus
-```
+Building from source requires a C++20 compiler, `libhts` development headers (`libhts-dev` / `htslib`), and Python 3.10+.
 
 ## Quick start
 
 ```bash
-# Paired tumor/normal SNVs, indels, 51–2,500 bp structural variants, copy number, purity, and ploidy
-solvus call --tumor tumor.bam --normal normal.bam --ref GRCh38.fa --out results/ --threads 8
+# Paired tumour / normal somatic SNV, indel, SV, purity, ploidy, and allele-specific CNV
+solvus call --tumor tumor.bam --normal normal.bam --ref hg38.fa --out out_paired --threads 16
 
-# Optional phased germline VCF for haplotype-aware calling
-solvus call --tumor tumor.bam --normal normal.bam --ref GRCh38.fa --phased-vcf phased.vcf.gz --out results/
+# Tumour-only calling with indexed germline VCF and panel of normals
+solvus call --tumor tumor.bam --ref hg38.fa --germline-vcf gnomad.vcf.gz --pon-vcf pon.vcf.gz --out out_to --threads 16
 
-# Array-level copy number, purity, ploidy, whole-genome doubling, and clonal fractions
-solvus ploidy --input panel.npz --out ploidy.json
+# Whole-exome sequencing with gzipped capture targets
+solvus call --tumor wes_t.bam --normal wes_n.bam --ref hg38.fa --regions-bed exons.bed.gz --out out_wes --threads 16
 
-# Single-cell allele-specific copy-number inference (native .pbx or .npz)
-solvus sccnv --input cells.pbx --ref-column cell_type --ref-values normal --out sccnv.json
+# Single-cell copy number directly from a .pbx matrix
+solvus sccnv --input cells.pbx --out out_sccnv --threads 16
 ```
 
-```python
-import solvus
+## Reproduce
 
-res = solvus.call_somatic("tumor.bam", "GRCh38.fa", "results/", normal_bam="normal.bam", threads=8)
-print(res["purity"], res["ploidy"], res["is_wgd"], res["n_clones"])
+Verify core paired, tumour-only, clinical VCF/BGZF/WES, and negative-control checks locally in under 60 seconds with zero downloads (requires optional `pysam`), or download public NIST GIAB HG008 PacBio HiFi data from NCBI FTP and score SOLVUS paired and tumour-only calls:
 
-sc = solvus.call_sc_cnv_pbx("cells.pbx", ref_column="cell_type", ref_values=["normal"])
+```bash
+python3 benchmarks/reproduce.py --quick --out reproduce_quick.json
+python3 benchmarks/reproduce.py --all --data-dir ./data --region chr20:1-15000000
 ```
-
-## How it works
-
-SOLVUS fits a sample-specific generative model of read support rather than applying fixed quality or allele-fraction cutoffs. For substitutions, a covariate error field models base quality (continuously aligned to each library's empirical upper-tail quality scale), mapping quality, strand, read position, sequence context, and tumor-in-normal contamination jointly with inherited haplotype phasing. For insertions, deletions, and structural variants up to 2,500 bp, a local place- and library-level spread model with a decoupled unimodal long-gap rate prior separates true somatic mutations from homopolymer slippage, FFPE chimeras, mapping noise, and spliced-transcript intron gaps. Copy number, purity, ploidy, and clonal fractions are inferred jointly from depth ratios and folded germline allele balance using exact optimal segmentation. Full mathematical derivations are documented in [METHOD.md](METHOD.md).
 
 ## Limitations
 
-- Inline structural variants (deletions, insertions, and duplications) cover 51–2,500 bp (tested to 2,000 bp; larger events, inversions, and translocations are out of scope; events of 1,001–2,500 bp straddling a 200 kb tile edge fall outside the 1 kb tile overlap, not measured).
-- Matched tumor-normal pairing provides the strongest separation from rare germline alleles; tumor-only accuracy on pure tumors remains lower without a population allele-frequency reference.
-- On low-purity tumors below roughly 10% purity or very shallow coverage, detection power drops for both substitutions and subclonal copy-number alterations.
-- Long homopolymer runs (12 bp and longer) on noisy reads remain the hardest source of residual indel false positives.
-
-## History, citation, and license
-
-- Full release history and detailed per-version benchmark tables live in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/openevidence/solvus/releases).
-- Machine-readable benchmark receipts are stored in [benchmarks/numbers.json](benchmarks/numbers.json).
-- If you use SOLVUS in published work, please cite [CITATION.cff](CITATION.cff).
-- Licensed under the Apache-2.0 License (see [LICENSE](LICENSE)).
+- **Tumour-only tradeoffs:** Without a matched normal, tumour-only calling remains substantially less accurate than paired calling. Unmixed COLO829 BAM-only SNV F1 is 0.04 on chr20 and 0.02 on chr22; three of six runs with a germline list remain at SNV F1 0.03 to 0.04 (HG008 Illumina, HG008 HiFi, COLO829 HiFi); true indels drop to 2 of 471 across 11 tumours; 16 of 20 tumour-only runs are slower than v0.15.0 (14 by 24% or more, up to 7.1x); 6 of 11 tumour-only runs (all COLO829) return purity 0 and ploidy 2; and normal-only controls without a germline VCF emit 135 to 143 false calls on two previously clean normals and 971 to 2,620 false calls across four other normals (HG008 and COLO829BL). The six `--germline-vcf` evaluations in Figure 1 use a donor-normal SNP list (98.5% of normal SNPs, true somatic sites removed) standing in for gnomAD; gnomAD itself was not run.
+- Structural indel calling spans 51 to 2,000 bp (longer rearrangements, inversions, and translocations are not yet modeled, and 1,001 to 2,500 bp events crossing a 200 kb window edge are not yet measured).
+- See [METHOD.md](METHOD.md) for the mathematical formulation, [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) for the complete constant audit, and [CHANGELOG.md](CHANGELOG.md) for full release history.
 
 ## Citation
 
 ```bibtex
 @software{tarashansky2026solvus,
   author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {SOLVUS: Zero-Tuning Joint Somatic Variant, Allele-Specific Copy-Number, Purity/Ploidy, Clonal Structure, ctDNA, and Single-Cell CNV Caller},
+  title   = {SOLVUS: Unified Bayesian Somatic Variant Calling, Copy Number, and Single-Cell CNA Inference},
+  version = {0.16.0},
   year    = {2026},
   url     = {https://github.com/openevidence/solvus},
   note    = {Corresponding author: OpenEvidence}
 }
 ```
+
+## License
+
+Apache-2.0. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.

@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <unordered_set>
 // Evidence for the noise field, read from a tumour and a normal BAM.
 //
 // The unit of evidence is the molecule, not the read: overlapping mates are one observation, and so are PCR copies.
@@ -57,13 +59,15 @@ struct Alignments {
     Handle<samFile> file;
     Handle<sam_hdr_t> header;
     std::shared_ptr<hts_idx_t> index;
-    Alignments(const std::string& path, const std::string& fasta, const Alignments* other = nullptr)
-        : file(sam_open(path.c_str(), "r")) {  // other: the same file, opened before
+    Alignments() = default;
+    Alignments(const std::string& path, const std::string& fasta, const Alignments* other = nullptr) {
+        if (path.empty()) return;
+        file.reset(sam_open(path.c_str(), "r"));
         if (!file) throw std::runtime_error("cannot open " + path);
         if (hts_set_fai_filename(file.get(), fasta.c_str()) != 0)
             throw std::runtime_error("cannot use reference " + fasta);
         header.reset(sam_hdr_read(file.get()));
-        if (other && !file->is_cram)
+        if (other && other->index && !file->is_cram)
             index = other->index;  // only read from; that of a CRAM file belongs to its handle
         else
             index.reset(sam_index_load(file.get(), path.c_str()), Closer{});
@@ -584,17 +588,109 @@ inline void view_of(Read& r, const ReadSet& s, int64_t from, int64_t to) {
     r.gap[0] = static_cast<uint32_t>(first - s.gaps.begin());
     r.gap[1] = static_cast<uint32_t>(last - s.gaps.begin());
 }
+
+struct CnvBinSpec {
+    int32_t seg_id = 0;
+    std::string chrom;
+    int64_t start0 = 0, end0 = 0;
+};
+struct CnvBinAtomic {
+    std::atomic<uint64_t> t_reads{0}, n_reads{0}, gc{0}, acgt{0};
+};
+struct CnvBinTable {
+    std::vector<CnvBinSpec> specs;
+    std::unique_ptr<CnvBinAtomic[]> counts;
+    std::unordered_map<std::string, std::pair<size_t, size_t>> by_chrom;
+    void init(std::vector<CnvBinSpec> s) {
+        specs = std::move(s);
+        if (specs.empty()) return;
+        counts = std::make_unique<CnvBinAtomic[]>(specs.size());
+        size_t i = 0;
+        while (i < specs.size()) {
+            size_t j = i + 1;
+            while (j < specs.size() && specs[j].chrom == specs[i].chrom) ++j;
+            by_chrom[specs[i].chrom] = {i, j};
+            i = j;
+        }
+    }
+    void add_ref(const std::string& chrom, int64_t iv_s, int64_t iv_e, const Reference& ref) const {
+        if (!counts) return;
+        auto it = by_chrom.find(chrom);
+        if (it == by_chrom.end()) return;
+        const size_t lo = it->second.first, hi = it->second.second;
+        auto lb = std::lower_bound(specs.begin() + static_cast<std::ptrdiff_t>(lo),
+                                   specs.begin() + static_cast<std::ptrdiff_t>(hi),
+                                   iv_s, [](const CnvBinSpec& b, int64_t p) { return b.end0 <= p; });
+        for (auto cur = lb; cur != specs.begin() + static_cast<std::ptrdiff_t>(hi) && cur->start0 < iv_e; ++cur) {
+            const int64_t s = std::max(iv_s, cur->start0), e = std::min(iv_e, cur->end0);
+            if (e <= s) continue;
+            uint64_t gc = 0, ac = 0;
+            for (int64_t p = s; p < e; ++p) {
+                const int rb = ref.at(p);
+                if (rb >= 0) {
+                    ++ac;
+                    if (rb == 1 || rb == 2) ++gc;
+                }
+            }
+            const size_t idx = static_cast<size_t>(cur - specs.begin());
+            if (gc) counts[idx].gc.fetch_add(gc, std::memory_order_relaxed);
+            if (ac) counts[idx].acgt.fetch_add(ac, std::memory_order_relaxed);
+        }
+    }
+    void add_reads(int lib, const std::string& chrom, int64_t iv_s, int64_t iv_e, const ReadSet& rs) const {
+        if (!counts) return;
+        auto it = by_chrom.find(chrom);
+        if (it == by_chrom.end()) return;
+        const size_t lo = it->second.first, hi = it->second.second;
+        auto lb = std::lower_bound(specs.begin() + static_cast<std::ptrdiff_t>(lo),
+                                   specs.begin() + static_cast<std::ptrdiff_t>(hi),
+                                   iv_s, [](const CnvBinSpec& b, int64_t p) { return b.end0 <= p; });
+        if (lb == specs.begin() + static_cast<std::ptrdiff_t>(hi) || lb->start0 >= iv_e) return;
+        const size_t first_b = static_cast<size_t>(lb - specs.begin());
+        size_t last_b = first_b;
+        while (last_b < hi && specs[last_b].start0 < iv_e) ++last_b;
+        for (const Read& r : rs.reads) {
+            if (r.mapq < 25) continue;
+            int64_t rpos = r.start;
+            if (rpos < iv_s || rpos >= iv_e) {
+                if ((iv_e - iv_s) < 2000) {
+                    rpos = (r.start + r.end) / 2;
+                    if (rpos < iv_s || rpos >= iv_e) continue;
+                } else {
+                    continue;
+                }
+            }
+            auto b_it = std::upper_bound(specs.begin() + static_cast<std::ptrdiff_t>(first_b),
+                                         specs.begin() + static_cast<std::ptrdiff_t>(last_b),
+                                         rpos, [](int64_t p, const CnvBinSpec& b) { return p < b.end0; });
+            if (b_it != specs.begin() + static_cast<std::ptrdiff_t>(last_b) && rpos >= b_it->start0 && rpos < b_it->end0) {
+                const size_t idx = static_cast<size_t>(b_it - specs.begin());
+                if (lib == 0) counts[idx].t_reads.fetch_add(1, std::memory_order_relaxed);
+                else counts[idx].n_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+};
+
 class Stream {
   public:
-    bool look_for_barcodes = false, survey = false;
+    bool look_for_barcodes = false, survey = false, track_diag = false;
     int64_t reads = 0, barcoded = 0;
+    uint64_t diag_fdup = 0, diag_reads_seq = 0, diag_reads_no_qual = 0, diag_r1_prop = 0, diag_r1_dup = 0, diag_del1_ops = 0, diag_aln_bp = 0;
+    int64_t diag_last_pos = -1, diag_win_s = 0, diag_win_e = 0;
+    std::vector<uint64_t> diag_pos_keys;
     Stream(Alignments& input, Occurrences& count, size_t number, const faidx_t* fasta)
         : file(input), live(count), library(number), sequence(input.header.get(), fasta) {}
     void seek(const std::string& chrom, int64_t start, int64_t end) {
         stop = end + kMargin;
+        diag_win_s = start;
+        diag_win_e = end;
+        diag_last_pos = -1;
+        diag_pos_keys.clear();
         held.clear();
         held.events = &live;
         more = false;
+        if (!file.header || !file.index) return;
         const int tid = bam_name2id(file.header.get(), chrom.c_str());
         if (tid < 0) return;
         it.reset(sam_itr_queryi(file.index.get(), tid, start, end));
@@ -710,6 +806,41 @@ class Stream {
         int rc;
         while ((rc = it.next(file.file.get(), next.get())) >= 0) {
             const auto& c = next->core;
+            if (track_diag && !(c.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY)) &&
+                c.pos >= diag_win_s && c.pos < diag_win_e) {
+                if (c.flag & BAM_FDUP) {
+                    ++diag_fdup;
+                } else {
+                    if (c.l_qseq > 0) {
+                        ++diag_reads_seq;
+                        const uint8_t* qptr = bam_get_qual(next.get());
+                        if (!qptr || qptr[0] == 0xFF) ++diag_reads_no_qual;
+                        if (c.qual >= 25 && c.n_cigar > 0) {
+                            const uint32_t* cg = bam_get_cigar(next.get());
+                            for (uint32_t ci = 0; ci < c.n_cigar; ++ci) {
+                                const uint32_t op = bam_cigar_op(cg[ci]), ln = bam_cigar_oplen(cg[ci]);
+                                if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) diag_aln_bp += ln;
+                                else if (op == BAM_CDEL && ln <= 5) ++diag_del1_ops;
+                            }
+                        }
+                    }
+                    if ((c.flag & (BAM_FPAIRED | BAM_FPROPER_PAIR)) == (BAM_FPAIRED | BAM_FPROPER_PAIR)) {
+                        const bool rev = (c.flag & BAM_FREVERSE) != 0, mrev = (c.flag & BAM_FMREVERSE) != 0;
+                        const int64_t to_mate = (c.tid == c.mtid) ? (c.mpos - c.pos) : (c.mtid - c.tid);
+                        if (to_mate > 0 || (to_mate == 0 && (!rev || mrev))) {
+                            ++diag_r1_prop;
+                            if (c.pos != diag_last_pos) { diag_last_pos = c.pos; diag_pos_keys.clear(); }
+                            if (diag_pos_keys.size() >= 128u) {
+                                ++diag_r1_dup;
+                            } else {
+                                const uint64_t key = (static_cast<uint64_t>(c.mpos) << 2) ^ (static_cast<uint64_t>(std::abs(c.isize)) << 34) ^ (rev ? 1ULL : 0ULL) ^ (mrev ? 2ULL : 0ULL);
+                                if (std::find(diag_pos_keys.begin(), diag_pos_keys.end(), key) != diag_pos_keys.end()) ++diag_r1_dup;
+                                else diag_pos_keys.push_back(key);
+                            }
+                        }
+                    }
+                }
+            }
             if (!(c.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY | BAM_FDUP)) &&
                 c.l_qseq > 0 && c.n_cigar > 0) {
                 sequence.decode(next.get());
@@ -1706,6 +1837,7 @@ constexpr size_t kPlain =
 struct Totals {       // integers: the order of addition does not matter
     CodeTable codes[2];
     std::vector<uint64_t> bases[2], errors[2], plain[2], depth, cell, copy;
+    std::vector<double> chunk_k2_rates;
     uint64_t matching[2][2] = {{0, 0},
                                {0, 0}};  // all bases that match the reference: [library][at an A or T, at a C or G]
     uint64_t callable = 0, molecules[2] = {0, 0}, joined[2] = {0, 0},
@@ -1803,6 +1935,7 @@ class Window {
           believed(libraries.believed),
           error(libraries.error),
           stride(sampling),
+          has_normal(libraries.has_normal),
           tot(totals),
           out(evidence),
           s0(std::max(ref.start, iv.start - kReach)),
@@ -1836,6 +1969,7 @@ class Window {
     const std::array<int, 2>& believed;
     const std::array<double, 2>& error;
     const int64_t stride;
+    const bool has_normal;
     Totals& tot;
     WindowEvidence& out;
     const int64_t s0, e0;
@@ -1916,13 +2050,14 @@ class Window {
     void classify() {
         germline.assign(wide, -1);
         shared.assign(wide * 4, 0);
-        for (const int32_t i : shown[1].other) {
-            const auto& c = counts[1][static_cast<size_t>(i)];
+        const int gl = has_normal ? 1 : 0;
+        for (const int32_t i : shown[gl].other) {
+            const auto& c = counts[gl][static_cast<size_t>(i)];
             const uint32_t d = total(c);
             const int rb = ref.at(s0 + i);
             int8_t& g = germline[static_cast<size_t>(i)];
             for (int a = 0; a < 4; ++a)
-                if (a != rb && looks_inherited(c[static_cast<size_t>(a)], d, error[1]) &&
+                if (a != rb && looks_inherited(c[static_cast<size_t>(a)], d, error[gl]) &&
                     (g < 0 || c[static_cast<size_t>(a)] > c[static_cast<size_t>(g)]))
                     g = static_cast<int8_t>(a);
         }
@@ -2335,7 +2470,8 @@ class Window {
     // every mismatch of every molecule, kept for a second look; what covers heterozygous sites; matching bases by kind,
     // of a sample of the molecules
     void tally() {
-        hets = het_sites(counts[1], s0, ref, iv.start, iv.end, error[1]);
+        const int hl = has_normal ? 1 : 0;
+        hets = het_sites(counts[hl], s0, ref, iv.start, iv.end, error[hl]);
         poorly_mapped.assign(length + 1, 0);
         std::vector<int32_t> fix(length, 0);
         for (int w = 0; w < 2; ++w) {
@@ -2650,7 +2786,7 @@ class Window {
             for (int w = 0; w < 2; ++w)
                 tot.matching[w][rb == 1 || rb == 2] += counts[w][at(p)][static_cast<size_t>(rb)];
             const uint32_t dt = total(counts[0][at(p)]), dn = total(counts[1][at(p)]);
-            if (dt >= callable_depth() && dn >= callable_depth()) {
+            if (dt >= callable_depth() && (!has_normal || dn >= callable_depth())) {
                 ++tot.callable;
                 ++callable_here[static_cast<size_t>((p >> kPlaceBits) - (iv.start >> kPlaceBits))];
                 ++tot.depth[static_cast<size_t>(depth_bin(dt) * kDepthBins + depth_bin(dn))];
@@ -2687,6 +2823,52 @@ class Window {
                 d.vote.assign(2 * kHaplotype + 1, {0, 0, 0, 0});
                 chosen[i] = static_cast<uint8_t>(chosen[i] | 1 << a);
                 draft.push_back(std::move(d));
+            }
+        }
+        {
+            const size_t wlen = static_cast<size_t>(std::max<int64_t>(0, iv.end - iv.start));
+            if (wlen > 0 && !sets[0].reads.empty()) {
+                std::vector<int32_t> dp_diff(wlen + 1, 0);
+                std::vector<std::array<uint16_t, 4>> alt_c(wlen, {0, 0, 0, 0});
+                const size_t nb_all = sets[0].blocks.size(), nd_all = sets[0].diffs.size();
+                for (const Read& r : sets[0].reads) {
+                    if (r.mapq < 25) continue;
+                    const uint32_t b_hi = static_cast<uint32_t>(std::min<size_t>(r.block[1], nb_all));
+                    for (uint32_t bi = r.block[0]; bi < b_hi; ++bi) {
+                        const Block& bl = sets[0].blocks[bi];
+                        const int64_t bs = std::max(iv.start, r.start + bl.ref);
+                        const int64_t be = std::min(iv.end, r.start + bl.ref + bl.length);
+                        if (be > bs) {
+                            dp_diff[static_cast<size_t>(bs - iv.start)] += 1;
+                            dp_diff[static_cast<size_t>(be - iv.start)] -= 1;
+                        }
+                    }
+                    const uint32_t d_hi = static_cast<uint32_t>(std::min<size_t>(r.diff[1], nd_all));
+                    for (uint32_t di = r.diff[0]; di < d_hi; ++di) {
+                        const Diff& df = sets[0].diffs[di];
+                        const int64_t pos = r.start + df.ref;
+                        if (pos >= iv.start && pos < iv.end && df.allele >= 0 && df.allele < 4) {
+                            auto& slot = alt_c[static_cast<size_t>(pos - iv.start)][static_cast<size_t>(df.allele)];
+                            if (slot < 65535) ++slot;
+                        }
+                    }
+                }
+                uint64_t win_cov_k2 = 0, win_cnt_k2 = 0;
+                int32_t cur_dp = 0;
+                for (size_t j = 0; j < wlen; ++j) {
+                    cur_dp += dp_diff[j];
+                    if (cur_dp < 10) continue;
+                    const int rb = ref.at(iv.start + static_cast<int64_t>(j));
+                    if (rb < 0) continue;
+                    ++win_cov_k2;
+                    const uint32_t d0 = static_cast<uint32_t>(cur_dp);
+                    for (int a0 = 0; a0 < 4; ++a0)
+                        if (a0 != rb && alt_c[j][static_cast<size_t>(a0)] >= 2 &&
+                            static_cast<uint32_t>(alt_c[j][static_cast<size_t>(a0)]) * 4 < d0)
+                            ++win_cnt_k2;
+                }
+                if (win_cov_k2 >= 100)
+                    tot.chunk_k2_rates.push_back(static_cast<double>(win_cnt_k2) / static_cast<double>(win_cov_k2));
             }
         }
         for (size_t k = 0; k < callable_here.size(); ++k)
@@ -2825,6 +3007,7 @@ class Window {
 // whole callable region compressed bytes that hold the alignments of an interval, as the index has them; 0 if it does
 // not (CRAM)
 inline int64_t stored_bytes(const Alignments& a, const Interval& iv) {
+    if (!a.header || !a.index) return 0;
     const int tid = bam_name2id(a.header.get(), iv.chrom.c_str());
     if (tid < 0) return 0;
     const Handle<hts_itr_t> it(sam_itr_queryi(a.index.get(), tid, iv.start, iv.end));
@@ -2878,13 +3061,19 @@ struct Collected {
     DuplicateLaw law[2][kEnds];
     double molecules[2] = {0, 0}, joined[2] = {0, 0};  // counted in every window they touch
     bool barcoded = false;                             // molecules of the tumour carry barcodes: nothing is collected
+    bool no_qual[2] = {false, false};
+    bool unmarked_dups[2] = {false, false};
+    double est_dup_rate[2] = {0.0, 0.0};
+    double plain_del_rate = 1.2e-4;
+    double median_chunk_k2_rate = 0.0;
 };
 // use: gets the evidence. First that of stretches of four million bases spread evenly over the regions, as many as hold
 // `enough` candidate sites, or of everything; that is what a model learns from. Then, part by part, that of the rest of
 // a large genome. Only one part is held at a time.
 template <class F>
 void collect(const std::string& tumour, const std::string& normal, const std::string& fasta,
-             const std::vector<Interval>& regions, [[maybe_unused]] int threads, double enough, F&& use) {
+             const std::vector<Interval>& regions, [[maybe_unused]] int threads, double enough, F&& use,
+             const CnvBinTable* cnv_bins = nullptr) {
     const Alignments opened[2] = {Alignments(tumour, fasta), Alignments(normal, fasta)};
     struct Tiling {  // windows, and tasks of one or more of them: small intervals of one chromosome go together
         std::vector<Interval> window;
@@ -2935,6 +3124,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         1, std::min<int64_t>(bases, 200000000) /
                20000);  // the chance of a nearby copy is measured at about 20,000 positions, or at one in ten thousand
     std::string failure;
+    std::atomic<uint64_t> d_fdup[2] = {}, d_rseq[2] = {}, d_noq[2] = {}, d_r1p[2] = {}, d_r1d[2] = {}, d_del1{0}, d_alnbp{0};
     const auto in_parallel = [&](const Tiling& tiles, const std::vector<int64_t>& which, bool look_for_barcodes,
                                  auto&& make, auto&& body,
                                  auto&& finish) {  // which: tasks, in the order in which they are begun
@@ -2942,7 +3132,10 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         const auto open = [&] {
             auto worker = std::make_unique<Worker>(tumour, normal, fasta, opened);
             worker->stream[0].look_for_barcodes = look_for_barcodes;
-            for (Stream& s : worker->stream) s.survey = look_for_barcodes;
+            for (Stream& s : worker->stream) {
+                s.survey = look_for_barcodes;
+                s.track_diag = !look_for_barcodes;
+            }
             return worker;
         };
         NOISE_OMP(omp parallel num_threads(std::max(1, threads))) {
@@ -2969,6 +3162,17 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                               [&](const Interval& iv) { body(*w, iv, static_cast<size_t>(t), *mine); });
                     });
             }
+            if (w && !look_for_barcodes) {
+                for (int sl = 0; sl < 2; ++sl) {
+                    d_fdup[sl].fetch_add(w->stream[sl].diag_fdup, std::memory_order_relaxed);
+                    d_rseq[sl].fetch_add(w->stream[sl].diag_reads_seq, std::memory_order_relaxed);
+                    d_noq[sl].fetch_add(w->stream[sl].diag_reads_no_qual, std::memory_order_relaxed);
+                    d_r1p[sl].fetch_add(w->stream[sl].diag_r1_prop, std::memory_order_relaxed);
+                    d_r1d[sl].fetch_add(w->stream[sl].diag_r1_dup, std::memory_order_relaxed);
+                }
+                d_del1.fetch_add(w->stream[0].diag_del1_ops, std::memory_order_relaxed);
+                d_alnbp.fetch_add(w->stream[0].diag_aln_bp, std::memory_order_relaxed);
+            }
             w.reset();
             NOISE_OMP(omp critical(noise_finish))
             guard([&] { finish(std::move(mine)); });
@@ -2977,6 +3181,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         trim_heap_pages();
     };
     Collected out;
+    out.evidence.has_normal = !normal.empty();
     // 1: are fragments with identical coordinates copies? Measured on some hundred stretches of 16 kb
     const Tiling probe = tile(kIndexCell, false);
     const int64_t skip = std::max<int64_t>(1, probe.size() / static_cast<int64_t>(300));
@@ -3020,7 +3225,8 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                 any[l] = wrong_bases(c[l], iv.start, w.ref);
                 seen[t].any[l] += any[l];
             }
-            const auto het = het_sites(c[1], iv.start, w.ref, iv.start, iv.end, any[1].rate());
+            const size_t hl = normal.empty() ? 0 : 1;
+            const auto het = het_sites(c[hl], iv.start, w.ref, iv.start, iv.end, any[hl].rate());
             PairCounts mine[2][kEnds];
             for (int l = 0; l < 2; ++l) count_pairs(w.reads[l], f[l], het, w.ref, mine[l]);
             count_shifted(f, mine);
@@ -3092,19 +3298,21 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         Evidence& e = out.evidence;
         const double any = static_cast<double>(std::accumulate(all.bases[l], all.bases[l] + 8, int64_t{0})),
                      mean = all.any[l].all / static_cast<double>(std::max<int64_t>(1, probed)), budget = 3 * 50;
-        double share = 0, rate[8], best = -1;  // of the bases of a quality or better: their share, and how many bases
-                                               // of the library are such mistakes
+        double share = 0, rate[8] = {}, best = -1;  // of the bases of a quality or better: their share, and how many bases
+                                                    // of the library are such mistakes
         int q = 1;
-        for (int b = 7; b >= 1; --b) {
-            share += static_cast<double>(all.bases[l][b]) / std::max(1.0, any);
-            rate[b] =
-                (b < 7 ? rate[b + 1] : 0) + static_cast<double>(all.wrong[l][b]) / std::max(1.0, all.any[l].all) / 3;
-            const int need =
-                static_cast<int>(chance_limit(mean * rate[b], budget, static_cast<uint32_t>(std::max(2.0, mean))));
-            double found = 0;
-            for (double f : kF) found += (1 - fewer(mean * share * f, need)) / static_cast<double>(kGrid);
-            const double balance = found - 3 * (1 - fewer(mean * rate[b], need));
-            if (balance > best) best = balance, q = b;
+        if (any > 0) {
+            for (int b = 7; b >= 1; --b) {
+                share += static_cast<double>(all.bases[l][b]) / std::max(1.0, any);
+                rate[b] =
+                    (b < 7 ? rate[b + 1] : 0) + static_cast<double>(all.wrong[l][b]) / std::max(1.0, all.any[l].all) / 3;
+                const int need =
+                    static_cast<int>(chance_limit(mean * rate[b], budget, static_cast<uint32_t>(std::max(2.0, mean))));
+                double found = 0;
+                for (double f : kF) found += (1 - fewer(mean * share * f, need)) / static_cast<double>(kGrid);
+                const double balance = found - 3 * (1 - fewer(mean * rate[b], need));
+                if (balance > best) best = balance, q = b;
+            }
         }
         e.believed[l] = q;
         e.error[l] = all.any[l].rate();
@@ -3134,6 +3342,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
     const auto combine = [&](const Totals& t) {
         if (!bank) bank = std::make_unique<Totals>();
         bank->callable += t.callable;
+        bank->chunk_k2_rates.insert(bank->chunk_k2_rates.end(), t.chunk_k2_rates.begin(), t.chunk_k2_rates.end());
         add(bank->depth, t.depth);
         add(bank->cell, t.cell);
         add(bank->copy, t.copy);
@@ -3167,6 +3376,11 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         in_parallel(
             tiles, order, false, [] { return std::make_unique<Totals>(); },
             [&](Worker& w, const Interval& iv, size_t t, Totals& mine) {
+                if (cnv_bins != nullptr) {
+                    cnv_bins->add_ref(iv.chrom, iv.start, iv.end, w.ref);
+                    cnv_bins->add_reads(0, iv.chrom, iv.start, iv.end, w.reads[0]);
+                    if (!normal.empty()) cnv_bins->add_reads(1, iv.chrom, iv.start, iv.end, w.reads[1]);
+                }
                 Window(iv, w.ref, w.reads, c, every, head, stride, mine, part[t]).examine();
                 if (iv.end ==
                     tiles.window[tiles.task[t].second - 1].end) {  // done: gives back the room it did not need
@@ -3192,6 +3406,24 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         auto& base_sum = t->bases;
         const auto& plain = t->plain;
         ev.callable = static_cast<double>(t->callable);
+        for (int sl = 0; sl < 2; ++sl) {
+            const uint64_t rseq = d_rseq[sl].load(std::memory_order_relaxed);
+            const uint64_t noq = d_noq[sl].load(std::memory_order_relaxed);
+            const uint64_t fdup = d_fdup[sl].load(std::memory_order_relaxed);
+            const uint64_t r1p = d_r1p[sl].load(std::memory_order_relaxed);
+            const uint64_t r1d = d_r1d[sl].load(std::memory_order_relaxed);
+            out.no_qual[sl] = (rseq > 0 && noq == rseq);
+            const double dr = (r1p > 0) ? (static_cast<double>(r1d) / static_cast<double>(r1p)) : 0.0;
+            out.est_dup_rate[sl] = dr;
+            out.unmarked_dups[sl] = (!out.barcoded && fdup == 0 && r1p >= 1000 && dr >= 0.05);
+        }
+        const uint64_t abp = d_alnbp.load(std::memory_order_relaxed);
+        out.plain_del_rate = (abp >= 1000) ? (static_cast<double>(d_del1.load(std::memory_order_relaxed)) / static_cast<double>(abp)) : 1.2e-4;
+        if (!t->chunk_k2_rates.empty()) {
+            std::vector<double> rks = t->chunk_k2_rates;
+            std::sort(rks.begin(), rks.end());
+            out.median_chunk_k2_rate = rks[rks.size() / 2];
+        }
         add(ev.depth, t->depth);
         const auto& cell = t->cell;
         const auto& copy = t->copy;
@@ -3379,6 +3611,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
     // object here: aggregate temporaries can crash GCC 12 in this template.
     const auto release = [&] {
         Evidence empty;
+        empty.has_normal = !normal.empty();
         out.evidence = std::move(empty);
         trim_heap_pages();
     };

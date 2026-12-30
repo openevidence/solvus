@@ -187,7 +187,7 @@ struct Worker {  // every thread opens its own files
         : file{Alignments(tumour, reference, opened), Alignments(normal, reference, opened + 1)},
           fasta{Handle<faidx_t>(fai_load(reference.c_str())), Handle<faidx_t>(fai_load(reference.c_str()))} {
         if (!fasta[0] || !fasta[1]) throw std::runtime_error("cannot open reference " + reference);
-        for (int i = 0; i < 2; ++i) sequence[i] = BamSequence(file[i].header.get(), fasta[i].get());
+        for (int i = 0; i < 2; ++i) sequence[i] = BamSequence(file[i].header ? file[i].header.get() : nullptr, fasta[i].get());
     }
 };
 
@@ -211,7 +211,7 @@ void both_parts(F&& f) {
 class Tile {
   public:
     // asked: the intervals of the chromosome that are to be looked at, in order
-    Tile(const Span& span, const std::vector<Interval>& asked, const Known& known, const Known& doubtful, Worker& w, Blocks& memory) : span_(span), chrom_(asked[0].chrom), asked_(asked), known_(known), doubtful_(doubtful), memory_(memory) {
+    Tile(const Span& span, const std::vector<Interval>& asked, const Known& known, const Known& doubtful, Worker& w, Blocks& memory) : span_(span), chrom_(asked[0].chrom), asked_(asked), known_(known), doubtful_(doubtful), memory_(memory), single_lib_(!w.file[1].header) {
         ref_.fetch(w.fasta[0].get(), chrom_, std::max<int64_t>(0, span.from - kMargin), span.to + kMargin);
         width_ = static_cast<int>(ref_.code.size());
         first_ = static_cast<int>(span.from - ref_.start);
@@ -261,6 +261,7 @@ class Tile {
         std::vector<std::unique_ptr<Read[]>> pages;
         size_t count = 0;
         size_t size() const { return count; }
+        bool empty() const { return count == 0; }
         Read& operator[](size_t i) { return pages[i / per][i % per]; }
         const Read& operator[](size_t i) const { return pages[i / per][i % per]; }
         void push_back(const Read& r) {
@@ -329,6 +330,7 @@ class Tile {
     const std::vector<Interval>& asked_;
     const Known &known_, &doubtful_;
     Blocks& memory_;
+    bool single_lib_ = false;
     decltype(Told::at_sites) at_sites_{};
     Reference ref_;
     int width_ = 0, first_ = 0, last_ = 0;
@@ -443,6 +445,7 @@ class Tile {
         Alignments& file = w.file[l];
         Library& L = lib_[l];
         L.unplaced.assign(static_cast<size_t>(width_) + 1, 0);
+        if (!file.header || !file.index) return;
         const int tid = bam_name2id(file.header.get(), chrom_.c_str());
         if (tid < 0) return;
         IndexedRecords it(sam_itr_queryi(file.index.get(), tid, ref_.start, ref_.end()));
@@ -1012,7 +1015,8 @@ class Tile {
             for (int g = from; g < to; ++g) {
                 const auto at = static_cast<size_t>(g);
                 const int depth[2] = {lib_[0].depth(g), lib_[1].depth(g)};
-                const auto inherited = [&](int t, int n) { return n && ((t >= 3 && 10LL * t >= depth[0]) || (n >= 3 && 10LL * n >= depth[1])); };
+                const bool single_lib = single_lib_;
+                const auto inherited = [&](int t, int n) { return single_lib ? (t >= 3 && 5LL * t >= depth[0]) : (n && ((t >= 3 && 10LL * t >= depth[0]) || (n >= 3 && 10LL * n >= depth[1]))); };
                 bool yes = inherited(gaps[at][0], gaps[at][1]);
                 for (int b = 0; b < 4; ++b) yes |= b != code(g) && inherited(lib_[0].shown[at][static_cast<size_t>(b)], lib_[1].shown[at][static_cast<size_t>(b)]);
                 allele[at] = yes;
@@ -1062,7 +1066,9 @@ class Tile {
 
     // Where the normal shows two bases, and which of them belong together: molecules that show several such sites link them
     void phase() {
-        const Library& N = lib_[1];
+        const bool single_lib = single_lib_;
+        const int anchor_lib = single_lib ? 0 : 1;
+        const Library& N = lib_[anchor_lib];
         std::vector<int> gaps(static_cast<size_t>(width_), 0);
         for (const Read& r : N.read)
             walk(N, r, [&](int op, int p, int, int) {
@@ -1081,7 +1087,8 @@ class Tile {
                     }
                 }
                 const int same = k[static_cast<size_t>(code(g))];
-                if (n >= 6 && m >= 3 && same >= 3 && 4LL * m >= n && 4LL * m <= 3LL * n && 10LL * (same + m) >= 9LL * n && 5LL * k[4] <= n && 5LL * gaps[static_cast<size_t>(g)] <= n) {
+                const int64_t bal_den = single_lib ? 7 : 4, bal_hi = single_lib ? 6 : 3;
+                if (n >= 6 && m >= 3 && same >= 3 && bal_den * m >= n && bal_den * m <= bal_hi * n && 10LL * (same + m) >= 9LL * n && 5LL * k[4] <= n && 5LL * gaps[static_cast<size_t>(g)] <= n) {
                     site_.push_back(g);
                     site_base_.push_back(static_cast<int8_t>(other));
                 }
@@ -1105,7 +1112,7 @@ class Tile {
                         if (b < 4) ++at_sites_[step_of(quality_of(x))][third];
                         if (x < kSeen || third) continue;
                         vote_.push_back({r.name, s, side, sure, static_cast<uint8_t>(l), 0, 0});
-                        if (l) ++seen[static_cast<size_t>(s)][side];
+                        if (l == anchor_lib) ++seen[static_cast<size_t>(s)][side];
                     }
                 });
             }
@@ -1115,7 +1122,7 @@ class Tile {
         size_t left = 0;
         for (size_t s = 0; s < site_.size(); ++s) {
             const int fewer = std::min(seen[s][0], seen[s][1]);
-            if (fewer < 3 || 4 * fewer < seen[s][0] + seen[s][1]) continue;
+            if (fewer < 3 || (single_lib ? 7 : 4) * fewer < seen[s][0] + seen[s][1]) continue;
             site_[left] = site_[s];
             site_base_[left] = site_base_[s];
             now[s] = static_cast<int>(left++);
@@ -2045,7 +2052,7 @@ class Tile {
                 w.molecule[i].n = 0;
                 --n[x.library];
             }
-        if (n[0] < 4 || n[1] < 3) return false;
+        if (n[0] < 4 || (!single_lib_ && n[1] < 3)) return false;
         w.text.push_back(ref);
         std::vector<std::pair<int, const std::string*>> order;
         for (const auto& [t, v] : who)

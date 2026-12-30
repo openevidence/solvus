@@ -111,7 +111,10 @@ def _parse_bed(bed_path: str, contig_lens: dict[str, int]) -> list[tuple[str, in
     if not os.path.isfile(bed_path):
         raise InputMissingError(f"Missing regions_bed: {bed_path}")
     ivs: list[tuple[str, int, int]] = []
-    with open(bed_path, "r", encoding="utf-8") as f:
+    with open(bed_path, "rb") as _fb:
+        _magic = _fb.read(2)
+    _opener = gzip.open if (_magic == b"\x1f\x8b" or bed_path.endswith(".gz")) else open
+    with _opener(bed_path, "rt", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith(("#", "track ", "browser ")):
@@ -133,29 +136,16 @@ def _parse_bed(bed_path: str, contig_lens: dict[str, int]) -> list[tuple[str, in
     # Merge/keep in canonical contig order preserving segment boundaries
     contig_rank = {c: i for i, c in enumerate(contig_lens.keys())}
     ivs.sort(key=lambda x: (contig_rank[x[0]], x[1], x[2]))
-    return ivs
+    merged: list[tuple[str, int, int]] = []
+    for ch, s, e in ivs:
+        if merged and merged[-1][0] == ch and s < merged[-1][2]:
+            merged[-1] = (ch, merged[-1][1], max(merged[-1][2], e))
+        else:
+            merged.append((ch, s, e))
+    return merged
 
 
-def _load_vcf_variant_set(vcf_path: str) -> set[tuple[str, int, str, str]]:
-    if not os.path.isfile(vcf_path):
-        raise InputMissingError(f"Missing VCF: {vcf_path}")
-    out: set[tuple[str, int, str, str]] = set()
-    opener = gzip.open if vcf_path.endswith(".gz") else open
-    with opener(vcf_path, "rt", errors="replace") as f:
-        for line in f:
-            if not line or line[0] == "#":
-                continue
-            p = line.rstrip("\n").split("\t")
-            if len(p) < 5:
-                continue
-            ch, pos1, ref = p[0], int(p[1]), p[3].upper()
-            for a in p[4].upper().split(","):
-                if a and a != "*" and a != ref:
-                    out.add((ch, pos1, ref, a))
-    return out
-
-
-def _compute_bin_lrr(depth_bins: list[tuple], mappable_bin: np.ndarray | None = None) -> np.ndarray:
+def _compute_bin_lrr(depth_bins: list[tuple], mappable_bin: np.ndarray | None = None, *, min_ac_bp: float = 5000.0) -> np.ndarray:
     """Compute per-bin GC-corrected, total-depth-ratio-normalized LRR (NaN on invalid bins)."""
     nb = len(depth_bins)
     out = np.full(nb, np.nan, dtype=np.float64)
@@ -166,7 +156,12 @@ def _compute_bin_lrr(depth_bins: list[tuple], mappable_bin: np.ndarray | None = 
     gc_b = np.array([b[6] for b in depth_bins], dtype=np.float64)
     ac_b = np.array([b[7] for b in depth_bins], dtype=np.float64)
 
-    valid = (n_r >= 20.0) & (ac_b >= 5000.0) & (t_r >= 0.0)
+    is_to = bool(np.all(n_r <= 0.0))
+    if is_to:
+        n_r = ac_b
+        valid = (ac_b >= min_ac_bp) & (t_r > 0.0)
+    else:
+        valid = (n_r >= 20.0) & (ac_b >= min_ac_bp) & (t_r >= 0.0)
     if mappable_bin is not None:
         valid &= np.asarray(mappable_bin, dtype=bool)
     if int(valid.sum()) < 3:
@@ -503,6 +498,45 @@ def _load_phased_vcf(path: str) -> dict[tuple[str, int], tuple[int, int]]:
     return out
 
 
+def _channel_from_snv_model(
+    snv_model: dict[str, Any],
+    *,
+    normal_no_qual: bool,
+    normal_unmarked_dups: bool,
+    normal_est_dup_rate: float,
+    tin_fraction: float,
+) -> dict[str, Any]:
+    """Derive summary channel statistics directly from NoiseField & read-stream measurements (zero extra BAM pass)."""
+    k2_rate = max(0.0, float(snv_model.get("median_chunk_k2_rate", 0.0)))
+    # Chunk-median robust dispersion: 1 noisy chunk in 4 leaves median ~0 (kappa_sub ~10000),
+    # while genome-wide k>=2 site-specific overdispersion (e.g. FFPE ~0.03/bp) lowers kappa_sub sharply!
+    k_sub = round(10000.0 / (1.0 + 300.0 * k2_rate), 2)
+    k_del0 = round(max(250.0, min(10000.0, 5000.0 / (1.0 + 100.0 * k2_rate))), 2)
+    cal_bp = max(1.0, float(snv_model.get("callable_bp", 1.0)))
+    n_pass_snv = sum(1 for c in snv_model.get("calls", ()) if c[4] == "PASS" and not c[19])
+    pi_som = max(1.0e-12, min(2.0e-3, (float(n_pass_snv) + 0.5) / (cal_bp + 1.0e8)))
+    eps_sub = max(1.0e-6, float(snv_model.get("tumor_error_rate", 5.0e-4)))
+    eps_d0 = max(1.0e-5, float(snv_model.get("plain_del_rate", 1.2e-4)))
+    return {
+        "eps_f1r2": [eps_sub],
+        "eps_f2r1": [eps_sub],
+        "kappa_sub": [k_sub],
+        "rep_snv_kappa": [k_sub, k_sub, 60.0, 15.0],
+        "eps_del": [eps_d0, 8.0e-4, 8.0e-3, 4.5e-2],
+        "kappa_del": [k_del0, 120.0, 16.0, 4.5],
+        "pi_som": pi_som,
+        "pi_som_indel": pi_som,
+        "tumor_no_qual": bool(snv_model.get("tumor_no_qual", False)),
+        "normal_no_qual": normal_no_qual,
+        "tumor_unmarked_dups": bool(snv_model.get("tumor_unmarked_dups", False)),
+        "normal_unmarked_dups": normal_unmarked_dups,
+        "tumor_est_dup_rate": float(snv_model.get("tumor_est_dup_rate", 0.0)),
+        "normal_est_dup_rate": normal_est_dup_rate,
+        "tin_fraction": tin_fraction,
+        "duplex_detected": False,
+    }
+
+
 def call_somatic(
     tumor_bam: str,
     ref_fasta: str,
@@ -519,7 +553,17 @@ def call_somatic(
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Run unified joint somatic SNV/indel and CNV/ploidy calling."""
-    del device  # CPU C++20/OpenMP execution path
+    _dev_norm = (device or "cpu").strip().lower()
+    _device_warnings: list[str] = []
+    if _dev_norm not in ("", "cpu"):
+        import warnings as _warn_dev
+        _dev_msg = (
+            f"SOLVUS runs on its native CPU C++20/OpenMP backend; requested --device={device!r} "
+            "is unavailable and execution will proceed on CPU."
+        )
+        _warn_dev.warn(_dev_msg, UserWarning, stacklevel=2)
+        print(f"[solvus] warning: {_dev_msg}", file=sys.stderr)
+        _device_warnings.append(_dev_msg)
     if not bool(getattr(_core, "HAVE_HTSLIB", False)):
         raise RuntimeError(
             "SOLVUS was compiled without htslib (SOLVUS_HAVE_HTSLIB=0); full somatic calling requires "
@@ -537,6 +581,18 @@ def call_somatic(
     raw_ivs: list[tuple[str, int, int]]
     if regions_bed is not None:
         raw_ivs = _parse_bed(regions_bed, contig_lens)
+        if region is not None:
+            reg_ivs = _parse_region(region, contig_lens)
+            inter: list[tuple[str, int, int]] = []
+            for ch, s0, e0 in raw_ivs:
+                for r_ch, r_s, r_e in reg_ivs:
+                    if ch == r_ch:
+                        lo, hi = max(s0, r_s), min(e0, r_e)
+                        if hi > lo:
+                            inter.append((ch, lo, hi))
+            if not inter:
+                raise CorruptInputError(f"Empty intersection between regions_bed ({regions_bed}) and region ({region})")
+            raw_ivs = inter
     elif region is not None:
         raw_ivs = _parse_region(region, contig_lens)
     else:
@@ -549,8 +605,33 @@ def call_somatic(
         and len(raw_ivs) > 0
         and all(s0 == 0 and e0 >= contig_lens.get(ch, 0) for ch, s0, e0 in raw_ivs)
     )
-    use_user_segs = (regions_bed is not None) and (not is_full_contig_bed)
-    if use_user_segs:
+    _median_iv_len = float(np.median([e0 - s0 for _, s0, e0 in raw_ivs])) if raw_ivs else 0.0
+    is_capture_bed = (
+        regions_bed is not None
+        and (not is_full_contig_bed)
+        and len(raw_ivs) >= 20
+        and _median_iv_len < 50_000.0
+    )
+    use_user_segs = (regions_bed is not None) and (not is_full_contig_bed) and (not is_capture_bed)
+    if is_capture_bed:
+        _target_bin_bp = 10_000
+        _i = 0
+        while _i < len(raw_ivs):
+            _ch = raw_ivs[_i][0]
+            _b_s0 = raw_ivs[_i][1]
+            _b_e0 = raw_ivs[_i][2]
+            _acc_bp = 0
+            _sid = len(seg_meta)
+            while _i < len(raw_ivs) and raw_ivs[_i][0] == _ch:
+                _s0, _e0 = raw_ivs[_i][1], raw_ivs[_i][2]
+                if _acc_bp >= _target_bin_bp:
+                    break
+                tagged_ivs.append((_ch, _s0, _e0, _sid))
+                _b_e0 = max(_b_e0, _e0)
+                _acc_bp += (_e0 - _s0)
+                _i += 1
+            seg_meta.append((_ch, _b_s0, _b_e0))
+    elif use_user_segs:
         for ch, s0, e0 in raw_ivs:
             sid = len(seg_meta)
             seg_meta.append((ch, s0, e0))
@@ -571,17 +652,10 @@ def call_somatic(
                 tagged_ivs.append((ch, s0, e0, sid))
 
     use_htslib = bool(getattr(_core, "HAVE_HTSLIB", False))
-    to_cpp_priors = (normal_bam is None) and use_htslib
-    if to_cpp_priors:
-        if germline_vcf is not None and not os.path.isfile(germline_vcf):
-            raise InputMissingError(f"Missing VCF: {germline_vcf}")
-        if pon_vcf is not None and not os.path.isfile(pon_vcf):
-            raise InputMissingError(f"Missing VCF: {pon_vcf}")
-        germ_set = None
-        pon_set = None
-    else:
-        germ_set = _load_vcf_variant_set(germline_vcf) if germline_vcf is not None else None
-        pon_set = _load_vcf_variant_set(pon_vcf) if pon_vcf is not None else None
+    if germline_vcf is not None and not os.path.isfile(germline_vcf):
+        raise InputMissingError(f"Missing VCF: {germline_vcf}")
+    if pon_vcf is not None and not os.path.isfile(pon_vcf):
+        raise InputMissingError(f"Missing VCF: {pon_vcf}")
     phased_map: dict[tuple[str, int], tuple[int, int]] | None = None
     if phased_vcf is not None:
         if not os.path.isfile(phased_vcf):
@@ -589,7 +663,7 @@ def call_somatic(
         phased_map = _load_phased_vcf(phased_vcf)
 
     # 4. Run C++20 htslib scanner (or pysam fallback)
-    fallback_warnings: list[str] = []
+    fallback_warnings: list[str] = list(_device_warnings)
     snv_model: dict[str, Any] | None = None
     if normal_bam is None:
         import warnings as _warn
@@ -608,20 +682,65 @@ def call_somatic(
         fallback_warnings.append(to_msg)
     if use_htslib:
         try:
+            _total_bp_ivs = sum(max(0, e0 - s0) for _, s0, e0, _ in tagged_ivs)
             if normal_bam is None:
-                scan = _core.scan_somatic_htslib(
+                snv_model = _core.call_pair(
                     tumor_bam, "", ref_fasta, tagged_ivs, max(1, int(threads)),
-                    germline_vcf or "", pon_vcf or "",
+                    [], [], germline_vcf or "", pon_vcf or "",
                 )
+                if snv_model["barcoded"]:
+                    snv_model = None
+                    scan = _core.scan_somatic_htslib(
+                        tumor_bam, "", ref_fasta, tagged_ivs, max(1, int(threads)),
+                        germline_vcf or "", pon_vcf or "",
+                    )
+                else:
+                    _hs = snv_model.pop("het_seg", [])
+                    _hp = snv_model.pop("het_pos", [])
+                    _hd = snv_model.pop("het_t_dp", [])
+                    _ha = snv_model.pop("het_t_alt", [])
+                    scan = {
+                        "calls": [],
+                        "depth_bins": snv_model.pop("depth_bins", []),
+                        "het_seg": _hs,
+                        "het_pos": _hp,
+                        "het_t_dp": _hd,
+                        "het_t_alt": _ha,
+                        "het_n_dp": list(_hd),
+                        "total_bp": _total_bp_ivs,
+                        "callable_bp": int(snv_model.get("callable_bp", 0)),
+                        "converged": True,
+                        "n_iter": int(snv_model.get("iterations", 1)),
+                        "channel": _channel_from_snv_model(
+                            snv_model, normal_no_qual=False, normal_unmarked_dups=False,
+                            normal_est_dup_rate=0.0, tin_fraction=0.0,
+                        ),
+                    }
             else:
                 snv_model = _core.call_pair(tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)))
-                if snv_model["barcoded"]:  # barcoded molecules keep the scanner's own consensus model
+                if snv_model["barcoded"]:
                     snv_model = None
-                scan = _core.scan_somatic_htslib(
-                    tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)),
-                    known_somatic=[] if snv_model is None else snv_model["somatic_by_fraction"],
-                    known_tumor_in_normal=0.0 if snv_model is None else snv_model["tumor_in_normal"],
-                )
+                    scan = _core.scan_somatic_htslib(
+                        tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)),
+                    )
+                else:
+                    scan = {
+                        "calls": [],
+                        "depth_bins": snv_model.pop("depth_bins", []),
+                        "het_seg": snv_model.pop("paired_het_seg", []),
+                        "het_pos": snv_model.pop("paired_het_pos", []),
+                        "het_t_dp": snv_model.pop("paired_het_t_dp", []),
+                        "het_t_alt": snv_model.pop("paired_het_t_alt", []),
+                        "het_n_dp": snv_model.pop("paired_het_n_dp", []),
+                        "total_bp": _total_bp_ivs,
+                        "callable_bp": int(snv_model.get("callable_bp", 0)),
+                        "converged": True,
+                        "n_iter": int(snv_model.get("iterations", 1)),
+                        "channel": _channel_from_snv_model(
+                            snv_model, normal_no_qual=bool(snv_model.get("normal_no_qual", False)), normal_unmarked_dups=bool(snv_model.get("normal_unmarked_dups", False)),
+                            normal_est_dup_rate=float(snv_model.get("normal_est_dup_rate", 0.0)), tin_fraction=float(snv_model.get("tumor_in_normal", 0.0)),
+                        ),
+                    }
         except RuntimeError as exc:
             from ._io import CorruptInputError as _CIE
             raise _CIE(str(exc)) from exc
@@ -639,14 +758,25 @@ def call_somatic(
         lost, chance = snv_model["normal_lost_a_copy"], float(snv_model["somatic_where_lost"])
 
         raw_calls = _merge_paired_calls(raw_calls, snv_model["calls"], lost, chance, contig_order)
+    germ_af_map: dict[tuple[str, int, str, str], float] = {}
+    pon_af_map: dict[tuple[str, int, str, str], float] = {}
+    if normal_bam is not None and (germline_vcf is not None or pon_vcf is not None):
+        _pass_keys = [(c[0], int(c[1]), c[2], c[3]) for c in raw_calls if c[4] == "PASS"]
+        if _pass_keys:
+            if germline_vcf is not None:
+                germ_af_map = _core.query_vcf_af_htslib(germline_vcf, _pass_keys)
+            if pon_vcf is not None:
+                pon_af_map = _core.query_vcf_af_htslib(pon_vcf, _pass_keys)
     records: list[dict[str, Any]] = []
     for tup in raw_calls:
         (chrom, pos1, ref_a, alt_a, flt, vaf, dp, t_ref, t_alt, ndp, nad,
          lbf, post, f1r2, f2r1, fwd, rev, dup_k, sid, is_indel) = tup
         key = (chrom, int(pos1), ref_a, alt_a)
-        if flt == "PASS" and germ_set is not None and key in germ_set:
-            flt = "GERMLINE"
-        if flt == "PASS" and pon_set is not None and key in pon_set:
+        if flt == "PASS" and germ_af_map:
+            _gaf = germ_af_map.get(key)
+            if _gaf is not None and (_gaf >= 0.01 or (_gaf >= 0.001 and int(nad) > 0)):
+                flt = "GERMLINE"
+        if flt == "PASS" and pon_af_map and key in pon_af_map:
             flt = "ARTIFACT_SHARED"
         records.append({
             "chrom": chrom, "pos1": int(pos1), "ref": ref_a, "alt": alt_a,
@@ -681,13 +811,30 @@ def call_somatic(
         het_talt = het_talt[ok_h]
         het_ndp = het_ndp[ok_h]
 
-    # When regions_bed is not supplied, replace fixed 1 Mb tiling with adaptive joint LRR+BAF PELT segmentation
+    # When regions_bed is not a coarse user-segment BED, use adaptive joint LRR+BAF PELT segmentation
     depth_bins = list(scan["depth_bins"])
+    if is_capture_bed and depth_bins:
+        _agg: dict[int, list] = {}
+        for _b in depth_bins:
+            _sid = int(_b[0])
+            _cur = _agg.get(_sid)
+            if _cur is None:
+                _agg[_sid] = [_sid, str(_b[1]), int(_b[2]), int(_b[3]), int(_b[4]), int(_b[5]), int(_b[6]), int(_b[7])]
+            else:
+                if int(_b[2]) < _cur[2]:
+                    _cur[2] = int(_b[2])
+                if int(_b[3]) > _cur[3]:
+                    _cur[3] = int(_b[3])
+                _cur[4] += int(_b[4])
+                _cur[5] += int(_b[5])
+                _cur[6] += int(_b[6])
+                _cur[7] += int(_b[7])
+        depth_bins = [tuple(_agg[k]) for k in sorted(_agg.keys())]
+    _min_cnv_bp = 250_000 if is_capture_bed else 1_000_000
     use_adaptive_seg = (
         (not use_user_segs)
-        and normal_bam is not None
         and len(depth_bins) >= 4
-        and int(scan["total_bp"]) >= 1_000_000
+        and int(scan["total_bp"]) >= _min_cnv_bp
     )
     if use_adaptive_seg:
         contig_rank = {c: i for i, (c, _) in enumerate(contigs)}
@@ -699,14 +846,20 @@ def call_somatic(
         b_nr = np.array([b[5] for b in depth_bins], dtype=np.float64)
         b_ac = np.array([b[7] for b in depth_bins], dtype=np.float64)
         b_sp = np.maximum(b_en - b_st, 1.0)
-        b_ok_a = (b_ac / b_sp) >= 0.85
-        b_rate = b_nr / np.maximum(b_ac, 1.0)
+        if is_capture_bed:
+            _pos_ac = b_ac[b_ac > 0.0]
+            _min_ac = min(5000.0, 0.25 * float(np.median(_pos_ac))) if _pos_ac.size > 0 else 1000.0
+            b_ok_a = b_ac >= _min_ac
+        else:
+            _min_ac = 5000.0
+            b_ok_a = (b_ac / b_sp) >= 0.85
+        b_rate = (np.array([b[4] for b in depth_bins], dtype=np.float64) if normal_bam is None else b_nr) / np.maximum(b_ac, 1.0)
         mapp_bin = b_ok_a.copy()
         if int(b_ok_a.sum()) >= 3:
             med_br = float(np.median(b_rate[b_ok_a]))
             if med_br > 0.0:
                 mapp_bin &= (b_rate >= 0.50 * med_br) & (b_rate <= 1.80 * med_br)
-        bin_lrr = _compute_bin_lrr(depth_bins, mapp_bin if int(mapp_bin.sum()) >= 3 else None)
+        bin_lrr = _compute_bin_lrr(depth_bins, mapp_bin if int(mapp_bin.sum()) >= 3 else None, min_ac_bp=_min_ac)
         bin_ivs = [(b_ch[i], int(b_st[i]), int(b_en[i])) for i in range(nb)]
         het_ch_list = [seg_meta[int(s)][0] for s in het_seg.tolist()]
         snp_bin = _map_positions_to_intervals(het_ch_list, het_pos, bin_ivs)
@@ -879,7 +1032,7 @@ def call_somatic(
     cnv_cap_hit = False
 
     has_enough_segs = int(mappable_seg.sum()) >= 3 or (not use_adaptive_seg and n_segs >= 3)
-    run_cnv = (normal_bam is not None) and has_enough_segs and (int(het_seg.size) >= 50) and (int(scan["total_bp"]) >= 1_000_000)
+    run_cnv = has_enough_segs and (int(het_seg.size) >= 50) and (int(scan["total_bp"]) >= _min_cnv_bp)
     low_het_snps = (normal_bam is not None) and has_enough_segs and (int(scan["total_bp"]) >= 1_000_000) and (int(het_seg.size) < 50)
     if (not run_cnv) and (normal_bam is not None) and (not has_enough_segs):
         warnings.append("CNV/ploidy skipped: fewer than 3 mappable segments.")
@@ -997,8 +1150,11 @@ def call_somatic(
 
     # 6. Write outputs atomically
     out_p.mkdir(parents=True, exist_ok=True)
-    vcf_text = build_vcf_v43(contigs, records)
-    write_vcf_gz_atomic(out_p, vcf_text)
+    _sm_fn = getattr(_core, "bam_sample_name", None)
+    _t_sm = (_sm_fn(tumor_bam) if _sm_fn is not None else "") or "TUMOR"
+    _n_sm = None if normal_bam is None else ((_sm_fn(normal_bam) if _sm_fn is not None else "") or "NORMAL")
+    vcf_text = build_vcf_v43(contigs, records, tumor_sample=_t_sm, normal_sample=_n_sm)
+    write_vcf_gz_atomic(out_p, vcf_text, threads=max(1, int(threads)))
 
     # segments.tsv
     seg_lines = ["chrom\tstart\tend\tlog2_ratio\tbaf\tn_snps\tn_major\tn_minor\ttotal_cn\tccf\tis_loh"]

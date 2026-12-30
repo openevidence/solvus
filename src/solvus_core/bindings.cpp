@@ -22,6 +22,12 @@
 #include "solvus_core/ploidy_hmm.hpp"
 #include "solvus_core/indel_caller.hpp"
 #include "solvus_core/snv_caller.hpp"
+#if SOLVUS_HAVE_HTSLIB
+#include "solvus_core/vcf_priors.hpp"
+#include <htslib/bgzf.h>
+#include <htslib/sam.h>
+#include <htslib/tbx.h>
+#endif
 
 namespace py = pybind11;
 
@@ -436,20 +442,25 @@ py::dict py_call_pair(
     const std::string& normal_bam,
     const std::string& ref_fasta,
     const std::vector<std::tuple<std::string, int64_t, int64_t, int32_t>>& iv_tuples,
-    int threads
+    int threads,
+    const std::vector<double>& seg_mu = {},
+    const std::vector<uint8_t>& seg_is_loh = {},
+    const std::string& germline_vcf = "",
+    const std::string& pon_vcf = ""
 ) {
     std::vector<solvus::SnvInterval> ivs;
     ivs.reserve(iv_tuples.size());
     for (const auto& t : iv_tuples) ivs.push_back({std::get<0>(t), std::get<1>(t), std::get<2>(t), std::get<3>(t)});
+    solvus::TumorOnlyConfig to_cfg{seg_mu, seg_is_loh, germline_vcf, pon_vcf};
     solvus::SnvReport rep;
     solvus::IndelReport ind;
     std::vector<solvus::SnvCall> found;
     std::vector<solvus::IndelCall> indels;
     {
         py::gil_scoped_release rel;
-        found = solvus::call_snvs(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep);
-        if (!rep.barcoded) indels = solvus::call_indels(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep, ind);
-        solvus::conclude(found, ind.copies);
+        found = solvus::call_snvs(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep, to_cfg);
+        if (!rep.barcoded) indels = solvus::call_indels(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep, ind, to_cfg);
+        solvus::conclude(found, ind.copies, ind.wrong_label);
     }
     py::list calls;
     const auto append = [&](const auto& c, const std::string& ref, const std::string& alt, bool is_indel) {
@@ -462,6 +473,19 @@ py::dict py_call_pair(
     for (const auto& c : indels) append(c, c.ref, c.alt, true);
     py::dict d;
     d["calls"] = calls;
+    if (!rep.to_hets.empty()) {
+        py::list hs, hp, hd, ha;
+        for (const auto& h : rep.to_hets) {
+            hs.append(h.seg);
+            hp.append(h.pos0);
+            hd.append(h.dp);
+            ha.append(h.alt);
+        }
+        d["het_seg"] = hs;
+        d["het_pos"] = hp;
+        d["het_t_dp"] = hd;
+        d["het_t_alt"] = ha;
+    }
     d["iterations"] = rep.iterations;
     d["callable_bp"] = rep.callable;
     d["somatic_events"] = rep.somatic;
@@ -488,6 +512,37 @@ py::dict py_call_pair(
     d["indel_rounds"] = ind.rounds;
     d["indel_stretches"] = ind.stretches;
     d["indel_events"] = py::make_tuple(ind.somatic, ind.normal_only, ind.both, ind.tumour_errors);
+    if (!rep.paired_hets.empty()) {
+        py::list hs, hp, htd, hta, hnd;
+        for (const auto& h : rep.paired_hets) {
+            hs.append(h.seg);
+            hp.append(h.pos0);
+            htd.append(h.t_dp);
+            hta.append(h.t_alt);
+            hnd.append(h.n_dp);
+        }
+        d["paired_het_seg"] = hs;
+        d["paired_het_pos"] = hp;
+        d["paired_het_t_dp"] = htd;
+        d["paired_het_t_alt"] = hta;
+        d["paired_het_n_dp"] = hnd;
+    }
+    {
+        py::list dbins;
+        for (const auto& db : rep.depth_bins) {
+            dbins.append(py::make_tuple(db.seg_id, db.chrom, db.start0, db.end0, db.t_reads, db.n_reads, db.gc_bases, db.acgt_bases));
+        }
+        d["depth_bins"] = dbins;
+    }
+    d["tumor_no_qual"] = rep.no_qual[0];
+    d["normal_no_qual"] = rep.no_qual[1];
+    d["tumor_unmarked_dups"] = rep.unmarked_dups[0];
+    d["normal_unmarked_dups"] = rep.unmarked_dups[1];
+    d["tumor_est_dup_rate"] = rep.est_dup_rate[0];
+    d["normal_est_dup_rate"] = rep.est_dup_rate[1];
+    d["tumor_error_rate"] = rep.tumor_error_rate;
+    d["plain_del_rate"] = rep.plain_del_rate;
+    d["median_chunk_k2_rate"] = rep.median_chunk_k2_rate;
     return d;
 }
 
@@ -849,6 +904,145 @@ static py::tuple count_support(
     return py::make_tuple(logdet, low, first);
 }
 
+
+#if SOLVUS_HAVE_HTSLIB
+std::string py_bam_sample_name(const std::string& bam_path) {
+    if (bam_path.empty()) return "";
+    samFile* fp = sam_open(bam_path.c_str(), "r");
+    if (!fp) return "";
+    sam_hdr_t* hdr = sam_hdr_read(fp);
+    std::string sm;
+    if (hdr) {
+        const int n_rg = sam_hdr_count_lines(hdr, "RG");
+        kstring_t ks = {0, 0, nullptr};
+        for (int i = 0; i < n_rg; ++i) {
+            ks.l = 0;
+            if (sam_hdr_find_tag_pos(hdr, "RG", i, "SM", &ks) == 0 && ks.s && ks.l > 0) {
+                sm.assign(ks.s, ks.l);
+                for (char& ch : sm) {
+                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') ch = '_';
+                }
+                if (!sm.empty()) break;
+            }
+        }
+        std::free(ks.s);
+        sam_hdr_destroy(hdr);
+    }
+    sam_close(fp);
+    return sm;
+}
+
+std::string py_write_bgzf_vcf_and_index(py::bytes raw_bytes, const std::string& tmp_gz_path, int threads = 4) {
+    char* buf = nullptr;
+    py::ssize_t len = 0;
+    if (PYBIND11_BYTES_AS_STRING_AND_SIZE(raw_bytes.ptr(), &buf, &len) != 0) {
+        throw std::runtime_error("Invalid bytes object passed to write_bgzf_vcf_and_index");
+    }
+    const int n_thr = std::clamp(threads, 1, 8);
+    std::string idx_ext = ".tbi";
+    {
+        py::gil_scoped_release rel;
+        BGZF* fp = bgzf_open(tmp_gz_path.c_str(), "w");
+        if (!fp) throw std::runtime_error("bgzf_open failed for " + tmp_gz_path);
+        if (n_thr > 1) bgzf_mt(fp, n_thr, 256);
+        size_t off = 0;
+        const size_t total = static_cast<size_t>(len);
+        while (off < total) {
+            const size_t chunk = std::min<size_t>(total - off, 1u << 24);
+            const ssize_t w = bgzf_write(fp, buf + off, chunk);
+            if (w != static_cast<ssize_t>(chunk)) {
+                bgzf_close(fp);
+                throw std::runtime_error("bgzf_write failed for " + tmp_gz_path);
+            }
+            off += chunk;
+        }
+        if (bgzf_close(fp) != 0) throw std::runtime_error("bgzf_close failed for " + tmp_gz_path);
+        bool needs_csi = false;
+        constexpr int64_t kTbiMaxBp = (1LL << 29);
+        {
+            const std::string_view sv(buf, total);
+            size_t pos = 0;
+            while (pos < sv.size() && !needs_csi) {
+                size_t eol = sv.find('\n', pos);
+                if (eol == std::string_view::npos) eol = sv.size();
+                std::string_view ln = sv.substr(pos, eol - pos);
+                pos = (eol < sv.size()) ? (eol + 1) : sv.size();
+                if (ln.empty()) continue;
+                if (ln[0] == '#') {
+                    if (ln.rfind("##contig=<", 0) == 0) {
+                        size_t lp = ln.find("length=");
+                        if (lp != std::string_view::npos) {
+                            lp += 7;
+                            int64_t clen = 0;
+                            while (lp < ln.size() && ln[lp] >= '0' && ln[lp] <= '9') {
+                                clen = clen * 10 + (ln[lp++] - '0');
+                            }
+                            if (clen > kTbiMaxBp) needs_csi = true;
+                        }
+                    }
+                    continue;
+                }
+                size_t t1 = ln.find('\t');
+                if (t1 == std::string_view::npos) continue;
+                size_t t2 = ln.find('\t', t1 + 1);
+                if (t2 == std::string_view::npos) continue;
+                size_t t3 = ln.find('\t', t2 + 1);
+                size_t t4 = (t3 == std::string_view::npos) ? std::string_view::npos : ln.find('\t', t3 + 1);
+                int64_t p1 = 0;
+                for (size_t i = t1 + 1; i < t2 && ln[i] >= '0' && ln[i] <= '9'; ++i) {
+                    p1 = p1 * 10 + (ln[i] - '0');
+                }
+                const int64_t ref_len = (t3 != std::string_view::npos && t4 != std::string_view::npos && t4 > t3 + 1)
+                                            ? static_cast<int64_t>(t4 - (t3 + 1))
+                                            : 1;
+                if (p1 + ref_len > kTbiMaxBp) needs_csi = true;
+            }
+        }
+        const std::string tbi_path = tmp_gz_path + ".tbi";
+        const std::string csi_path = tmp_gz_path + ".csi";
+        int rc = 0;
+        if (needs_csi) {
+            rc = tbx_index_build3(tmp_gz_path.c_str(), csi_path.c_str(), 14, n_thr, &tbx_conf_vcf);
+            idx_ext = ".csi";
+        } else {
+            rc = tbx_index_build3(tmp_gz_path.c_str(), tbi_path.c_str(), 0, n_thr, &tbx_conf_vcf);
+            if (rc != 0) {
+                std::remove(tbi_path.c_str());
+                rc = tbx_index_build3(tmp_gz_path.c_str(), csi_path.c_str(), 14, n_thr, &tbx_conf_vcf);
+                idx_ext = ".csi";
+            }
+        }
+        if (rc != 0) {
+            std::remove(tbi_path.c_str());
+            std::remove(csi_path.c_str());
+            throw std::runtime_error("tbx_index_build3 failed with code " + std::to_string(rc));
+        }
+    }
+    return idx_ext;
+}
+
+py::dict py_query_vcf_af_htslib(
+    const std::string& vcf_path,
+    const std::vector<std::tuple<std::string, int64_t, std::string, std::string>>& keys_in
+) {
+    std::vector<solvus::VcfPriorEntry> keys;
+    keys.reserve(keys_in.size());
+    for (const auto& k : keys_in) {
+        keys.push_back({std::get<0>(k), std::get<1>(k) - 1, std::get<2>(k), std::get<3>(k), 0.f});
+    }
+    std::vector<solvus::VcfPriorEntry> hits;
+    {
+        py::gil_scoped_release rel;
+        solvus::query_vcf_entries_for_keys(vcf_path, std::move(keys), true, 1.0f, hits);
+    }
+    py::dict out;
+    for (const auto& h : hits) {
+        out[py::make_tuple(h.chrom, h.pos0 + 1, h.ref, h.alt)] = static_cast<double>(h.af);
+    }
+    return out;
+}
+#endif
+
 PYBIND11_MODULE(_core, m) {
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 512 * 1024);
@@ -867,9 +1061,18 @@ PYBIND11_MODULE(_core, m) {
           py::arg("intervals"), py::arg("threads") = 4,
           py::arg("germline_vcf") = "", py::arg("pon_vcf") = "",
           py::arg("known_somatic") = std::vector<double>{}, py::arg("known_tumor_in_normal") = 0.0);
+    m.def("bam_sample_name", &py_bam_sample_name, py::arg("bam_path"));
+    m.def("write_bgzf_vcf_and_index", &py_write_bgzf_vcf_and_index,
+          py::arg("raw_bytes"), py::arg("tmp_gz_path"), py::arg("threads") = 4);
+    m.def("query_vcf_af_htslib", &py_query_vcf_af_htslib,
+          py::arg("vcf_path"), py::arg("keys"));
     m.def("call_pair", &py_call_pair,
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
-          py::arg("intervals"), py::arg("threads") = 4);
+          py::arg("intervals"), py::arg("threads") = 4,
+          py::arg("seg_mu") = std::vector<double>{},
+          py::arg("seg_is_loh") = std::vector<uint8_t>{},
+          py::arg("germline_vcf") = std::string{},
+          py::arg("pon_vcf") = std::string{});
     m.def("collapse_microhaplotypes_htslib", &py_collapse_microhaplotypes_htslib,
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
           py::arg("seg_chroms"), py::arg("het_seg"), py::arg("het_pos"),

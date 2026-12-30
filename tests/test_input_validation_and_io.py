@@ -85,31 +85,21 @@ def test_ploidy_rejects_nonfinite_index_and_invalid_weights():
         solvus.infer_cnv_ploidy(lrr, np.array([0.0, 0.0]), snp_seg, snp_dp, snp_alt, threads=1)
 
 
-def test_write_vcf_gz_atomic_clears_stale_tbi_and_preserves_gz_on_symlink_error(tmp_path: Path, monkeypatch):
+def test_write_vcf_gz_atomic_writes_bgzf_tbi_without_cli_and_preserves_gz_on_symlink_error(tmp_path: Path, monkeypatch):
     vcf_text_old = _io.build_vcf_v43([("chr1", 1000)], [])
     vcf_text_new = _io.build_vcf_v43([("chr1", 2000)], [])
     stale_tbi = tmp_path / "somatic.vcf.gz.tbi"
     stale_tbi.write_bytes(b"stale-index-bytes")
 
-    # 1) Fallback gzip path (no bgzip/tabix): must unlink stale .tbi
-    real_which = shutil.which
     monkeypatch.setattr(_io.shutil, "which", lambda _name: None)
     out_gz = _io.write_vcf_gz_atomic(tmp_path, vcf_text_old)
     assert out_gz.is_file()
-    assert not stale_tbi.exists()
+    assert stale_tbi.is_file()
+    assert stale_tbi.read_bytes() != b"stale-index-bytes"
     orig_gz_bytes = out_gz.read_bytes()
+    assert orig_gz_bytes[:2] == b"\x1f\x8b" and (orig_gz_bytes[3] & 0x04) != 0 and orig_gz_bytes[12:14] == b"BC"
 
-    # 2) bgzip present, tabix absent: must also unlink stale .tbi
-    if real_which("bgzip"):
-        stale_tbi.write_bytes(b"stale-index-2")
-        monkeypatch.setattr(_io.shutil, "which", lambda name: real_which("bgzip") if name == "bgzip" else None)
-        out_gz2 = _io.write_vcf_gz_atomic(tmp_path, vcf_text_old)
-        assert out_gz2.is_file()
-        assert not stale_tbi.exists()
-        orig_gz_bytes = out_gz2.read_bytes()
-
-    # 3) Symlink .tbi must raise UnsafeOutputError WITHOUT replacing somatic.vcf.gz or leaving temp files
-    monkeypatch.setattr(_io.shutil, "which", lambda _name: None)
+    stale_tbi.unlink()
     target = tmp_path / "victim.txt"
     target.write_text("keep", encoding="utf-8")
     stale_tbi.symlink_to(target)

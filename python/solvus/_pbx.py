@@ -216,6 +216,7 @@ class _FileSource:
     def __init__(self, path: str | os.PathLike[str]):
         self.path = os.fspath(path)
         self._fh = open(self.path, "rb")
+        self.actual_size = int(os.fstat(self._fh.fileno()).st_size)
 
     def read(self, offset: int, length: int) -> bytes:
         self._fh.seek(offset)
@@ -268,6 +269,8 @@ class PbxReader:
                 raise PbxError(f"Hostile PBX dimensions: n_cells={self.n_cells}, n_genes={self.n_genes}")
             if self.file_length < HEADER_LENGTH or self.data_offset < HEADER_LENGTH or self.data_offset > self.file_length:
                 raise PbxError(f"Invalid PBX offsets: data_offset={self.data_offset}, file_length={self.file_length}")
+            if isinstance(self._source, _FileSource) and self.file_length > self._source.actual_size:
+                raise PbxError(f"Declared PBX file_length {self.file_length} exceeds actual file size {self._source.actual_size}")
             if dir_offset < HEADER_LENGTH or dir_length < 0 or dir_offset + dir_length > self.file_length:
                 raise PbxError(f"Invalid PBX directory bounds: [{dir_offset}:{dir_offset + dir_length}]")
             packed = self._fetch(dir_offset, dir_length)
@@ -443,11 +446,17 @@ class PbxReader:
         if not c:
             return sparse.csr_matrix((self.n_cells, self.n_genes), dtype=np.float32)
 
+        if not isinstance(c, dict):
+            raise PbxError("PBX counts directory entry must be an object")
         t_cells = c.get("cells")
+        if t_cells is not None and not isinstance(t_cells, dict):
+            raise PbxError("PBX cells table must be an object")
+        cells_codec = _strict_int(t_cells["codec"], "cells.codec") if (isinstance(t_cells, dict) and "codec" in t_cells) else None
         can_use_cells = (
             not force_gene_fallback
-            and t_cells is not None
-            and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
+            and isinstance(t_cells, dict)
+            and cells_codec is not None
+            and (cells_codec != CODEC_ZSTD or _has_zstd())
         )
         def _validate_shards(tbl: Any, axis_len: int, other_len: int, label: str) -> tuple[list[int], int, int, int]:
             if not isinstance(tbl, dict):
