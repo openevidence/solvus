@@ -10602,7 +10602,7 @@
     },
     "provenance_note": "~170/187 batch tasks and full 3.09-Gb WGS (wgs3g_result.json) and v050_grch38_bwhole.json were measured on source_sha256 c7a75beec3eb730aa4403d6c14bf2bbc0c2cd266825d71e233c5e1c3e133bf8a (commit 6274284), differing from final bf827ca3b60037cd02c3f7fc7839e28a2355d2730321cddc6e762cf988c2730b (commit 58db2a8) solely by the 8-line byte-identical PagedVec small-first-block growth (4->32->256->N) and a 1-line test version assert. All 14 exome runs, pytest (83/83), eval/solvus rev 2, paired16_colo829_chr20_4t, CRAM 40-iv, fd10m 1t==4t, NovaSeq 6/6, and paired ffpe24_gz_4t ran directly on bf827ca3 (and 20+ re-runs match c7a75bee calls to every digit).",
     "active_regime_sweep_provenance": "Active-regime sweep entries mirror helper_prov/v050_tomode_c3_sweep.json (measured independently on the frozen v0.5.0 tarball during Round-2 and Round-3 pre-release verification) and helper_prov/v050_pe0_sweep.json.",
-    "sealed_tier_slot1": {
+    "blind_tier_slot1": {
       "source_sha256_16file": "bf827ca3b60037cd02c3f7fc7839e28a2355d2730321cddc6e762cf988c2730b",
       "sealed_summary_sha256": "9a5f3f8918982b11a441ba8c93b37d6fb9c0c2b43b1a15348962df5dc14038dc",
       "generated_at_utc": "2026-12-21T09:56:52Z",
@@ -10748,7 +10748,7 @@
         "slot0_f1_reproduction_metrics_matched": "6/6",
         "slot0_f1_max_abs_delta": 0.0,
         "anchors_cpu_vendor": "AuthenticAMD",
-        "scrna_cpu_vendor_note": "1 of 3 sealed scRNA workers executed on GenuineIntel and 2 on AuthenticAMD (Python/NumPy float64 sccnv.py, no x87 long double path).",
+        "scrna_cpu_vendor_note": "1 of 3 held-out scRNA workers executed on GenuineIntel and 2 on AuthenticAMD (Python/NumPy float64 sccnv.py, no x87 long double path).",
         "overlayfs_st_dev_matched_on_all_3_anchors": true,
         "in_container_markdup_disclosure": "One of the 6 standard somatic datasets had PCR duplicate marking generated inside the container on local /tmp (matching Slot 0 samtools fixmate+markdup preprocessing) without a same-container v0.4.0 anchor.",
         "rss_measurement_method": "fork-after-exec C launcher (128 MiB parent-inflation control: 0 kB wait4-VmHWM on both 32 MiB and 4 MiB children; 60 kB inflated-vs-clean parent delta on 4 MiB child and 32 kB on /bin/true)",
@@ -10762,7 +10762,7 @@
         ],
         "peak_standard_somatic_anchor_rss_approx": "~28 GiB (v0.4.0) -> ~8.5 GiB (v0.5.0)"
       },
-      "open_vs_sealed_note": "Open-tier mean deltas exceed sealed-tier mean deltas because seqc2_ampliseq_1 (+10.30 pp SNV, +18.76 pp indel) accounts for most of the open mean delta (+0.94 of +0.96 pp SNV; +1.71 of +2.45 pp indel). Sealed SNV gap +0.57 pp vs 2*SE=0.26 pp; indel gap +1.59 pp vs 2*SE=1.30 pp."
+      "open_vs_sealed_note": "Open-tier mean deltas exceed blind mean deltas because seqc2_ampliseq_1 (+10.30 pp SNV, +18.76 pp indel) accounts for most of the open mean delta (+0.94 of +0.96 pp SNV; +1.71 of +2.45 pp indel). Sealed SNV gap +0.57 pp vs 2*SE=0.26 pp; indel gap +1.59 pp vs 2*SE=1.30 pp."
     }
   },
   "kept_cliffs_breakdown": {
@@ -11385,7 +11385,7 @@
         "normal_BvsA_false_cnas": 0
       }
     },
-    "sealed_gen1_slot2": {
+    "blind_holdout_v1": {
       "n_standard_somatic": 6,
       "snv_f1_mean": 0.7275,
       "snv_delta_vs_v052": 0.0009,
@@ -12251,7 +12251,7 @@
       "v051_sccnv.atc1_dilution_chrom_flips": 0,
       "v051_sccnv.atc1_perm_split_dilution_chrom_flips": 2
     },
-    "sealed_gen1_slot3": {
+    "blind_holdout": {
       "standard_somatic_n": 6,
       "snv_f1_mean": 0.7279,
       "snv_delta_vs_v060": 0.0004,
