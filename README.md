@@ -70,3 +70,15 @@ SOLVUS fits a sample-specific generative model of read support rather than apply
 - Machine-readable benchmark receipts are stored in [benchmarks/numbers.json](benchmarks/numbers.json).
 - If you use SOLVUS in published work, please cite [CITATION.cff](CITATION.cff).
 - Licensed under the Apache-2.0 License (see [LICENSE](LICENSE)).
+
+## Citation
+
+```bibtex
+@software{tarashansky2026solvus,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {SOLVUS: Zero-Tuning Joint Somatic Variant, Allele-Specific Copy-Number, Purity/Ploidy, Clonal Structure, ctDNA, and Single-Cell CNV Caller},
+  year    = {2026},
+  url     = {https://github.com/openevidence/solvus},
+  note    = {Corresponding author: OpenEvidence}
+}
+```

@@ -1,15 +1,19 @@
 cff-version: 1.2.0
-message: "If you use SOLVUS in your research, please cite this software."
+message: "If you use SOLVUS in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "SOLVUS: Zero-Tuning Joint Somatic Variant, Allele-Specific Copy-Number, Purity/Ploidy, Clonal Structure, ctDNA, and Single-Cell CNV Caller"
+type: software
 version: "0.15.0"
 date-released: "2026-12-29"
-license: "Apache-2.0"
-authors:
-  - family-names: "Tarashansky"
-    given-names: "Alexander"
-    affiliation: "OpenEvidence"
-    email: "alec@openevidence.com"
+license: Apache-2.0
 repository-code: "https://github.com/openevidence/solvus"
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+  - name: OpenEvidence
+contact:
+  - name: OpenEvidence
+    website: "https://www.openevidence.com"
 keywords:
   - cancer-genomics
   - somatic-variants
