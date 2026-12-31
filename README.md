@@ -1,5 +1,7 @@
 # SOLVUS
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 **SOLVUS** calls somatic SNVs, indels, structural insertions/deletions/duplications up to 2,000 bp, tumour purity, ploidy, allele-specific copy number, and single-cell copy number directly from BAM or `.pbx` inputs with no dataset-specific tuning.
 
 ![SOLVUS 0.16.0 against 0.15.0: tumour-only calling, clinical workflow tests, 25 paired runs and controls](figures/fig10_v016_benchmarks.png)
