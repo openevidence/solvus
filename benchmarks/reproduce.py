@@ -2,7 +2,8 @@
 """Reproduce SOLVUS open somatic & single-cell CNV benchmarks and negative controls.
 
 Two self-contained modes:
-  1. Quick verification (< 60 s, zero external downloads; requires optional pysam):
+  1. Quick verification (no downloads; about 20 s on 16 cores and 2 to 3 min on small
+     machines; requires optional pysam):
        python3 benchmarks/reproduce.py --quick --out reproduce_quick.json
      Verifies paired SNV, small indel, and 1,200 bp split-read deletion calling,
      10/11-column VCF v4.3 FORMAT + native libhts BGZF/tabix output, tumor-only
@@ -13,12 +14,14 @@ Two self-contained modes:
 
   2. Public open-dataset reproduction (official NCBI FTP open repositories):
        python3 benchmarks/reproduce.py --all --data-dir ./data --region chr20:1-5000000
-     Downloads verified GRCh38, NIST GIAB HG008-T/N PacBio HiFi, and FDA SEQC2
-     HCC1395/HCC1395BL WES alignments, indices, truth VCFs, and high-confidence BEDs
-     from NCBI FTP into --data-dir, runs SOLVUS (paired and tumor-only) plus any
-     optional installed textbook incumbents (gatk Mutect2 + FilterMutectCalls,
-     strelka2, clairs), scores PASS calls against the downloaded truth inside the
-     HC BED, prints a side-by-side table, and writes a JSON receipt.
+     Downloads GRCh38, the NIST GIAB HG008-T/HG008-N-P PacBio HiFi alignments and
+     the HG008-T small-variant draft benchmark v0.4 (VCF and high-confidence BED)
+     from the NCBI FTP site into --data-dir, runs SOLVUS paired and tumor-only,
+     scores PASS calls against that benchmark inside the BED, and writes a JSON
+     report. Other callers are not run. samtools must be on PATH: it fetches only the
+     region from the 118 and 49 GB alignments. Without it, or for the whole files, pass
+     --download-full. Tumor-only calling runs without a list of germline variants here;
+     most of its calls are then inherited variants, and its scores are low.
 """
 from __future__ import annotations
 
@@ -424,20 +427,22 @@ def _download_file(url: str, dst: Path) -> Path:
     if dst.exists() and dst.stat().st_size > 0:
         return dst
     tmp = dst.with_suffix(dst.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "SOLVUS-reproduce/0.16.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "SOLVUS-reproduce/0.17.0"})
     with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
         shutil.copyfileobj(resp, out, length=1024 * 1024)
     os.replace(tmp, dst)
     return dst
 
 
-def _slice_or_download_bam(asset_key: str, dst_bam: Path, region: str) -> Path:
-    """Slice a remote indexed BAM over HTTP via samtools when available, else download full BAM + BAI."""
+def _slice_or_download_bam(asset_key: str, dst_bam: Path, region: str, download_full: bool) -> Path:
+    """Fetch the region of a remote indexed BAM with samtools, or the whole file where that was asked for."""
     if dst_bam.exists() and Path(str(dst_bam) + ".bai").exists():
         return dst_bam
     meta = PUBLIC_ASSETS[asset_key]
     samtools = shutil.which("samtools")
-    if samtools and region:
+    if not download_full:
+        if not samtools:
+            raise SystemExit("--all fetches one region with samtools, which is not on PATH. Install it, or pass --download-full for the whole alignments (168 GB in all).")
         bai_local = dst_bam.parent / (Path(meta["bai_url"]).name)
         _download_file(meta["bai_url"], bai_local)
         tmp = dst_bam.with_suffix(".part.bam")
@@ -447,9 +452,9 @@ def _slice_or_download_bam(asset_key: str, dst_bam: Path, region: str) -> Path:
             os.replace(tmp, dst_bam)
             os.replace(str(tmp) + ".bai", str(dst_bam) + ".bai")
             return dst_bam
-        except subprocess.CalledProcessError:
-            if tmp.exists():
-                tmp.unlink()
+        except subprocess.CalledProcessError as exc:
+            tmp.unlink(missing_ok=True)
+            raise SystemExit(f"samtools could not fetch {region} of {meta['url']} (exit status {exc.returncode}); try again, or pass --download-full (168 GB in all)") from exc
     _download_file(meta["url"], dst_bam)
     _download_file(meta["bai_url"], Path(str(dst_bam) + ".bai"))
     return dst_bam
@@ -587,10 +592,11 @@ def _score_vcf_against_truth(
     return {"snv": _f1(c_snv, t_snv), "indel": _f1(c_ind, t_ind)}
 
 
-def run_all(data_dir: Path, out_path: Path, datasets: list[str], region_override: str | None, threads: int) -> dict[str, Any]:
+def run_all(data_dir: Path, out_path: Path, datasets: list[str], region_override: str | None, threads: int, download_full: bool = False) -> dict[str, Any]:
     """Download public NIST GIAB HG008 PacBio HiFi data and score SOLVUS paired & tumour-only calls."""
     import solvus
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
     selected = datasets or list(PUBLIC_SUITES.keys())
     unknown = [d for d in selected if d not in PUBLIC_SUITES]
@@ -618,8 +624,8 @@ def run_all(data_dir: Path, out_path: Path, datasets: list[str], region_override
         tag = reg.replace(":", "_").replace("-", "_")
         truth_paths = [_download_file(PUBLIC_ASSETS[a]["url"], data_dir / PUBLIC_ASSETS[a]["filename"]) for a in spec["truth_assets"]]
         bed_path = _download_file(PUBLIC_ASSETS[spec["bed_asset"]]["url"], data_dir / PUBLIC_ASSETS[spec["bed_asset"]]["filename"])
-        t_bam = _slice_or_download_bam(spec["tumor_asset"], data_dir / f"{skey}_{tag}_T.bam", reg)
-        n_bam = _slice_or_download_bam(spec["normal_asset"], data_dir / f"{skey}_{tag}_N.bam", reg)
+        t_bam = _slice_or_download_bam(spec["tumor_asset"], data_dir / f"{skey}_{tag}_T.bam", reg, download_full)
+        n_bam = _slice_or_download_bam(spec["normal_asset"], data_dir / f"{skey}_{tag}_N.bam", reg, download_full)
 
         od_p = data_dir / f"out_{skey}_{tag}_paired"
         t0 = time.monotonic()
@@ -661,11 +667,12 @@ def run_all(data_dir: Path, out_path: Path, datasets: list[str], region_override
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Reproduce SOLVUS verification checks and public open benchmarks.")
     grp = ap.add_mutually_exclusive_group(required=True)
-    grp.add_argument("--quick", action="store_true", help="Run self-contained synthetic verification (< 60 s, requires optional pysam).")
+    grp.add_argument("--quick", action="store_true", help="Run self-contained synthetic verification (no downloads; requires optional pysam).")
     grp.add_argument("--all", action="store_true", help="Download public NIST GIAB HG008 PacBio HiFi data and score SOLVUS.")
     ap.add_argument("--data-dir", type=Path, default=Path("./data"), help="Directory for downloaded public open benchmarks (--all).")
     ap.add_argument("--datasets", type=str, default="", help="Comma-separated dataset subset for --all (default: hg008_hifi).")
     ap.add_argument("--region", type=str, default=None, help="Optional region slice for --all (e.g. chr20:1-15000000 or chr20).")
+    ap.add_argument("--download-full", action="store_true", help="With --all: download the whole alignments (168 GB) instead of fetching the region with samtools.")
     ap.add_argument("--threads", type=int, default=4, help="Worker threads (default: 4).")
     ap.add_argument("--out", type=Path, default=None, help="Output JSON receipt path.")
     args = ap.parse_args(argv)
@@ -676,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if rep["all_ok"] else 1
     out_p = args.out or Path("reproduce_all.json")
     ds = [x.strip() for x in args.datasets.split(",") if x.strip()]
-    run_all(args.data_dir, out_p, ds, args.region, max(1, args.threads))
+    run_all(args.data_dir, out_p, ds, args.region, max(1, args.threads), args.download_full)
     return 0
 
 

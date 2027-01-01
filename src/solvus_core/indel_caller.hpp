@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "solvus_core/snv_caller.hpp"
+#include "solvus_core/sv_caller.hpp"
 
 namespace solvus {
 
@@ -16,7 +17,8 @@ struct IndelCall {
     int t_dp = 0, t_ref = 0, t_alt = 0, n_dp = 0, n_alt = 0, f1r2 = 0, f2r1 = 0, fwd = 0, rev = 0, segment = 0;
 };
 
-struct IndelReport {  // how the model fitted this pair
+struct IndelReport {
+    std::vector<SvCall> sv_calls;  // how the model fitted this pair
     int rounds = 0;
     double stretches = 0;  // repeats and other places that were looked at allele by allele
     double somatic = 0, normal_only = 0, both = 0,

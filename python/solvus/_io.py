@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import gzip
+import itertools
 import json
 import math
 import os
 import shutil
 import subprocess
 import tempfile
+import zlib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,10 @@ class InputMissingError(FileNotFoundError):
 
 class CorruptInputError(ValueError):
     """Exit code 3: corrupt or malformed BAM/FASTA/input."""
+
+
+class InvalidListError(CorruptInputError):
+    """Exit code 2: a germline, panel or phased VCF that is not one, or that names other contigs than the alignments do."""
 
 
 class UnsafeOutputError(ValueError):
@@ -56,6 +63,8 @@ def check_safe_output_path(path: Path) -> None:
 def check_safe_out_dir(out_dir: Path, names: tuple[str, ...]) -> None:
     if os.path.lexists(out_dir) and os.path.islink(out_dir) and not os.path.isdir(out_dir):
         raise UnsafeOutputError(f"Output directory is a broken/file symlink: {out_dir}")
+    if os.path.lexists(out_dir) and not os.path.isdir(out_dir):
+        raise InputMissingError(f"The output folder is a file: {out_dir}")
     if os.path.isdir(out_dir):
         for nm in names:
             check_safe_output_path(out_dir / nm)
@@ -116,6 +125,84 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     atomic_write_bytes(path, text.encode("utf-8"))
 
 
+_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+
+
+def require_complete(path: str, label: str, error: type[CorruptInputError] = CorruptInputError) -> None:
+    """Refuse a blocked-gzip file that lacks its closing empty block: a copy that broke off reads as if the data ended there."""
+    with open(path, "rb") as f:
+        head = f.read(18)
+        if head[:4] != b"\x1f\x8b\x08\x04" or head[12:14] != b"BC":
+            return
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - len(_BGZF_EOF)))
+        if f.read() != _BGZF_EOF:
+            raise error(f"Truncated {label} (its closing BGZF block is missing): {path}")
+
+
+def _indexed_contigs(path: str) -> list[str] | None:
+    """The contigs with records, as the tabix index next to the file has them; None without an index that can be read."""
+    for suffix, magic, at in ((".tbi", b"TBI\x01", 32), (".csi", b"CSI\x01", 40)):
+        if not os.path.isfile(path + suffix):
+            continue
+        try:
+            with gzip.open(path + suffix, "rb") as f:
+                head = f.read(at + 4)
+                if head[:4] == magic and len(head) == at + 4:
+                    return [x.decode() for x in f.read(int.from_bytes(head[at:], "little")).split(b"\0") if x]
+        except (OSError, EOFError, UnicodeDecodeError):
+            pass
+    return None
+
+
+def require_shared_contigs(path: str, label: str, contigs: Iterable[str]) -> None:
+    """Refuse, before any alignment is read, a file that is not a VCF, that is broken off, or that names none of the
+    alignments' contigs ("1" for "chr1"): it would match nothing, and say so nowhere."""
+    known = set(contigs)
+    declared: list[str] = []
+    named = ""
+    otherwise = False  # whether the file writes a contig of the alignments with "chr" where they do not, or without
+    recorded = _indexed_contigs(path)
+    with open(path, "rb") as f:
+        head = f.read(18)
+    packed = head[:2] == _GZIP_MAGIC
+    try:
+        with (gzip.open if packed else open)(path, "rt", encoding="utf-8", errors="replace") as f:
+            first, titled = "", False
+            for line in f:
+                if line.startswith("##contig=<"):
+                    declared += [x[3:] for x in line[10:].rstrip(">\n").split(",") if x.startswith("ID=")]
+                titled = titled or line.startswith("#CHROM\tPOS\t")
+                if line.strip() and not line.startswith("#"):
+                    first = line
+                    break
+            columns = first.split("\t")
+            if not titled or (first and (len(columns) < 8 or not columns[1].isdigit())):
+                raise InvalidListError(f"Not a VCF ({'its first record is malformed' if titled else 'it has no #CHROM line'}): {label} {path}")
+            in_header = bool(known.intersection(declared))
+            # Without an index, records are read until one settles it
+            for contig in recorded or (x.split("\t", 1)[0] for x in itertools.chain([first], f) if x.strip()):
+                if contig in known:
+                    named = ""
+                    break
+                named = named or contig
+                if (contig[3:] if contig.startswith("chr") else "chr" + contig) in known:
+                    named, otherwise = contig, True
+                    break
+                if in_header and not recorded:
+                    break
+            else:
+                named = named or next(iter(declared), "")
+            if packed and head[12:14] != b"BC":  # plain gzip does not say at its end that it is whole
+                while f.read(1 << 20):
+                    pass
+    except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
+        raise InvalidListError(f"Truncated or corrupt {label}: {path} ({exc})") from exc
+    if named and (otherwise or not in_header):
+        raise InvalidListError(f"No contig of {label} is in the alignments ({named!r} there, {next(iter(contigs), '')!r} here): {path}")
+
+
 def validate_bam_and_fasta(
     tumor_bam: str,
     ref_fasta: str,
@@ -133,8 +220,11 @@ def validate_bam_and_fasta(
             raise InputMissingError(f"Unreadable {label}: {p}")
 
     # Check FASTA index
-    if not (os.path.isfile(ref_fasta + ".fai") or os.path.isfile(ref_fasta + ".gzi")):
-        raise InputMissingError(f"Missing FASTA index (.fai) for {ref_fasta}")
+    with open(ref_fasta, "rb") as f:
+        wanted = [".fai", ".gzi"] if f.read(2) == _GZIP_MAGIC else [".fai"]
+    absent = [x for x in wanted if not os.path.isfile(ref_fasta + x)]
+    if absent:  # htslib would write it next to the reference, or fail where that folder is read-only
+        raise InputMissingError(f"Missing FASTA index ({' and '.join(absent)}) for {ref_fasta}; make it with: samtools faidx {ref_fasta}")
 
     # Quick BAM/CRAM magic check (BGZF starts with gzip header; CRAM starts with b"CRAM")
     for label, p in [("tumor_bam", tumor_bam)] + ([("normal_bam", normal_bam)] if normal_bam else []):
@@ -147,6 +237,7 @@ def validate_bam_and_fasta(
             raise CorruptInputError(f"Invalid BAM header magic in {label}: {p}")
         if p_low.endswith(".cram") and head != _CRAM_MAGIC:
             raise CorruptInputError(f"Invalid CRAM header magic in {label}: {p}")
+        require_complete(p, label)
 
     for label, p in [("tumor_bam", tumor_bam)] + ([("normal_bam", normal_bam)] if normal_bam else []):
         p_low = p.lower()
@@ -301,6 +392,16 @@ def write_vcf_gz_atomic(out_dir: Path, vcf_text: str, *, threads: int = 4) -> Pa
         raise
 
 
+def _genotype(ref: int, alt: int, least_het: float) -> str:
+    """Diploid genotype that the counts of molecules show. One stray molecule makes no allele."""
+    if ref + alt == 0:
+        return "./."
+    share = alt / (ref + alt)
+    if alt >= 4 and share >= 0.85:
+        return "1/1"
+    return "0/1" if alt >= 2 and share >= least_het else "0/0"
+
+
 def build_vcf_v43(
     contigs: list[tuple[str, int]],
     records: list[dict[str, Any]],
@@ -342,10 +443,17 @@ def build_vcf_v43(
         '##INFO=<ID=NAD,Number=1,Type=Integer,Description="Normal collapsed alt depth">',
         '##INFO=<ID=LOGBF,Number=1,Type=Float,Description="Log Bayes factor (somatic vs non-somatic)">',
         '##INFO=<ID=POST,Number=1,Type=Float,Description="Posterior probability somatic">',
-        '##INFO=<ID=CCF,Number=1,Type=Float,Description="Estimated cancer cell fraction">',
-        '##INFO=<ID=MULT,Number=1,Type=Integer,Description="Estimated integer copy multiplicity">',
+        '##INFO=<ID=CCF,Number=1,Type=Float,Description="Estimated cancer cell fraction (. where no purity was found)">',
+        '##INFO=<ID=MULT,Number=1,Type=Integer,Description="Estimated integer copy multiplicity (. where no purity was found)">',
         '##INFO=<ID=F1R2,Number=1,Type=Integer,Description="Single-strand F1R2 alt molecule count">',
         '##INFO=<ID=F2R1,Number=1,Type=Integer,Description="Single-strand F2R1 alt molecule count">',
+        '##ALT=<ID=DEL,Description="Deletion">',
+        '##ALT=<ID=DUP,Description="Tandem duplication">',
+        '##ALT=<ID=INV,Description="Inversion">',
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">',
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of structural variant">',
+        '##INFO=<ID=SVLEN,Number=.,Type=Integer,Description="Difference in length between REF and ALT alleles">',
+        '##INFO=<ID=MATEID,Number=.,Type=String,Description="ID of mate breakend">',
         '##INFO=<ID=STRAND,Number=2,Type=Integer,Description="Single-strand alt counts (fwd,rev)">',
         '##INFO=<ID=DUPLEX,Number=1,Type=Integer,Description="Duplex-confirmed alt molecule count">',
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
@@ -363,22 +471,33 @@ def build_vcf_v43(
         vaf = float(r["vaf"])
         ndp = int(r["ndp"])
         nad = int(r["nad"])
+        ccf = "." if r["ccf"] is None else f"{r['ccf']:.4f}"
+        mult = "." if r["mult"] is None else int(r["mult"])
+        sv_prefix = ""
+        if r.get("svtype") == "BND":
+            mate_s = f";MATEID={r['mate_id']}" if r.get("mate_id") else ""
+            sv_prefix = f"SVTYPE=BND{mate_s};"
+        elif r.get("svtype"):
+            sv_prefix = f"SVTYPE={r['svtype']};END={int(r['end1'])};SVLEN={int(r['svlen'])};"
         info = (
-            f"VAF={vaf:.6f};DP={dp};AD={t_ref},{t_alt};"
+            f"{sv_prefix}VAF={vaf:.6f};DP={dp};AD={t_ref},{t_alt};"
             f"NDP={ndp};NAD={nad};LOGBF={r['log_bf']:.4f};POST={post:.6f};"
-            f"CCF={r['ccf']:.4f};MULT={int(r['mult'])};F1R2={int(r['f1r2'])};F2R1={int(r['f2r1'])};"
+            f"CCF={ccf};MULT={mult};F1R2={int(r['f1r2'])};F2R1={int(r['f2r1'])};"
             f"STRAND={int(r['fwd'])},{int(r['rev'])};DUPLEX={int(r['duplex'])}"
         )
-        t_col = f"0/1:{t_ref},{t_alt}:{vaf:.4f}:{dp}"
+        rec_id = r.get("id", ".") or "."
+        # A somatic allele is there at any share; what was filtered as an artifact is not
+        t_gt = "0/0" if r["filter"] not in ("PASS", "GERMLINE") else "1/1" if t_alt >= 4 and vaf >= 0.85 else "0/1"
+        t_col = f"{t_gt}:{t_ref},{t_alt}:{vaf:.4f}:{dp}"
         if n_sm is not None:
             n_ref = max(0, ndp - nad)
             n_af = (nad / ndp) if ndp > 0 else 0.0
-            n_col = f"0/0:{n_ref},{nad}:{n_af:.4f}:{ndp}"
+            n_col = f"{_genotype(n_ref, nad, 0.15)}:{n_ref},{nad}:{n_af:.4f}:{ndp}"
             lines.append(
-                f"{r['chrom']}\t{int(r['pos1'])}\t.\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}\tGT:AD:AF:DP\t{t_col}\t{n_col}"
+                f"{r['chrom']}\t{int(r['pos1'])}\t{rec_id}\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}\tGT:AD:AF:DP\t{t_col}\t{n_col}"
             )
         else:
             lines.append(
-                f"{r['chrom']}\t{int(r['pos1'])}\t.\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}\tGT:AD:AF:DP\t{t_col}"
+                f"{r['chrom']}\t{int(r['pos1'])}\t{rec_id}\t{r['ref']}\t{r['alt']}\t{qual_val:.1f}\t{r['filter']}\t{info}\tGT:AD:AF:DP\t{t_col}"
             )
     return "\n".join(lines) + "\n"

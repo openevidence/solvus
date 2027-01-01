@@ -12,6 +12,7 @@
 
 #include "solvus_core/gap_copies.hpp"
 #include "solvus_core/gap_model.hpp"
+#include "solvus_core/listed.hpp"
 #include "solvus_core/regions.hpp"
 #include "solvus_core/vcf_priors.hpp"
 
@@ -61,6 +62,60 @@ Support count(const Model& model, const Site& s, const Verdict& v, const std::ve
     return n;
 }
 
+// The gaps that a window's strings show against the reference, as the VCF writes them
+std::vector<VcfPriorEntry> as_written(const std::string& chrom, const Window& w, const std::string& seen) {
+    std::vector<VcfPriorEntry> out;
+    const std::string& ref = w.text[0];
+    for (const Gap& g : fewest_gaps(seen, ref)) {
+        const char anchor = g.at ? ref[static_cast<size_t>(g.at) - 1] : w.before;
+        out.push_back({chrom, w.from + g.at - 1, anchor + ref.substr(static_cast<size_t>(g.at), static_cast<size_t>(g.gone)), anchor + g.in, 0.f});
+    }
+    return out;
+}
+
+// Of every size of gaps, the share of the inherited ones that a list lacks: many lists have single bases and short gaps alone
+std::array<double, 8> unlisted_gaps(const std::vector<Window>& sample, const std::vector<std::string>& chroms, const std::vector<SnvInterval>& sorted, const TumorOnlyConfig& to_cfg) {
+    struct One {
+        std::vector<VcfPriorEntry> gap;
+        AsInherited as;
+        bool lost;
+        int64_t place;
+        size_t size;
+    };
+    std::vector<One> one;
+    std::vector<VcfPriorEntry> keys;
+    for (const Window& w : sample) {
+        if (!w.stands_out || w.elsewhere) continue;
+        std::vector<double> n(w.text.size(), 0.);
+        double all = 0;
+        for (const Molecule& m : w.molecule) {
+            n[m.text] += m.n;
+            all += m.n;
+        }
+        const size_t most = static_cast<size_t>(std::max_element(n.begin() + 1, n.end()) - n.begin());
+        if (most >= n.size() || all < 12 || w.text[most].size() == w.text[0].size()) continue;
+        const std::string& chrom = chroms[static_cast<size_t>(w.chrom)];
+        const int at = segment_of(sorted, chrom, w.from);
+        const auto k = static_cast<size_t>(std::max(0, at));
+        const bool lost = at >= 0 && k < to_cfg.seg_is_loh.size() && to_cfg.seg_is_loh[k];
+        const double mu = at >= 0 && k < to_cfg.seg_mu.size() ? std::clamp(to_cfg.seg_mu[k], .5, .95) : .5;
+        one.push_back({as_written(chrom, w, w.text[most]), as_inherited(n[most], all - n[most], mu, .01, lost), lost, static_cast<int64_t>(w.chrom) << 32 | w.from, size_kind(w.text[most].size(), w.text[0].size())});
+        keys.insert(keys.end(), one.back().gap.begin(), one.back().gap.end());
+    }
+    std::sort(keys.begin(), keys.end(), [](const VcfPriorEntry& a, const VcfPriorEntry& b) { return std::tie(a.chrom, a.pos0) < std::tie(b.chrom, b.pos0); });
+    VcfPriorTable known;
+    if (!keys.empty()) query_vcf_entries_for_keys(to_cfg.germline_vcf, keys, true, 0.05f, known.germ);
+    std::array<Listed, 8> list;
+    for (const One& x : one)
+        list[x.size].add(x.place, x.as, x.lost, std::any_of(x.gap.begin(), x.gap.end(), [&](const VcfPriorEntry& g) { return known.find_germ(g.chrom, g.pos0, g.ref, g.alt) != nullptr; }));
+    std::array<double, 8> lacks{};
+    for (size_t i = 0; i < 8; ++i) {
+        list[i].settle();
+        lacks[i] = list[i].overall.lacks_het;
+    }
+    return lacks;
+}
+
 }  // namespace
 
 std::vector<IndelCall> call_indels(const std::string& tumour, const std::string& normal, const std::string& fasta,
@@ -81,9 +136,6 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
 
     Hints hints;
     hints.has_normal = has_normal;
-    hints.unlisted_het_share = told.unlisted_het_share;
-    const double eff_inh = has_normal ? told.inherited : std::max(1e-6, told.inherited * std::clamp(told.unlisted_het_share, 1e-4, 1.0));
-    hints.rate = std::exp(noise::digamma(told.somatic + .5)) / std::max(1., told.callable) / std::clamp(eff_inh, 1e-5, .1);
     hints.leak = told.tumour_in_normal;
     hints.fraction = told.fractions;
     hints.found = told.found;
@@ -105,6 +157,9 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     Reader reader(tumour, normal, fasta, std::move(asked), known, doubtful, threads);
     std::vector<Window> sample = reader.sample();
     hints.spliced = reader.spliced();
+    if (!has_normal && !to_cfg.germline_vcf.empty()) hints.unlisted = unlisted_gaps(sample, chroms, sorted, to_cfg);
+    const auto unlisted = hints.unlisted;
+    hints.rate = std::exp(noise::digamma(told.somatic + .5)) / std::max(1., told.callable) / std::clamp(told.inherited, 1e-5, .1);
     Model model(std::move(reader.bins), reader.labels, std::move(hints), threads);
     const OnCopies on_copies(model.law.wrong_label, reader.wrong_base());
     report.copies.resize(order.size());
@@ -113,10 +168,8 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     if (!sample.empty()) model.learn(sample);
     report.rounds = model.rounds;
     report.wrong_label = model.law.wrong_label[2];
-    if (!reader.complete) {
-        std::vector<Window>().swap(sample);
-        trim_heap_pages();
-    }
+    std::vector<Window>().swap(sample);
+    trim_heap_pages();
 
     std::vector<IndelCall> out;
     double stretches = 0, somatic = 0, both = 0;
@@ -126,7 +179,10 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
             const int t = s.text_of[static_cast<size_t>(a)], raw = s.commonest[whose][static_cast<size_t>(t)];
             return raw < 0 ? s.text[static_cast<size_t>(t)] : w.text[static_cast<size_t>(raw)];
         };
-        const std::vector<Gap> gaps = fewest_gaps(as_seen(v.to, 1), ref), before = fewest_gaps(as_seen(v.own[v.changed], 0), ref);
+        const std::string now = as_seen(v.to, 1), then = as_seen(v.own[v.changed], 0);
+        const std::vector<Gap> before = fewest_gaps(then, ref);
+        std::vector<Gap> gaps = fewest_gaps(now, ref);
+        std::erase_if(gaps, [&](const Gap& g) { return std::find(before.begin(), before.end(), g) != before.end(); });  // the allele it comes from has these
         const Support n = count(model, s, v, new_ones);
         IndelCall q;
         q.chrom = chroms[static_cast<size_t>(w.chrom)];
@@ -145,7 +201,6 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
         const double prior = std::clamp(2 * model.law.rate * model.chance_of_new(s), 1e-12, .5), top = std::min(post, 1 - 1e-7);
         q.log_bf = std::log(top / (1 - top)) - std::log(prior / (1 - prior));
         for (const Gap& g : gaps) {
-            if (std::find(before.begin(), before.end(), g) != before.end()) continue;  // the allele it comes from has it
             const std::string gone = ref.substr(static_cast<size_t>(g.at), static_cast<size_t>(g.gone));
             const char anchor = g.at ? ref[static_cast<size_t>(g.at) - 1] : w.before;
             q.pos0 = w.from + g.at - 1;
@@ -155,16 +210,15 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
             found.push_back(q);
         }
     };
-    const auto judge_all = [&](const std::vector<Window>& given_windows, [[maybe_unused]] int with, size_t start, size_t stop) {
-        const std::vector<Window>& windows = given_windows;
+    const auto judge_pending = [&](std::vector<Pending>& given_pending, [[maybe_unused]] int with) {
         NOISE_OMP(omp parallel num_threads(with)) {
             Preparer p;
             std::vector<IndelCall> found;
             double counted[3] = {0, 0, 0};
-            NOISE_OMP(omp for schedule(dynamic, 16))
-            for (int64_t k = static_cast<int64_t>(start); k < static_cast<int64_t>(stop); ++k) {
-                const Window& w = windows[static_cast<size_t>(k)];
-                if (!w.stands_out) continue;
+            NOISE_OMP(omp for schedule(dynamic, 32))
+            for (int64_t k = 0; k < static_cast<int64_t>(given_pending.size()); ++k) {
+                if (!given_pending[static_cast<size_t>(k)].key().stands_out) continue;
+                const Window w = std::move(given_pending[static_cast<size_t>(k)]).open();
                 const Site s = model.ready(w, p);
                 const Verdict v = model.judge(s);
                 const double post = model.posterior(v), old = model.as_old(v);
@@ -192,14 +246,15 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
             }
         }
     };
-    if (reader.complete)
-        judge_all(sample, threads, 0, sample.size());
-    else  // a large genome is read again, and judged tile by tile
-        reader.read_again([&](const std::vector<Window>& windows) {
-            both_parts([&](int i) {
-                judge_all(windows, 1, i ? windows.size() / 2 : 0, i ? windows.size() : windows.size() / 2);
-            });
+    if (reader.complete) {
+        judge_pending(reader.kept_pending, threads);
+        std::vector<Pending>().swap(reader.kept_pending);
+    } else {
+        reader.read_again_pending([&](std::vector<Pending>& batch) {
+            judge_pending(batch, threads);
         });
+    }
+    report.sv_calls = call_somatic_svs(tumour, normal, fasta, chroms, intervals, told, reader.sv_obs, reader.sv_tumour_molecules, &to_cfg, threads);
     report.stretches = stretches;
     report.somatic = somatic;
     report.both = both;
@@ -223,7 +278,7 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
                 qc.log_bf = -30.0;
             } else if (const auto* ge = vcf_priors.find_germ(qc.chrom, qc.pos0, qc.ref, qc.alt)) {
                 const double q_af = std::clamp(static_cast<double>(ge->af), 1e-12, 1.0 - 1e-12);
-                const double hwe_boost = std::log(std::clamp(2.0 * q_af * (1.0 - q_af) + q_af * q_af, 1e-12, 1.0)) - std::log(1e-4 * told.unlisted_het_share);
+                const double hwe_boost = std::log(std::clamp(2.0 * q_af * (1.0 - q_af) + q_af * q_af, 1e-12, 1.0)) - std::log(1e-4 * (qc.ref.size() == qc.alt.size() ? 1 : unlisted[size_kind(qc.ref.size(), qc.alt.size())]));
                 const double odds = (std::clamp(qc.post, 1e-9, 1.0 - 1e-9) / (1.0 - std::clamp(qc.post, 1e-9, 1.0 - 1e-9))) * std::exp(-hwe_boost);
                 qc.post = odds / (1.0 + odds);
                 if (qc.post < .5) qc.filter = "GERMLINE";

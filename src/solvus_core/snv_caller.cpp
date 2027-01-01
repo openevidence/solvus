@@ -34,7 +34,8 @@ const char* reason(const noise::Posterior& q) {
         if (q.kind[i] > q.kind[k]) k = i;
     static const char* const name[kNoiseClasses] = {
         "ARTIFACT_SHARED", "ARTIFACT_BQ",   "ARTIFACT_MAPQ", "ARTIFACT_END",    "ARTIFACT_CLIP",
-        "ARTIFACT_MAPQ",   "ARTIFACT_MAPQ", "ARTIFACT_MAPQ", "ARTIFACT_STRAND", "ARTIFACT_ORIENT"};
+        "ARTIFACT_MAPQ",   "ARTIFACT_MAPQ", "ARTIFACT_MAPQ", "ARTIFACT_STRAND", "ARTIFACT_ORIENT",
+        "ARTIFACT_END"};
     return name[k];
 }
 
@@ -194,7 +195,7 @@ std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& nor
     const bool has_normal = !normal.empty();
     noise::CnvBinTable cnv_bins;
     {
-        constexpr int64_t kBinBp = 100000;
+        constexpr int64_t kBinBp = 10000;
         std::vector<noise::CnvBinSpec> specs;
         for (const SnvInterval& iv : sorted) {
             const int64_t L = iv.end - iv.start;

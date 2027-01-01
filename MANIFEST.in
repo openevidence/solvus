@@ -1,19 +1,6 @@
-include LICENSE README.md CITATION.cff CHANGELOG.md METHOD.md CLAIM.md C3_CONSTANT_AUDIT.md pyproject.toml setup.py
-include figures/*.png benchmarks/numbers.json
+include LICENSE THIRD_PARTY_NOTICES.md README.md CITATION.cff CHANGELOG.md METHOD.md pyproject.toml setup.py
+include benchmarks/reproduce.py benchmarks/reproduce_public.py benchmarks/numbers.json benchmarks/check_bidirectional_nulls.py
 recursive-include src/solvus_core *.hpp *.cpp
 recursive-include python/solvus *.py
-include benchmarks/check_bidirectional_nulls.py
-include docs/c3_v050_float_literals.tsv docs/c3_v050_int_literals.tsv
-include docs/c3_v051_literal_classification.tsv
-include docs/c3_v052_literal_classification.tsv
-include docs/c3_v060_literal_classification.tsv
-include docs/c3_v070_literal_classification.tsv
-include docs/c3_v090_literal_classification.tsv
-include docs/c3_v011_literal_classification.tsv
-include docs/c3_v012_literal_classification.tsv
-include tests/sequencer.py
-include docs/c3_v013_literal_classification.tsv
-include docs/c3_v014_literal_classification.tsv
-include docs/c3_v015_literal_classification.tsv
-include benchmarks/reproduce.py
-include docs/c3_v016_literal_classification.tsv
+recursive-include scripts *.sh
+recursive-include tests *.py

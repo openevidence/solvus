@@ -30,7 +30,7 @@ _P_IMBALANCED = 0.05
 _KAPPA_NODES = np.geomspace(1.0, 1.0e5, 15)
 _KAPPA_FINE = np.geomspace(1.0, 1.0e5, 120)
 _KAPPA_INTERP = CubicSpline(np.log(_KAPPA_NODES), np.eye(_KAPPA_NODES.size), axis=0)(np.log(_KAPPA_FINE))
-# Floor on the diploid across-chromosome drift Half-Normal prior scale (log2 units; C3 open cliff #21).
+# Floor on the diploid across-chromosome drift Half-Normal prior scale (log2 units).
 # Preserves Gelman's scale-free unit-SE prior median(sqrt(vs)) at low depth (SE >= 0.022, e.g. 10x scRNA)
 # while preventing high-depth shrinkage (SE -> 0.005) from rejecting modest diploid expression drift (0.05-0.08 log2).
 _TAU0_PRIOR_MIN_SD = 0.022

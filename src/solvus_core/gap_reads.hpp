@@ -16,10 +16,12 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <unordered_map>
 
 #include "solvus_core/gap_text.hpp"
 #include "solvus_core/gap_clips.hpp"
 #include "solvus_core/noise_reads.hpp"
+#include "solvus_core/sv_caller.hpp"
 
 namespace solvus::gap {
 
@@ -28,7 +30,7 @@ using noise::Handle;
 using noise::Interval;
 using noise::Reference;
 
-constexpr int64_t kTile = 200000, kMargin = 1000;  // positions looked at in one go, and more around them
+constexpr int64_t kTile = 200000, kMargin = 3000;  // positions looked at in one go, and more around them
 constexpr int kAnchor = 5;                         // aligned bases that a molecule needs on either side of a window
 constexpr int kFar = 10;                           // the same beside a long deletion, and of what was cut off beside a gap
 constexpr int kLongestPlace = 600;                 // bases of a repeat that is told as one place
@@ -152,6 +154,8 @@ struct Told {  // of one tile
     std::vector<std::pair<size_t, std::vector<Alike>>> base;     // of doubtful bases, by their number
     std::array<std::array<int64_t, 2>, kQualities> at_sites{};  // bases read at inherited sites, by quality: one of the two there, or a third
     std::array<std::array<int64_t, kWays + 1>, 2> gone{};  // long deletions, those that end like introns second, by the ways to write them
+    std::vector<SvJunctionObs> sv_obs;
+    uint64_t sv_tumour_molecules = 0;
 };
 
 // Memory for the bases of reads, in blocks that every tile takes and gives back
@@ -168,8 +172,13 @@ class Blocks {
     }
     void clear() { free_.clear(); }
     void give(std::vector<Block>& used) {
-        const std::scoped_lock lock(guard_);
-        std::move(used.begin(), used.end(), std::back_inserter(free_));
+        {
+            const std::scoped_lock lock(guard_);
+            while (!used.empty() && free_.size() < 48) {
+                free_.push_back(std::move(used.back()));
+                used.pop_back();
+            }
+        }
         used.clear();
     }
 
@@ -187,6 +196,7 @@ struct Worker {  // every thread opens its own files
         : file{Alignments(tumour, reference, opened), Alignments(normal, reference, opened + 1)},
           fasta{Handle<faidx_t>(fai_load(reference.c_str())), Handle<faidx_t>(fai_load(reference.c_str()))} {
         if (!fasta[0] || !fasta[1]) throw std::runtime_error("cannot open reference " + reference);
+        if (file[0].header) sam_hdr_name2tid(file[0].header.get(), "");  // its table of names is made on first use, and both libraries' threads read it
         for (int i = 0; i < 2; ++i) sequence[i] = BamSequence(file[i].header ? file[i].header.get() : nullptr, fasta[i].get());
     }
 };
@@ -241,6 +251,9 @@ class Tile {
             count_at_bases(told);
             told.at_sites = at_sites_;
             count_introns(told);
+            told.sv_tumour_molecules = sv_tumour_molecules_;
+            for (int l = 0; l < 2; ++l)
+                told.sv_obs.insert(told.sv_obs.end(), sv_obs_[l].begin(), sv_obs_[l].end());
         }
     }
 
@@ -352,8 +365,11 @@ class Tile {
         Joint joint;
     };
     std::vector<SplitJump> sa_jump_[2];
+    std::vector<SvJunctionObs> sv_obs_[2];
+    uint64_t sv_tumour_molecules_ = 0;
     std::vector<Seen> seen_;
     std::vector<Joint> joint_;
+    std::unordered_multimap<uint64_t, size_t> joint_at_;  // where each of them is, while they are collected
     std::vector<Place> place_;
 
     int code(int g) const { return ref_.code[static_cast<size_t>(g)]; }
@@ -448,6 +464,7 @@ class Tile {
         if (!file.header || !file.index) return;
         const int tid = bam_name2id(file.header.get(), chrom_.c_str());
         if (tid < 0) return;
+        const int tid_in_tumour = bam_name2id(w.file[0].header.get(), chrom_.c_str());  // the two headers may list contigs in different orders
         IndexedRecords it(sam_itr_queryi(file.index.get(), tid, ref_.start, ref_.end()));
         if (!it) return;
         bam1_t* b = w.record[l].get();
@@ -455,8 +472,10 @@ class Tile {
         std::vector<uint8_t> packed;
         while ((r = it.next(file.file.get(), b)) >= 0) {
             const uint16_t flag = b->core.flag;
-            if (flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY)) continue;
-            if (next_asked(b->core.pos - kMargin) >= bam_endpos(b) + kMargin) continue;  // reads between the intervals tell nothing
+            if (flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP)) continue;
+            sv_detail::harvest_junctions(b, l, tid_in_tumour, w.file[0].header.get(), chrom_, span_.from, span_.to, kLongestGap, sv_obs_[l], l ? nullptr : &sv_tumour_molecules_);
+            if (flag & BAM_FSUPPLEMENTARY) continue;
+            if (next_asked(b->core.pos - 1000) >= bam_endpos(b) + 1000) continue;  // reads between the intervals tell nothing
             if (b->core.qual < kLeastMapping) {
                 ++L.unplaced[static_cast<size_t>(std::clamp<int64_t>(b->core.pos - ref_.start, 0, width_))];
                 --L.unplaced[static_cast<size_t>(std::clamp<int64_t>(bam_endpos(b) - ref_.start, 0, width_))];
@@ -644,12 +663,19 @@ class Tile {
 
     void add_joint(const Joint& x, int library, int reads) {
         if (x.from <= 0 || x.to >= width_) return;
-        auto y = std::find_if(joint_.begin(), joint_.end(), [&](const Joint& j) { return j.from == x.from && j.to == x.to && j.gone == x.gone && j.in == x.in; });
-        if (y == joint_.end()) {
-            y = joint_.insert(y, x);
-            y->n[0] = y->n[1] = 0;
+        const uint64_t key = (static_cast<uint64_t>(std::hash<std::string>{}(x.in)) ^ static_cast<uint64_t>(x.from)) * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(x.gone);
+        const auto [a, b] = joint_at_.equal_range(key);
+        const auto y = std::find_if(a, b, [&](const auto& e) {
+            const Joint& j = joint_[e.second];
+            return j.from == x.from && j.to == x.to && j.gone == x.gone && j.in == x.in;
+        });
+        const size_t at = y == b ? joint_.size() : y->second;
+        if (y == b) {
+            joint_at_.emplace(key, at);
+            joint_.push_back(x);
+            joint_.back().n[0] = joint_.back().n[1] = 0;
         }
-        y->n[library] += reads;
+        joint_[at].n[library] += reads;
     }
 
     struct Cut {  // a read that the aligner cut off
@@ -706,12 +732,15 @@ class Tile {
             }
         for (const End& a : open)
             if (a.behind)
-                for (const End& b : open)
-                    if (!b.behind && std::abs(a.at - b.at) <= 50) join(a, b);
+                for (auto b = std::lower_bound(open.begin(), open.end(), a.at - 50, [](const End& e, int at) { return e.at < at; }); b != open.end() && b->at <= a.at + 50; ++b)
+                    if (!b->behind) join(a, *b);
+    }
+    static int raw_cut_off(const Library& L, const Read& r, bool behind) {
+        const uint32_t c = L.cigar[r.cigar + (behind ? r.n_cigar - 1 : 0)];
+        return r.n_cigar > 1 && bam_cigar_op(c) == BAM_CSOFT_CLIP ? static_cast<int>(bam_cigar_oplen(c)) : 0;
     }
     static int cut_off(const Library& L, const Read& r, bool behind) {
-        const uint32_t c = L.cigar[r.cigar + (behind ? r.n_cigar - 1 : 0)];
-        return r.n_cigar > 1 && bam_cigar_op(c) == BAM_CSOFT_CLIP && !beyond_its_molecule(r, behind) ? static_cast<int>(bam_cigar_oplen(c)) : 0;
+        return !beyond_its_molecule(r, behind) ? raw_cut_off(L, r, behind) : 0;
     }
     // What a read shows behind the far end of its own pair is not from the molecule: it is the adapter
     static bool beyond_its_molecule(const Read& r, bool behind) {
@@ -890,8 +919,11 @@ class Tile {
         for (int k = m - 1 - overlap; k >= 0; --k) in += "ACGT"[b.says[static_cast<size_t>(k)].base];
         const Joint x = joint_of(std::min(a.at, b.at), std::max(0, b.at - a.at), in);
         if (static_cast<int>(x.in.size()) > kLongestGap || !is_long(x.longest(), x.from, x.to)) return;
+        int reads[2] = {0, 0};
         for (const End* e : {&a, &b})
-            for (const Cut* c : e->of) add_joint(x, c->library, 1);
+            for (const Cut* c : e->of) ++reads[c->library];
+        for (int l = 0; l < 2; ++l)
+            if (reads[l]) add_joint(x, l, reads[l]);
     }
 
     void find_lit() {
@@ -1643,14 +1675,19 @@ class Tile {
         }
         const int leaves = x.leaves(), arrives = x.arrives(), once = x.last - x.first - x.gone;  // bases that stand there twice with the one or without the other
         const bool from_outside = r.reverse() ? x.last + kFar <= r.to : r.from + kFar <= x.first;
+        bool cut = false;
         for (const bool behind : {false, true}) {
-            const int all = cut_off(L, r, behind), at = behind ? r.to : r.from;
-            if (all < kFar || std::abs(at - (behind ? leaves : arrives)) > kFar) continue;
+            const int all = raw_cut_off(L, r, behind), at = behind ? r.to : r.from;
+            const int lo_at = behind ? (x.first - kFar) : (x.first + x.gone - kFar);
+            const int hi_at = behind ? (x.last - x.gone + kFar) : (x.last + kFar);
+            if (!all || at < lo_at || at > hi_at) continue;
+            cut = true;
+            if (all < 6) continue;
             const Fits f = fits({at, behind, 0, 0, r.shown + (behind ? r.length - all : all - 1), all}, x);
             if (f.with >= std::log(1000.) + std::max(0., f.without)) return from_outside || x.gone || once < kFar ? 2 : 4;
         }
-        const int at = r.reverse() ? arrives : leaves;
-        if (r.from + kFar > at || at + kFar > r.to || std::any_of(change.begin(), change.end(), [&](const auto& c) { return c.first + std::max(0, -c.second) > at - kFar && c.first < at + kFar; })) return 0;
+        const int at = r.reverse() ? arrives : leaves;  // one that is cut off where the gap could stand, and by what does not fit, tells nothing
+        if (cut || r.from + kFar > at || at + kFar > r.to || std::any_of(change.begin(), change.end(), [&](const auto& c) { return c.first + std::max(0, -c.second) > at - kFar && c.first < at + kFar; })) return 0;
         return from_outside || once < kFar ? 1 : once >= 2 * x.longest() ? 0 : x.gone ? 1 : 3;
     }
 
@@ -1666,7 +1703,7 @@ class Tile {
         first.reserve(place_.size());
         last.reserve(place_.size());
         for (const Place& p : place_) {
-            Bounds b{p.to + kAnchor, p.from - kAnchor};
+            Bounds b{p.state >= 2 ? p.from : (p.to + kAnchor), p.state >= 2 ? p.to : (p.from - kAnchor)};
             if (p.joint >= 0) {
                 const Joint& x = joint_[static_cast<size_t>(p.joint)];
                 b = {x.from - kFar - x.slop() + 1, x.to + kFar + x.slop() - 1};
@@ -1713,12 +1750,78 @@ class Tile {
             }
         }
 
-        std::vector<Shown> all;
+        struct ClippedSpan {
+            uint8_t library;
+            uint64_t name;
+            int32_t read, q_anchor;
+            bool behind;
+        };
+        struct Held {  // the reads over one place, and the window that they make
+            size_t slot;
+            std::vector<Shown> all;
+            std::vector<ClippedSpan> clipped;
+            Window window;
+            bool told = false;
+        };
+        std::vector<Held> held;
+        size_t reads_held = 0;
+        // of two mates the first of the pair comes first, whatever their order in the file or on the genome
+        const auto second = [&](const Shown& x) { return lib_[x.library].read[static_cast<size_t>(x.read)].flag & BAM_FREAD2; };
+        const auto make = [&](Held& h) {
+            std::vector<Shown>& all = h.all;
+            std::sort(all.begin(), all.end(), [&](const Shown& a, const Shown& b) { return std::make_tuple(a.library, a.name, second(a), a.read) < std::make_tuple(b.library, b.name, second(b), b.read); });
+            // two reads of one molecule count once, and not at all if they disagree about the length
+            std::vector<Shown> one;
+            for (size_t j = 0; j < all.size();) {
+                Shown x = all[j++];
+                bool agree = true;
+                for (; j < all.size() && all[j].library == x.library && all[j].name == x.name; ++j) {
+                    if (x.begin < 0) {  // at a long gap; see tells
+                        const Shown& y = all[j];
+                        const auto shows = [](const Shown& s) { return s.begin % 2 == 0; };
+                        const auto sure = [](const Shown& s) { return s.begin >= -2; };
+                        agree &= shows(x) == shows(y) || !sure(shows(x) ? y : x);
+                        if (std::make_pair(shows(y), sure(y)) > std::make_pair(shows(x), sure(x))) x = y;
+                        continue;
+                    }
+                    agree &= all[j].end - all[j].begin == x.end - x.begin;
+                    x.mate = all[j].read;
+                    x.mate_begin = all[j].begin;
+                }
+                if (agree) one.push_back(x);
+            }
+            h.told = tell_window(place_[h.slot], one, h.clipped, h.window);
+        };
+        // Where a tile is a hundred times deeper than others, threads that have run out of tiles help with its places
+        constexpr size_t kPart = 1 << 13, kMostHeld = 1 << 17;
+        const auto make_all = [&] {
+            std::exception_ptr failure;
+            for (size_t i = 0, j; i < held.size(); i = j) {
+                size_t n = 0;
+                for (j = i; j < held.size() && n < kPart; ++j) n += held[j].all.size() + held[j].clipped.size() + 1;
+                NOISE_OMP(omp task firstprivate(i, j) shared(held, make, failure) if (reads_held >= 2 * kPart))
+                {
+                    try {
+                        for (size_t k = i; k < j; ++k) make(held[k]);
+                    } catch (...) {
+                        NOISE_OMP(omp critical(gap_places))
+                        failure = std::current_exception();
+                    }
+                }
+            }
+            NOISE_OMP(omp taskwait)
+            if (failure) std::rethrow_exception(failure);
+            for (Held& h : held)
+                if (h.told) told.window.push_back(std::move(h.window));
+            held.clear();
+            reads_held = 0;
+        };
         const Changes empty;
         for (size_t slot = 0; slot < place_.size(); ++slot) {
             const Place& p = place_[slot];
             const Bounds b = limits[slot];
-            all.clear();
+            std::vector<Shown> all;
+            std::vector<ClippedSpan> clipped;
             for (int l = 0; l < 2; ++l) {
                 const Library& L = lib_[l];
                 Calendar& q = book[l];
@@ -1743,8 +1846,10 @@ class Tile {
                     };
                     if (r.n_cigar == 1) {
                         if (!aligned(static_cast<int>(bam_cigar_op(L.cigar[r.cigar])))) continue;
-                        if (p.joint < 0) record(p.from - r.from, p.to - r.from);
-                        else wide(empty);
+                        if (p.joint < 0) {
+                            if (r.from <= p.from - kAnchor && r.to >= p.to + kAnchor)
+                                record(p.from - r.from, p.to - r.from);
+                        } else wide(empty);
                         continue;
                     }
                     if (item.path == none) {
@@ -1784,45 +1889,33 @@ class Tile {
                     const auto& piece = x.piece;
                     while (x.k + 1 < piece.size() && piece[x.k + 1].p < p.from) ++x.k;
                     const Piece& left = piece[x.k];
-                    if (left.p >= p.from) continue;
-                    const int begin = left.q + std::min(left.n, p.from - left.p);
-                    size_t e = x.k;
-                    while (e < piece.size() && piece[e].p + piece[e].n <= p.to) ++e;
-                    if (e == piece.size()) continue;
-                    const int end = piece[e].q + std::max(0, p.to - piece[e].p);
-                    if (end >= begin) record(begin, end);
+                    if (r.from <= p.from - kAnchor && r.to >= p.to + kAnchor) {
+                        if (left.p >= p.from) continue;
+                        const int begin = left.q + std::min(left.n, p.from - left.p);
+                        size_t e = x.k;
+                        while (e < piece.size() && piece[e].p + piece[e].n <= p.to) ++e;
+                        if (e == piece.size()) continue;
+                        const int end = piece[e].q + std::max(0, p.to - piece[e].p);
+                        if (end >= begin) record(begin, end);
+                    } else if (p.state >= 2) {
+                        if (r.from <= p.from - kAnchor && r.to >= p.from && left.p < p.from && raw_cut_off(L, r, true) >= kFar) {
+                            clipped.push_back({static_cast<uint8_t>(l), r.name, static_cast<int32_t>(item.read), left.q + std::min(left.n, p.from - left.p), true});
+                        } else if (r.to >= p.to + kAnchor && r.from <= p.to && raw_cut_off(L, r, false) >= kFar) {
+                            size_t e = x.k;
+                            while (e < piece.size() && piece[e].p + piece[e].n <= p.to) ++e;
+                            if (e < piece.size())
+                                clipped.push_back({static_cast<uint8_t>(l), r.name, static_cast<int32_t>(item.read), piece[e].q + std::max(0, p.to - piece[e].p), false});
+                        }
+                    }
                 }
                 q.active.resize(keep);
             }
-            // of two mates the first of the pair comes first, whatever their order in the file or on the genome
-            const auto second = [&](const Shown& x) { return lib_[x.library].read[static_cast<size_t>(x.read)].flag & BAM_FREAD2; };
-            std::sort(all.begin(), all.end(), [&](const Shown& a, const Shown& b) { return std::make_tuple(a.place, a.library, a.name, second(a), a.read) < std::make_tuple(b.place, b.library, b.name, second(b), b.read); });
-            for (size_t i = 0, j; i < all.size(); i = j) {
-                // two reads of one molecule count once, and not at all if they disagree about the length
-                std::vector<Shown> one;
-                for (j = i; j < all.size() && all[j].place == all[i].place;) {
-                    Shown x = all[j++];
-                    bool agree = true;
-                    for (; j < all.size() && all[j].place == x.place && all[j].library == x.library && all[j].name == x.name; ++j) {
-                        if (x.begin < 0) {  // at a long gap; see tells
-                            const Shown& y = all[j];
-                            const auto shows = [](const Shown& s) { return s.begin % 2 == 0; };
-                            const auto sure = [](const Shown& s) { return s.begin >= -2; };
-                            agree &= shows(x) == shows(y) || !sure(shows(x) ? y : x);
-                            if (std::make_pair(shows(y), sure(y)) > std::make_pair(shows(x), sure(x))) x = y;
-                            continue;
-                        }
-                        agree &= all[j].end - all[j].begin == x.end - x.begin;
-                        x.mate = all[j].read;
-                        x.mate_begin = all[j].begin;
-                    }
-                    if (agree) one.push_back(x);
-                }
-                const Place& p = place_[static_cast<size_t>(all[i].place)];
-                Window w;
-                if (tell_window(p, one, w)) told.window.push_back(std::move(w));
-            }
+            if (all.empty()) continue;
+            reads_held += all.size() + clipped.size() + 1;
+            held.push_back({slot, std::move(all), std::move(clipped), {}});
+            if (reads_held >= kMostHeld) make_all();
         }
+        make_all();
     }
 
     // The phase block that most of these molecules know near [from, to), or -1
@@ -1959,7 +2052,8 @@ class Tile {
         for (double most = one / 32.; level && level < kElsewhere - 1 && none > most; most *= 4) ++level;
         return level;
     }
-    bool tell_window(const Place& p, const std::vector<Shown>& one, Window& w) const {
+    template <class ClipVec>
+    bool tell_window(const Place& p, const std::vector<Shown>& one, const ClipVec& clipped, Window& w) const {
         w.chrom = span_.chrom;
         w.from = p.from + ref_.start;
         w.to = p.to + ref_.start;
@@ -1990,6 +2084,13 @@ class Tile {
             m.second = (r.flag & BAM_FREAD2) != 0;
             if (x.begin >= 0) {
                 m.look = look_of(L, r, p.from, p.to);
+                if (mate) {
+                    const uint8_t m2 = look_of(L, *mate, p.from, p.to);
+                    const int d_max = std::max<int>(m.look % 8, m2 % 8);
+                    const int e_min = std::min<int>((m.look / 8) % 4, (m2 / 8) % 4);
+                    const int u_max = std::max<int>(m.look / 32, m2 / 32);
+                    m.look = static_cast<uint8_t>(d_max + 8 * (e_min + 4 * u_max));
+                }
             } else {
                 m.look = look_at(L, r, joint_[static_cast<size_t>(p.joint)], x.begin % 2 == 0);
                 m.inside = x.begin < -2;
@@ -2012,7 +2113,7 @@ class Tile {
                     const auto [b2, q2] = at(*mate, x.mate_begin + i);
                     if (b2 < 4) {
                         if (b2 == b) {
-                            q = std::min(101, q + q2 + 5);
+                            q = std::max(q, q2);
                         } else if (q2 > q) {
                             b = b2;
                             q = q2 - q;
@@ -2052,6 +2153,103 @@ class Tile {
                 w.molecule[i].n = 0;
                 --n[x.library];
             }
+        if (!clipped.empty() && p.joint < 0 && !single_lib_) {
+            const auto non_homopolymer_diff = [](const std::string& a, const std::string& b) {
+                const std::string& longer = a.size() >= b.size() ? a : b;
+                const std::string& shorter = a.size() >= b.size() ? b : a;
+                size_t lp = 0;
+                while (lp < shorter.size() && longer[lp] == shorter[lp]) ++lp;
+                size_t rp = 0;
+                while (rp < shorter.size() - lp && longer[longer.size() - 1 - rp] == shorter[shorter.size() - 1 - rp]) ++rp;
+                const size_t diff_len = longer.size() - lp - rp;
+                if (diff_len < 10) return false;
+                uint8_t mask = 0;
+                for (size_t k = lp; k < lp + diff_len; ++k) mask |= static_cast<uint8_t>(1u << (code_of(longer[k]) & 3));
+                return (mask & (mask - 1)) != 0;  // >= 2 distinct nucleotides in the inserted/deleted tract (never pure 1bp homopolymer!)
+            };
+            std::vector<const std::string*> big_alts;
+            for (const auto& [t, v] : who)
+                if (!v.empty() && t != ref && std::abs(static_cast<int>(t.size()) - static_cast<int>(ref.size())) >= 10 && non_homopolymer_diff(t, ref))
+                    big_alts.push_back(&t);
+            if (!big_alts.empty()) {
+                static const auto kClipOdds = [] {
+                    std::array<std::pair<double, double>, 32> tbl{};
+                    for (size_t q = 0; q < 32; ++q) {
+                        const double e = std::clamp(std::pow(10., -.2 * static_cast<double>(q)), 1e-3, .75);
+                        tbl[q] = {std::log(4 * (1 - e)), std::log(4 * e / 3)};
+                    }
+                    return tbl;
+                }();
+                std::vector<std::pair<uint8_t, uint64_t>> seen_names;
+                seen_names.reserve(one.size() + clipped.size());
+                for (const Shown& x : one) seen_names.push_back({x.library, x.name});
+                std::sort(seen_names.begin(), seen_names.end());
+                for (const auto& cs : clipped) {
+                    if (cs.library == 0) continue;
+                    const std::pair<uint8_t, uint64_t> key{cs.library, cs.name};
+                    if (std::binary_search(seen_names.begin(), seen_names.end(), key)) continue;
+                    const Library& L = lib_[cs.library];
+                    const Read& r = L.read[static_cast<size_t>(cs.read)];
+                    const int span_len = cs.behind ? (r.length - cs.q_anchor) : cs.q_anchor;
+                    if (span_len < kFar) continue;
+                    const auto score_against = [&](const std::string& cand) {
+                        double g_sc = 0;
+                        const int lim = std::min(span_len, static_cast<int>(cand.size()) + 8);
+                        for (int k = 0; k < lim; ++k) {
+                            const int qi = cs.behind ? (cs.q_anchor + k) : (cs.q_anchor - 1 - k);
+                            const uint8_t y = shown(r, qi);
+                            const int b = base_of(y);
+                            if (b > 3) continue;
+                            int exp_b = -1;
+                            if (k < static_cast<int>(cand.size())) {
+                                exp_b = code_of(cand[cs.behind ? static_cast<size_t>(k) : (cand.size() - 1 - static_cast<size_t>(k))]);
+                            } else {
+                                const int rg = cs.behind ? (p.to + (k - static_cast<int>(cand.size()))) : (p.from - 1 - (k - static_cast<int>(cand.size())));
+                                if (rg >= 0 && rg < width_) exp_b = code(rg);
+                            }
+                            if (exp_b < 0) break;
+                            if (exp_b < 4) {
+                                const auto [rt, wr] = kClipOdds[static_cast<size_t>(y >> 3)];
+                                g_sc += (b == exp_b) ? rt : wr;
+                            }
+                        }
+                        return g_sc;
+                    };
+                    const double g_ref = score_against(ref);
+                    const std::string* best_t = nullptr;
+                    double best_g = std::log(1000.) + std::max(0., g_ref);
+                    for (const std::string* cand : big_alts) {
+                        const double g_c = score_against(*cand);
+                        if (g_c >= best_g) {
+                            best_g = g_c;
+                            best_t = cand;
+                        }
+                    }
+                    if (best_t) {
+                        seen_names.insert(std::lower_bound(seen_names.begin(), seen_names.end(), key), key);
+                        Molecule m;
+                        m.library = cs.library;
+                        m.reverse = r.reverse();
+                        m.second = (r.flag & BAM_FREAD2) != 0;
+                        m.look = look_of(L, r, p.from, p.to);
+                        m.quality = static_cast<uint32_t>(w.quality.size());
+                        int q_sum = 0;
+                        for (int k = 0; k < span_len; ++k)
+                            q_sum += quality_of(shown(r, cs.behind ? (cs.q_anchor + k) : (cs.q_anchor - 1 - k)));
+                        const uint8_t q_avg = static_cast<uint8_t>(std::clamp(q_sum / std::max(1, span_len) / 3, 1, kQualityLevels - 1));
+                        w.quality.insert(w.quality.end(), best_t->size() + 2, q_avg);
+                        if (block >= 0) {
+                            const auto [copy, votes] = label(cs.name, block, p.from, p.to);
+                            m.copy = static_cast<uint8_t>(copy);
+                            m.votes = static_cast<uint8_t>(votes);
+                        }
+                        who[*best_t].push_back(w.molecule.size());
+                        w.molecule.push_back(m);
+                        ++n[cs.library];
+                    }
+                }
+            }
+        }
         if (n[0] < 4 || (!single_lib_ && n[1] < 3)) return false;
         w.text.push_back(ref);
         std::vector<std::pair<int, const std::string*>> order;
@@ -2212,9 +2410,11 @@ inline std::vector<Span> tiles_of(const std::vector<std::vector<Interval>>& aske
 class Pending {
   public:
     explicit Pending(Window&& w, uint32_t seq = 0) : header_(std::move(w)), count_(header_.molecule.size()), qualities_(header_.quality.size()), seq_(seq) {
+        const auto texts = std::move(header_.text);
+        if (!texts.empty()) header_.text.push_back(texts[0]);
         const auto people = std::move(header_.molecule);
         const auto quality = std::move(header_.quality);
-        code_.reserve(5 * count_ + qualities_);
+        code_.reserve(8 * texts.size() + 5 * count_ + qualities_);
         const auto put_var = [&](uint32_t v) {
             while (v >= 128) {
                 code_.push_back(static_cast<uint8_t>(128 | (v & 127)));
@@ -2222,6 +2422,24 @@ class Pending {
             }
             code_.push_back(static_cast<uint8_t>(v));
         };
+        put_var(static_cast<uint32_t>(texts.size()));
+        if (!texts.empty()) {
+            const std::string& ref = header_.text[0];
+            const size_t l0 = ref.size();
+            for (size_t ti = 1; ti < texts.size(); ++ti) {
+                const std::string& st = texts[ti];
+                const size_t lt = st.size();
+                size_t p = 0;
+                while (p < l0 && p < lt && ref[p] == st[p]) ++p;
+                size_t q = 0;
+                while (q < l0 - p && q < lt - p && ref[l0 - 1 - q] == st[lt - 1 - q]) ++q;
+                const size_t mid = lt - p - q;
+                put_var(static_cast<uint32_t>(p));
+                put_var(static_cast<uint32_t>(q));
+                put_var(static_cast<uint32_t>(mid));
+                code_.insert(code_.end(), st.begin() + static_cast<ptrdiff_t>(p), st.begin() + static_cast<ptrdiff_t>(p + mid));
+            }
+        }
         for (const Molecule& m : people) {
             put_var(m.text);
             code_.push_back(m.look);
@@ -2247,6 +2465,10 @@ class Pending {
     }
     const Window& key() const { return header_; }
     uint32_t seq() const { return seq_; }
+    Window open_copy() const {
+        Pending copy = *this;
+        return std::move(copy).open();
+    }
     Window open() && {
         Window w = std::move(header_);
         const auto bytes = std::move(code_);
@@ -2263,6 +2485,18 @@ class Pending {
             }
             return v;
         };
+        const uint32_t n_texts = get_var();
+        w.text.resize(n_texts);
+        for (uint32_t ti = 1; ti < n_texts; ++ti) {
+            const size_t p = get_var(), q = get_var(), mid = get_var();
+            const std::string& ref = w.text[0];
+            std::string& dst = w.text[ti];
+            dst.reserve(p + mid + q);
+            dst.append(ref, 0, p);
+            dst.append(reinterpret_cast<const char*>(&bytes[at]), mid);
+            at += mid;
+            dst.append(ref, ref.size() - q, q);
+        }
         for (auto& m : w.molecule) {
             m.text = get_var();
             m.look = bytes[at++];
@@ -2310,7 +2544,18 @@ class Reader {
         for (size_t q = 0; q < kQualities; ++q) p[q] = (.5 * static_cast<double>(at_sites_[q][1]) + 100 * std::pow(10., -.1 * (5 * static_cast<double>(q) + 2.5)) / 3) / (static_cast<double>(at_sites_[q][0] + at_sites_[q][1]) + 100);
         return p;
     }
-    bool complete = true;  // whether the sample holds every window that stands out
+    double changed_base_rate() const {  // empirical per-base substitution error rate 1.5 * third / total across inherited het sites
+        double third = 0, tot = 0;
+        for (size_t q = 0; q < kQualities; ++q) {
+            third += static_cast<double>(at_sites_[q][1]);
+            tot += static_cast<double>(at_sites_[q][0] + at_sites_[q][1]);
+        }
+        return std::clamp((1.5 * third + 1.) / (tot + 1000.), 1e-4, .05);
+    }
+    std::vector<SvJunctionObs> sv_obs;
+    std::vector<uint64_t> sv_tumour_molecules;  // by contig, in the order of the intervals'
+    bool complete = true;  // whether kept_pending holds every window that stands out
+    std::vector<Pending> kept_pending;
     double spliced() const {  // long deletions that end like introns, beyond those that do by chance
         double n = 0;
         for (int ways = 1; ways <= kWays; ++ways) n += static_cast<double>(gone_[1][static_cast<size_t>(ways)]) - static_cast<double>(gone_[0][static_cast<size_t>(ways)]) * ends_by_chance(ways) / (1 - ends_by_chance(ways));
@@ -2357,6 +2602,9 @@ class Reader {
                 for (size_t x = 0; x < 2; ++x) at_sites_[q][x] += t.at_sites[q][x];
             for (size_t e = 0; e < 2; ++e)
                 for (size_t n = 0; n <= kWays; ++n) gone_[e][n] += t.gone[e][n];
+            if (sv_tumour_molecules.empty()) sv_tumour_molecules.resize(asked_.size());
+            sv_tumour_molecules[static_cast<size_t>(s.chrom)] += t.sv_tumour_molecules;
+            sv_obs.insert(sv_obs.end(), t.sv_obs.begin(), t.sv_obs.end());
             // Every entry still satisfies the selection predicate unless
             // its threshold or the one-pass requirement has changed.
             if (sampler.consume_changes() || discard) tidy();
@@ -2371,17 +2619,35 @@ class Reader {
                    std::make_tuple(wb.chrom, wb.from, wb.to, wb.stands_out, b.seq());
         });
         std::vector<Window> out;
-        out.reserve(pending.size());
-        for (Pending& x : pending) out.push_back(std::move(x).open());
+        kept_pending.clear();
+        if (complete) {
+            size_t n_so = 0;
+            for (const Pending& x : pending) n_so += x.key().stands_out;
+            kept_pending.reserve(n_so);
+        }
+        for (Pending& x : pending) {
+            const bool is_taken = taken(x.key());
+            const bool keep_so = complete && x.key().stands_out;
+            if (is_taken && keep_so) {
+                Window w = x.open_copy();
+                w.weight = std::ldexp(1.0, sampler.need(w.sort));
+                out.push_back(std::move(w));
+                kept_pending.push_back(std::move(x));
+            } else if (is_taken) {
+                Window w = std::move(x).open();
+                w.weight = std::ldexp(1.0, sampler.need(w.sort));
+                out.push_back(std::move(w));
+            } else if (keep_so) {
+                kept_pending.push_back(std::move(x));
+            }
+        }
         std::vector<Pending>().swap(pending);
         trim_heap_pages();
-        for (Window& w : out)
-            if (taken(w)) w.weight = std::ldexp(1.0, sampler.need(w.sort));
         std::sort(bins.begin(), bins.end(), [](const Bin& a, const Bin& b) { return std::tie(a.chrom, a.at, a.block) < std::tie(b.chrom, b.at, b.block); });
         return out;
     }
 
-    // every window that stands out, tile by tile
+    // every window that stands out, tile by tile (preserved for C++ unit test compatibility)
     template <class F>
     void read_again(F&& use) {
         each_tile([&](Worker& w, const Span& s) {
@@ -2391,8 +2657,51 @@ class Reader {
         });
     }
 
+    // every window that stands out, streamed in bounded compressed Pending batches across all workers
+    template <class F>
+    void read_again_pending(F&& use) {
+        constexpr size_t kChunkTiles = 12;
+        for (size_t base_t = 0; base_t < tile_.size(); base_t += kChunkTiles) {
+            const size_t end_t = std::min(tile_.size(), base_t + kChunkTiles);
+            std::vector<Pending> chunk_pending;
+            std::mutex chunk_mu;
+            std::string failure;
+            const int lanes = std::min(static_cast<int>(end_t - base_t), threads_ <= 2 ? 1 : std::clamp((threads_ + 2) / 3, 2, 6));
+            std::atomic<size_t> next{base_t};
+            NOISE_OMP(omp parallel for schedule(static, 1) num_threads(threads_))
+            for (int lane = 0; lane < lanes; ++lane) {
+                try {
+                    auto w = std::make_unique<Worker>(tumour_, normal_, fasta_, opened_);
+                    for (;;) {
+                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= end_t) break;
+                        Told t;
+                        Tile(tile_[i], asked_[static_cast<size_t>(tile_[i].chrom)], known_, doubtful_, *w, memory_).tell(nullptr, t);
+                        std::vector<Pending> loc;
+                        for (uint32_t idx = 0; idx < t.window.size(); ++idx)
+                            if (t.window[idx].stands_out) loc.emplace_back(std::move(t.window[idx]), idx);
+                        const std::scoped_lock lk(chunk_mu);
+                        for (Pending& px : loc) chunk_pending.push_back(std::move(px));
+                    }
+                } catch (const std::exception& e) {
+                    const std::scoped_lock lk(chunk_mu);
+                    if (failure.empty()) failure = e.what();
+                }
+            }
+            if (!failure.empty()) throw std::runtime_error(failure);
+            std::sort(chunk_pending.begin(), chunk_pending.end(), [](const Pending& a, const Pending& b) {
+                const Window &wa = a.key(), &wb = b.key();
+                return std::make_tuple(wa.chrom, wa.from, wa.to, wa.stands_out, a.seq()) <
+                       std::make_tuple(wb.chrom, wb.from, wb.to, wb.stands_out, b.seq());
+            });
+            use(chunk_pending);
+        }
+        memory_.clear();
+        trim_heap_pages();
+    }
+
   private:
-    static constexpr size_t kKept = 60000;
+    static constexpr size_t kKept = 100000;
     std::string tumour_, normal_, fasta_;
     std::vector<std::vector<Interval>> asked_;
     const Known &known_, &doubtful_;
@@ -2408,7 +2717,7 @@ class Reader {
         std::string failure;
         // Two independent input streams per tile. More tiles keep the same
         // processor busy at the cost of a second resident alignment span.
-        const int lanes = (threads_ + 1) / 2;
+        const int lanes = threads_ <= 2 ? 1 : std::clamp((threads_ + 2) / 3, 2, 6);
         std::atomic<size_t> next{0};
         NOISE_OMP(omp parallel for schedule(static, 1) num_threads(threads_))
         for (int lane = 0; lane < lanes; ++lane) {

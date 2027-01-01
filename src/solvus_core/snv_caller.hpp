@@ -16,7 +16,7 @@ struct SnvCall {
     int t_dp = 0, t_ref = 0, t_alt = 0, n_dp = 0, n_alt = 0, f1r2 = 0, f2r1 = 0, fwd = 0, rev = 0, segment = 0;
     bool emit_filtered = false, single_lib = false;
     float stack_rate = 0.f, het_rate = 1e-3f;
-    std::array<float, 22> chance{};  // of every explanation, and of every kind of artifact, see noise::Posterior
+    std::array<float, 23> chance{};  // of every explanation, and of every kind of artifact, see noise::Posterior
 };
 
 // How much likelier what is known of the molecules' inherited copies makes each way in which a change can be on them

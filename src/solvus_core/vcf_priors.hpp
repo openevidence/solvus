@@ -104,6 +104,31 @@ inline bool vcf_parse_af_key(std::string_view info, std::string_view key, std::v
     return false;
 }
 
+// Frequency of each alternate allele as AC / AN, for lists that give counts instead
+inline void vcf_af_from_counts(std::string_view info, std::vector<float>& vals) {
+    const auto value = [&](std::string_view key) -> std::string {
+        for (size_t pos = 0, end; pos < info.size(); pos = end + 1) {
+            end = std::min(info.find(';', pos), info.size());
+            const std::string_view tok = info.substr(pos, end - pos);
+            if (tok.size() > key.size() && tok.starts_with(key)) return std::string(tok.substr(key.size()));
+        }
+        return {};
+    };
+    const double an = std::strtod(value("AN=").c_str(), nullptr);
+    if (!(an > 0)) return;
+    const std::string ac = value("AC=");
+    size_t at = 0;
+    for (const char* p = ac.c_str(); *p; ++p, ++at) {
+        char* end = nullptr;
+        const double count = std::strtod(p, &end);
+        if (at >= vals.size()) vals.resize(at + 1, -1.f);
+        if (end != p && count >= 0 && count <= an && vals[at] < 0.f) vals[at] = static_cast<float>(count / an);
+        while (*end && *end != ',') ++end;
+        if (!*end) break;
+        p = end;
+    }
+}
+
 inline void vcf_parse_line_into(
     std::string_view line,
     bool parse_af,
@@ -144,6 +169,7 @@ inline void vcf_parse_line_into(
         vcf_parse_af_key(info, "AF_popmax", afs);
         vcf_parse_af_key(info, "POPMAX", afs);
         vcf_parse_af_key(info, "gnomAD_AF", afs);
+        vcf_af_from_counts(info, afs);
     }
     size_t ap = 0, ai = 0;
     while (ap <= alt_all.size()) {
@@ -245,8 +271,13 @@ inline void query_vcf_entries_for_keys(
                     }
                     std::unique_ptr<hts_itr_t, ItrCloser> itr(tbx_itr_queryi(tbx.get(), tid, q0, q1));
                     if (itr) {
-                        while (tbx_itr_next(fp.get(), tbx.get(), itr.get(), &ks) >= 0) {
+                        int got;
+                        while ((got = tbx_itr_next(fp.get(), tbx.get(), itr.get(), &ks)) >= 0) {
                             detail::vcf_parse_line_into(std::string_view(ks.s, ks.l), parse_af, default_no_af, &keys, afs, out);
+                        }
+                        if (got < -1) {
+                            std::free(ks.s);
+                            throw std::runtime_error("truncated or corrupt VCF " + path);
                         }
                     }
                     a = b;
@@ -268,11 +299,15 @@ inline void query_vcf_entries_for_keys(
         if (it == spans.end()) spans.emplace(k.chrom, std::make_pair(lo, hi));
         else { it->second.first = std::min(it->second.first, lo); it->second.second = std::max(it->second.second, hi); }
     }
-    while (hts_getline(fp.get(), '\n', &ks) >= 0) {
+    int got;
+    while ((got = hts_getline(fp.get(), '\n', &ks)) >= 0) {
         const std::string_view line(ks.s, ks.l);
         if (line.empty() || line[0] == '#') continue;
         const size_t t0 = line.find('\t');
-        if (t0 == std::string_view::npos) continue;
+        if (t0 == std::string_view::npos) {
+            std::free(ks.s);
+            throw std::runtime_error("malformed or corrupt VCF " + path);
+        }
         const std::string ch(line.substr(0, t0));
         auto sp = spans.find(ch);
         if (sp == spans.end()) continue;
@@ -285,37 +320,7 @@ inline void query_vcf_entries_for_keys(
         detail::vcf_parse_line_into(line, parse_af, default_no_af, &keys, afs, out);
     }
     std::free(ks.s);
-    detail::vcf_dedup_max_af(out);
-}
-
-// Legacy helper kept only for small span queries if ever called directly
-inline void load_vcf_entries(const std::string& path,
-                             const std::unordered_map<std::string, std::pair<int64_t, int64_t>>& spans,
-                             bool parse_af, std::vector<VcfPriorEntry>& out) {
-    out.clear();
-    if (path.empty()) return;
-    struct HtsCloser { void operator()(htsFile* f) const { if (f) hts_close(f); } };
-    std::unique_ptr<htsFile, HtsCloser> fp(hts_open(path.c_str(), "r"));
-    if (!fp) throw std::runtime_error("cannot open VCF " + path);
-    kstring_t ks = {0, 0, nullptr};
-    std::vector<float> afs;
-    while (hts_getline(fp.get(), '\n', &ks) >= 0) {
-        const std::string_view line(ks.s, ks.l);
-        if (line.empty() || line[0] == '#') continue;
-        const size_t t0 = line.find('\t');
-        if (t0 == std::string_view::npos) continue;
-        const std::string ch(line.substr(0, t0));
-        auto sp = spans.find(ch);
-        if (sp == spans.end()) continue;
-        const size_t t1 = line.find('\t', t0 + 1);
-        if (t1 == std::string_view::npos) continue;
-        char* ep = nullptr;
-        const std::string ps(line.substr(t0 + 1, t1 - (t0 + 1)));
-        const int64_t p0 = std::strtoll(ps.c_str(), &ep, 10) - 1;
-        if (!ep || ep == ps.c_str() || p0 < sp->second.first || p0 >= sp->second.second) continue;
-        detail::vcf_parse_line_into(line, parse_af, 0.05f, nullptr, afs, out);
-    }
-    std::free(ks.s);
+    if (got < -1) throw std::runtime_error("truncated or corrupt VCF " + path);
     detail::vcf_dedup_max_af(out);
 }
 

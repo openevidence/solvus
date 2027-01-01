@@ -324,10 +324,10 @@ struct ReadSet {  // the reads of one library over one window
     size_t spanned = 0;                 // reference positions, summed over reads
     void clear() {
         reads.clear();
-        blocks.clear();
-        gaps.clear();
-        diffs.clear();
-        marks.clear();
+        if (blocks.capacity() > 65536) std::vector<Block>().swap(blocks); else blocks.clear();
+        if (gaps.capacity() > 65536) std::vector<Gap>().swap(gaps); else gaps.clear();
+        if (diffs.capacity() > 65536) std::vector<Diff>().swap(diffs); else diffs.clear();
+        if (marks.capacity() > 65536) std::vector<Mark>().swap(marks); else marks.clear();
         pages.clear();
         spanned = 0;
     }
@@ -1028,7 +1028,7 @@ inline bool read_base(const ReadSet& s, const Read* r, int64_t p, Base& o) {
 // two mates that agree are one observation: the better reading of each covariate, on the strand of the better one
 inline uint32_t merge_codes(uint32_t better, uint32_t other) {
     uint32_t c = (better & (mask(kOrient) | mask(kStrand))) | field(kOverlap, 1);
-    for (int ax = 0; ax < kOverlap; ++ax) c |= std::max(better & mask(ax), other & mask(ax));
+    for (int ax = 0; ax < kOverlap; ++ax) c |= (ax == kClip ? std::min(better & mask(ax), other & mask(ax)) : std::max(better & mask(ax), other & mask(ax)));
     return c;
 }
 // which of two mates to believe at a position both cover: 0 the first, 1 the second, -1 neither
@@ -1256,11 +1256,21 @@ struct Outline {
                         const int64_t from = r->start + s.blocks[k].ref, to = from + s.blocks[k].length;
                         if (to > lost.front().first && from < hi) covered.emplace_back(from, to);
                     }
+        // Many reads of one molecule cover the same stretch: joined, each is passed once
         std::sort(covered.begin(), covered.end());
+        size_t joined = 0;
+        for (const auto& c : covered) {
+            if (joined && c.first <= covered[joined - 1].second) covered[joined - 1].second = std::max(covered[joined - 1].second, c.second);
+            else covered[joined++] = c;
+        }
+        covered.resize(joined);
         int64_t done = lo;
+        size_t from_ = 0;
         for (const auto& x : lost) {
             int64_t at_ = std::max(done, x.first);
-            for (const auto& c : covered) {
+            while (from_ < covered.size() && covered[from_].second <= at_) ++from_;
+            for (size_t k = from_; k < covered.size(); ++k) {
+                const auto& c = covered[k];
                 if (c.second <= at_) continue;
                 if (c.first >= x.second) break;
                 if (c.first > at_) gone(at_, c.first);
@@ -1519,19 +1529,39 @@ inline void count_pairs(const ReadSet& s, const std::vector<Fragment>& f, const 
         g.to = seen.size();
     }
     std::sort(family.begin(), family.end(), by_ends<Family>);
-    for (size_t x = 0; x < family.size(); ++x)
-        for (size_t y = x + 1; y < family.size() && family[x].left && family[y].left - family[x].left <= 2; ++y) {
-            if (shift(family[x], family[y]) != 1) continue;
-            for (size_t a = family[x].from, b = family[y].from; a < family[x].to && b < family[y].to;) {
-                const Seen &p = seen[a], &q = seen[b];
-                if (p.site == q.site)
-                    pairs.push_back({kShiftedEnds, p.site, density_bin(family[x].density),
-                                     p.reference * q.alternative + p.alternative * q.reference,
-                                     (p.reference + p.alternative) * (q.reference + q.alternative)});
-                a += p.site <= q.site;
-                b += q.site <= p.site;
+    {
+        std::vector<std::pair<size_t, size_t>> lruns;
+        for (size_t i = 0, j; i < family.size(); i = j) {
+            for (j = i + 1; j < family.size() && family[j].left == family[i].left; ++j) {}
+            if (family[i].left) lruns.emplace_back(i, j);
+        }
+        for (size_t r0 = 0; r0 < lruns.size(); ++r0) {
+            const auto [s0_r, e0_r] = lruns[r0];
+            for (size_t x = s0_r; x < e0_r; ++x) {
+                const uint64_t r_lo = family[x].right > 2 ? family[x].right - 2 : 0, r_hi = family[x].right + 2;
+                const auto visit_y = [&](size_t y) {
+                    if (shift(family[x], family[y]) != 1) return;
+                    for (size_t a = family[x].from, b = family[y].from; a < family[x].to && b < family[y].to;) {
+                        const Seen &p = seen[a], &q = seen[b];
+                        if (p.site == q.site)
+                            pairs.push_back({kShiftedEnds, p.site, density_bin(family[x].density),
+                                             p.reference * q.alternative + p.alternative * q.reference,
+                                             (p.reference + p.alternative) * (q.reference + q.alternative)});
+                        a += p.site <= q.site;
+                        b += q.site <= p.site;
+                    }
+                };
+                for (size_t y = x + 1; y < e0_r && family[y].right <= r_hi; ++y) visit_y(y);
+                for (size_t r1 = r0 + 1; r1 < lruns.size() && family[lruns[r1].first].left - family[x].left <= 2; ++r1) {
+                    if ((family[lruns[r1].first].left ^ family[x].left) & 1) continue;
+                    const auto b_beg = family.begin() + static_cast<ptrdiff_t>(lruns[r1].first);
+                    const auto b_end = family.begin() + static_cast<ptrdiff_t>(lruns[r1].second);
+                    auto it = std::lower_bound(b_beg, b_end, r_lo, [](const Family& g, uint64_t rv) { return g.right < rv; });
+                    for (; it != b_end && it->right <= r_hi; ++it) visit_y(static_cast<size_t>(it - family.begin()));
+                }
             }
         }
+    }
     for (const auto& p : pairs) {
         const double m = depth[p.site][0] + depth[p.site][1];
         if (m < 2) continue;
@@ -1551,21 +1581,42 @@ inline void count_shifted(const std::vector<Fragment>* f, PairCounts (*out)[kEnd
     std::sort(family.begin(), family.end(), [](const Family& a, const Family& b) {
         return by_ends(a, b) || (!by_ends(b, a) && a.library < b.library);
     });
-    for (size_t x = 0; x < family.size(); ++x)
-        for (size_t y = x + 1; y < family.size() && family[x].left && family[y].left - family[x].left <= 2 * kFurther; ++y) {
-            const Family &a = family[x], &b = family[y];
-            const int d = shift(a, b);
-            if (d < 1) continue;
-            const double n = a.size() * b.size();
-            if (a.library != b.library) {
-                if (d == 1)
-                    for (const Family* g : {&a, &b})
-                        out[g->library][kShiftedEnds].coincident += n * g->density / (2 * (g == &a ? b : a).density);
-            } else if (d == 1)
-                out[a.library][kShiftedEnds].all[static_cast<size_t>(density_bin(a.density))] += n;
-            else
-                for (int e = 0; e < kEnds; ++e) out[a.library][e].further += n;
+    {
+        std::vector<std::pair<size_t, size_t>> lruns;
+        for (size_t i = 0, j; i < family.size(); i = j) {
+            for (j = i + 1; j < family.size() && family[j].left == family[i].left; ++j) {}
+            if (family[i].left) lruns.emplace_back(i, j);
         }
+        for (size_t r0 = 0; r0 < lruns.size(); ++r0) {
+            const auto [s0_r, e0_r] = lruns[r0];
+            for (size_t x = s0_r; x < e0_r; ++x) {
+                const Family& a = family[x];
+                const uint64_t r_lo = a.right > 2 * kFurther ? a.right - 2 * kFurther : 0, r_hi = a.right + 2 * kFurther;
+                const auto visit_y = [&](size_t y) {
+                    const Family& b = family[y];
+                    const int d = shift(a, b);
+                    if (d < 1) return;
+                    const double n = a.size() * b.size();
+                    if (a.library != b.library) {
+                        if (d == 1)
+                            for (const Family* g : {&a, &b})
+                                out[g->library][kShiftedEnds].coincident += n * g->density / (2 * (g == &a ? b : a).density);
+                    } else if (d == 1)
+                        out[a.library][kShiftedEnds].all[static_cast<size_t>(density_bin(a.density))] += n;
+                    else
+                        for (int e = 0; e < kEnds; ++e) out[a.library][e].further += n;
+                };
+                for (size_t y = x + 1; y < e0_r && family[y].right <= r_hi; ++y) visit_y(y);
+                for (size_t r1 = r0 + 1; r1 < lruns.size() && family[lruns[r1].first].left - a.left <= 2 * kFurther; ++r1) {
+                    if ((family[lruns[r1].first].left ^ a.left) & 1) continue;
+                    const auto b_beg = family.begin() + static_cast<ptrdiff_t>(lruns[r1].first);
+                    const auto b_end = family.begin() + static_cast<ptrdiff_t>(lruns[r1].second);
+                    auto it = std::lower_bound(b_beg, b_end, r_lo, [](const Family& g, uint64_t rv) { return g.right < rv; });
+                    for (; it != b_end && it->right <= r_hi; ++it) visit_y(static_cast<size_t>(it - family.begin()));
+                }
+            }
+        }
+    }
 }
 // Same-coordinate pairs of each library, and how many of them coincidence explains. Molecules of different libraries
 // meet by coincidence only, so the other library counts coincidences, unless the two files are shares of one library:
@@ -1771,14 +1822,44 @@ inline int copy_mark(
 }
 // smallest count that independent mistakes, lambda expected, reach less than once in so many trials
 inline uint32_t chance_limit(double lambda, double trials, uint32_t depth) {
-    double q = std::exp(-lambda), cdf = q;
-    uint32_t j = 0;
-    while ((1 - cdf) * trials >= 1 && j < depth + 2) {
-        ++j;
-        q *= lambda / j;
-        cdf += q;
+    if (lambda <= 700.0) {
+        double q = std::exp(-lambda), cdf = q;
+        uint32_t j = 0;
+        while ((1 - cdf) * trials >= 1 && j < depth + 2) {
+            ++j;
+            q *= lambda / j;
+            cdf += q;
+        }
+        return std::max<uint32_t>(2, j + 1);
     }
-    return std::max<uint32_t>(2, j + 1);
+    if (trials <= 1.0) return 2;
+    const double target = 1.0 / trials, log_lam = std::log(lambda);
+    const auto sf_ge = [&](uint32_t k) -> double {
+        if (static_cast<double>(k) <= lambda) return 0.5;
+        const double lp = static_cast<double>(k) * log_lam - lambda - std::lgamma(static_cast<double>(k) + 1.0);
+        double term = std::exp(lp);
+        if (term == 0.0) return 0.0;
+        double s = term;
+        uint32_t r = k;
+        while (s < target) {
+            ++r;
+            term *= lambda / static_cast<double>(r);
+            s += term;
+            if (term <= s * 1e-15) break;
+        }
+        return s;
+    };
+    const uint64_t hi_est = static_cast<uint64_t>(lambda + 40.0 * std::sqrt(lambda) + 200.0);
+    uint32_t lo = std::max<uint32_t>(2, static_cast<uint32_t>(lambda) + 1);
+    uint32_t hi = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(depth) + 3, hi_est));
+    if (hi <= lo) return lo;
+    if (sf_ge(hi) >= target) return depth + 3;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (sf_ge(mid) < target) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -1933,6 +2014,7 @@ class Window {
           every(molecules_per_sample),
           needed(libraries.need),
           believed(libraries.believed),
+          believed_rate(libraries.believed_rate),
           error(libraries.error),
           stride(sampling),
           has_normal(libraries.has_normal),
@@ -1967,7 +2049,9 @@ class Window {
                             // library: short ones, for many of them tell the rates better than a few long ones
     const std::array<std::array<uint8_t, kDepthBins>, 2>& needed;  // see Evidence
     const std::array<int, 2>& believed;
+    const std::array<double, 2>& believed_rate;
     const std::array<double, 2>& error;
+    mutable std::unordered_map<uint32_t, uint32_t> high_need_cache_[2];
     const int64_t stride;
     const bool has_normal;
     Totals& tot;
@@ -1976,8 +2060,7 @@ class Window {
     const size_t wide, length;
     Molecules mol[2];
     Counts counts[2];
-    // Credible mismatch support is compared only with byte-valued needs.
-    using Credible = std::array<uint8_t, 4>;
+    using Credible = std::array<uint32_t, 4>;
     std::vector<Credible> good[2];
     Counter::Shown shown[2];
     std::vector<int32_t> gap_cover;  // reads with a gap within 10 bases
@@ -2230,14 +2313,34 @@ class Window {
                              share = (k - 1.5) / std::max(1.0, total(counts[w][carrier[i].what / 4]) -
                                                                    1.0);  // of the others, half a molecule added
                 if (k < 2 || share * thinnest * law[w][kShiftedEnds] >= 1) continue;
-                for (size_t x = i; x < j; ++x)
-                    for (size_t y = x + 1; y < j && carrier[x].f->left && carrier[y].f->left - carrier[x].f->left <= 2; ++y) {
-                        const Fragment &a = *carrier[x].f, &b = *carrier[y].f;
-                        if (shift(a, b) != 1 || share * a.density * law[w][kShiftedEnds] >= 1) continue;
-                        const int32_t p = root(carrier[x].molecule), q = root(carrier[y].molecule);
-                        group[static_cast<size_t>(std::max(p, q))] = std::min(p, q);
-                        any |= p != q;
+                std::vector<std::pair<size_t, size_t>> lruns;
+                for (size_t u = i, v; u < j; u = v) {
+                    for (v = u + 1; v < j && carrier[v].f->left == carrier[u].f->left; ++v) {}
+                    if (carrier[u].f->left) lruns.emplace_back(u, v);
+                }
+                for (size_t r0 = 0; r0 < lruns.size(); ++r0) {
+                    const auto [s0_r, e0_r] = lruns[r0];
+                    for (size_t x = s0_r; x < e0_r; ++x) {
+                        const Fragment& a = *carrier[x].f;
+                        if (share * a.density * law[w][kShiftedEnds] >= 1) continue;
+                        const uint64_t r_lo = a.right > 2 ? a.right - 2 : 0, r_hi = a.right + 2;
+                        const auto visit_y = [&](size_t y) {
+                            const Fragment& b = *carrier[y].f;
+                            if (shift(a, b) != 1) return;
+                            const int32_t p = root(carrier[x].molecule), q = root(carrier[y].molecule);
+                            group[static_cast<size_t>(std::max(p, q))] = std::min(p, q);
+                            any |= p != q;
+                        };
+                        for (size_t y = x + 1; y < e0_r && carrier[y].f->right <= r_hi; ++y) visit_y(y);
+                        for (size_t r1 = r0 + 1; r1 < lruns.size() && carrier[lruns[r1].first].f->left - a.left <= 2; ++r1) {
+                            if ((carrier[lruns[r1].first].f->left ^ a.left) & 1) continue;
+                            const auto b_beg = carrier.begin() + static_cast<ptrdiff_t>(lruns[r1].first);
+                            const auto b_end = carrier.begin() + static_cast<ptrdiff_t>(lruns[r1].second);
+                            auto it = std::lower_bound(b_beg, b_end, r_lo, [](const Carrier& c0, uint64_t rv) { return c0.f->right < rv; });
+                            for (; it != b_end && it->f->right <= r_hi; ++it) visit_y(static_cast<size_t>(it - carrier.begin()));
+                        }
                     }
+                }
             }
             if (!any) continue;
             std::vector<std::pair<int32_t, int32_t>> order(m.size());
@@ -2334,50 +2437,420 @@ class Window {
         // than the reads (quadratic in the depth of one repetitive locus).
         // Traverse one row at a time. Each list is ordered by mismatch; each
         // column is ordered by molecule, with one entry per distinct carrier.
-        std::vector<size_t> first(span.size() + 1, 0), member(carrier.size());
-        for (const auto& c : carrier) ++first[c.molecule + 1];
-        std::partial_sum(first.begin(), first.end(), first.begin());
+        // 1. Strip singleton mismatches (carried by < 2 molecules across both libraries):
+        //    a mismatch carried by only 1 molecule can never be shared by any pair (a, b),
+        //    while span[mol].own already recorded its count above (0-ULP exact).
         {
-            auto cursor = first;
-            for (size_t i = 0; i < carrier.size(); ++i) member[cursor[carrier[i].molecule]++] = i;
-        }
-        const uint32_t second = static_cast<uint32_t>(mol[0].size());
-        std::vector<uint32_t> count(span.size(), 0), adjacent;
-        std::vector<uint8_t> linked(carrier.size(), 0);
-        bool any = false;
-        for (size_t a = 0; a < span.size(); ++a) {
-            if (first[a + 1] - first[a] < 2) continue;
-            adjacent.clear();
-            for (size_t i = first[a]; i < first[a + 1]; ++i) {
-                const size_t k = member[i];
-                for (size_t j = k + 1; j < carrier.size() && carrier[j].what == carrier[k].what; ++j) {
-                    const uint32_t b = carrier[j].molecule;
-                    if (!count[b]++) adjacent.push_back(b);
+            size_t write_k = 0;
+            for (size_t i = 0, j; i < carrier.size(); i = j) {
+                for (j = i + 1; j < carrier.size() && carrier[j].what == carrier[i].what; ++j) {}
+                if (j - i >= 2) {
+                    for (size_t k = i; k < j; ++k) carrier[write_k++] = carrier[k];
                 }
             }
-            for (uint32_t b : adjacent) {
-                const double m = static_cast<double>(count[b]);
-                count[b] = 0;
-                if (m < 2) continue;
-                const auto other = [&](size_t x) {
-                    return std::max(rate[x >= second], (span[x].own - m) / static_cast<double>(std::max<int64_t>(
-                                                                               1, span[x].end - span[x].start)));
-                };
-                const double lambda =
-                    static_cast<double>(std::min(span[a].end, span[b].end) - std::max(span[a].start, span[b].start)) *
-                    other(a) * other(b) / 3;
+            carrier.resize(write_k);
+        }
+        if (span.size() <= 2048) {
+            const uint32_t second = static_cast<uint32_t>(mol[0].size());
+            std::vector<size_t> first(span.size() + 1, 0), member(carrier.size());
+            for (const auto& c : carrier) ++first[c.molecule + 1];
+            std::partial_sum(first.begin(), first.end(), first.begin());
+            {
+                auto cursor = first;
+                for (size_t i = 0; i < carrier.size(); ++i) member[cursor[carrier[i].molecule]++] = i;
+            }
+            std::vector<uint8_t> linked(carrier.size(), 0);
+            std::vector<uint32_t> count(span.size(), 0), adjacent;
+            bool any = false;
+            for (size_t a = 0; a < span.size(); ++a) {
+                if (first[a + 1] - first[a] < 2) continue;
+                adjacent.clear();
+                for (size_t i = first[a]; i < first[a + 1]; ++i) {
+                    const size_t k = member[i];
+                    for (size_t j = k + 1; j < carrier.size() && carrier[j].what == carrier[k].what; ++j) {
+                        const uint32_t b = carrier[j].molecule;
+                        if (!count[b]++) adjacent.push_back(b);
+                    }
+                }
+                for (uint32_t b : adjacent) {
+                    const double m = static_cast<double>(count[b]);
+                    count[b] = 0;
+                    if (m < 2) continue;
+                    const auto other = [&](size_t x) {
+                        return std::max(rate[x >= second],
+                                        (span[x].own - m) / static_cast<double>(std::max<int64_t>(1, span[x].end - span[x].start)));
+                    };
+                    const double lambda =
+                        static_cast<double>(std::min(span[a].end, span[b].end) - std::max(span[a].start, span[b].start)) *
+                        other(a) * other(b) / 3.0;
+                    bool pass = false;
+                    if (lambda <= 700.0) {
+                        double term = std::exp(-lambda), below = term;
+                        for (int k = 1; k < static_cast<int>(m); ++k) below += term *= lambda / k;
+                        pass = (1.0 - below) * met < 1.0;
+                    } else if (m > lambda) {
+                        const double target = 1.0 / std::max(1.0, met);
+                        const double lp = m * std::log(lambda) - lambda - std::lgamma(m + 1.0);
+                        double term = std::exp(lp);
+                        if (term == 0.0) {
+                            pass = true;
+                        } else {
+                            double s_up = term;
+                            int r_k = static_cast<int>(m);
+                            while (s_up < target) {
+                                ++r_k;
+                                term *= lambda / static_cast<double>(r_k);
+                                s_up += term;
+                                if (term <= s_up * 1e-15) break;
+                            }
+                            pass = s_up * met < 1.0;
+                        }
+                    }
+                    if (pass) {
+                        any = true;
+                        size_t i = first[a], j = first[b];
+                        while (i < first[a + 1] && j < first[b + 1]) {
+                            const size_t x = member[i], y = member[j];
+                            if (carrier[x].what == carrier[y].what) linked[x] = linked[y] = 1;
+                            i += carrier[x].what <= carrier[y].what;
+                            j += carrier[y].what <= carrier[x].what;
+                        }
+                    }
+                }
+            }
+            if (!any) return;
+            for (int w = 0; w < 2; ++w)
+                for (size_t i = 0; i < sets[w].reads.size(); ++i)
+                    if (owner[w][i] >= 0) {
+                        const size_t mol_idx = (w ? second : 0) + static_cast<size_t>(owner[w][i]);
+                        const auto begin = member.begin() + static_cast<int64_t>(first[mol_idx]);
+                        const auto end = member.begin() + static_cast<int64_t>(first[mol_idx + 1]);
+                        for (uint32_t k = sets[w].reads[i].mark[0]; k < sets[w].reads[i].mark[1]; ++k) {
+                            Mark& mk = sets[w].marks[k];
+                            if (!mk.linked) {
+                                const auto it = std::lower_bound(begin, end, mk.what, [&](size_t x, uint32_t what) {
+                                    return carrier[x].what < what;
+                                });
+                                mk.linked = it != end && carrier[*it].what == mk.what && linked[*it];
+                            }
+                        }
+                    }
+            return;
+        }
+        std::vector<uint32_t> deg(span.size(), 0);
+        for (const auto& c : carrier) ++deg[c.molecule];
+        carrier.erase(std::remove_if(carrier.begin(), carrier.end(),
+                                     [&](const Carrier& c) { return deg[c.molecule] < 2; }),
+                      carrier.end());
+        std::vector<size_t> m_first(span.size() + 1, 0);
+        for (const auto& c : carrier) ++m_first[c.molecule + 1];
+        std::partial_sum(m_first.begin(), m_first.end(), m_first.begin());
+        std::vector<uint32_t> m_what(carrier.size());
+        {
+            auto cur = m_first;
+            for (const auto& c : carrier) m_what[cur[c.molecule]++] = c.what;
+        }
+        std::vector<Carrier>().swap(carrier);
+
+        const uint32_t second = static_cast<uint32_t>(mol[0].size());
+        std::vector<uint32_t> active_mols;
+        active_mols.reserve(span.size());
+        for (uint32_t m_i = 0; m_i < static_cast<uint32_t>(span.size()); ++m_i)
+            if (m_first[m_i + 1] - m_first[m_i] >= 2) active_mols.push_back(m_i);
+
+        const auto what_eq = [&](uint32_t a, uint32_t b) {
+            const size_t la = m_first[a + 1] - m_first[a], lb = m_first[b + 1] - m_first[b];
+            return la == lb && std::equal(
+                m_what.begin() + static_cast<ptrdiff_t>(m_first[a]),
+                m_what.begin() + static_cast<ptrdiff_t>(m_first[a + 1]),
+                m_what.begin() + static_cast<ptrdiff_t>(m_first[b]));
+        };
+        const auto mol_less = [&](uint32_t a, uint32_t b) {
+            const size_t la = m_first[a + 1] - m_first[a], lb = m_first[b + 1] - m_first[b];
+            if (la != lb) return la < lb;
+            const auto [ia, ib] = std::mismatch(
+                m_what.begin() + static_cast<ptrdiff_t>(m_first[a]),
+                m_what.begin() + static_cast<ptrdiff_t>(m_first[a + 1]),
+                m_what.begin() + static_cast<ptrdiff_t>(m_first[b]));
+            if (ia != m_what.begin() + static_cast<ptrdiff_t>(m_first[a + 1])) return *ia < *ib;
+            const bool sa = (a >= second), sb = (b >= second);
+            if (sa != sb) return sa < sb;
+            if (span[a].start != span[b].start) return span[a].start < span[b].start;
+            if (span[a].end != span[b].end) return span[a].end < span[b].end;
+            return span[a].own < span[b].own;
+        };
+        const auto mol_eq = [&](uint32_t a, uint32_t b) {
+            return (a >= second) == (b >= second) &&
+                   span[a].start == span[b].start && span[a].end == span[b].end && span[a].own == span[b].own &&
+                   what_eq(a, b);
+        };
+        std::sort(active_mols.begin(), active_mols.end(), mol_less);
+
+        // 2. Two-level exact branch-and-bound over identical-what_list groups G:
+        //    even at 150,000x centromeric satellite depth (where 200,000 paired-end (start, end)
+        //    spans share only ~200 distinct paralog what_list patterns), monotonic [lambda_lb, lambda_ub]
+        //    interval bounds bulk-prune impossible group pairs (when met ~ 1e14) and bulk-link clear
+        //    paralog group pairs in O(1) per group pair, falling back to exact EqClass pairs only
+        //    when [lambda_lb, lambda_ub] straddles the threshold (0-ULP exact).
+        struct EqClass {
+            int64_t start, end;
+            double own;
+            uint32_t mult;
+            bool is_sec;
+        };
+        struct WhatGroup {
+            size_t c_from, c_to, w_from, w_to;
+            int64_t min_start, max_start, min_end, max_end, min_len, max_len;
+            double min_own, max_own, min_rate, max_rate;
+            size_t tot_mols;
+        };
+        std::vector<EqClass> classes;
+        std::vector<WhatGroup> groups;
+        std::vector<uint32_t> grp_whats;
+        std::vector<int32_t> cls_of_mol(span.size(), -1);
+        std::vector<size_t> cls_mark_off;
+
+        for (size_t g0 = 0, g1; g0 < active_mols.size(); g0 = g1) {
+            const uint32_t g_rep = active_mols[g0];
+            for (g1 = g0 + 1; g1 < active_mols.size() && what_eq(g_rep, active_mols[g1]); ++g1) {}
+            const size_t w_from = grp_whats.size();
+            grp_whats.insert(grp_whats.end(),
+                             m_what.begin() + static_cast<ptrdiff_t>(m_first[g_rep]),
+                             m_what.begin() + static_cast<ptrdiff_t>(m_first[g_rep + 1]));
+            const size_t w_to = grp_whats.size();
+            const size_t c_from = classes.size();
+            WhatGroup wg{c_from, c_from, w_from, w_to, INT64_MAX, INT64_MIN, INT64_MAX, INT64_MIN, INT64_MAX, 1, 1e300, 0.0, 1e300, 0.0, g1 - g0};
+            for (size_t i = g0, j; i < g1; i = j) {
+                const uint32_t rep = active_mols[i];
+                for (j = i + 1; j < g1 && mol_eq(rep, active_mols[j]); ++j) {}
+                const uint32_t cid = static_cast<uint32_t>(classes.size());
+                for (size_t k = i; k < j; ++k) cls_of_mol[active_mols[k]] = static_cast<int32_t>(cid);
+                const bool is_sec = (rep >= second);
+                const int64_t st = span[rep].start, en = span[rep].end;
+                const int64_t ln = std::max<int64_t>(1, en - st);
+                const double ow = span[rep].own, rt = rate[is_sec];
+                classes.push_back({st, en, ow, static_cast<uint32_t>(j - i), is_sec});
+                wg.min_start = std::min(wg.min_start, st);
+                wg.max_start = std::max(wg.max_start, st);
+                wg.min_end   = std::min(wg.min_end, en);
+                wg.max_end   = std::max(wg.max_end, en);
+                wg.min_len   = std::min(wg.min_len, ln);
+                wg.max_len   = std::max(wg.max_len, ln);
+                wg.min_own   = std::min(wg.min_own, ow);
+                wg.max_own   = std::max(wg.max_own, ow);
+                wg.min_rate  = std::min(wg.min_rate, rt);
+                wg.max_rate  = std::max(wg.max_rate, rt);
+            }
+            wg.c_to = classes.size();
+            groups.push_back(wg);
+        }
+        std::vector<size_t>().swap(m_first);
+        std::vector<uint32_t>().swap(m_what);
+        std::vector<uint32_t>().swap(active_mols);
+
+        const size_t n_cls = classes.size(), n_grp = groups.size();
+        cls_mark_off.assign(n_cls + 1, 0);
+        std::vector<uint32_t> grp_of_cls(n_cls, 0);
+        for (size_t g = 0; g < n_grp; ++g) {
+            const size_t wl = groups[g].w_to - groups[g].w_from;
+            for (size_t c = groups[g].c_from; c < groups[g].c_to; ++c) {
+                cls_mark_off[c + 1] = cls_mark_off[c] + wl;
+                grp_of_cls[c] = static_cast<uint32_t>(g);
+            }
+        }
+        std::vector<uint8_t> cls_linked(cls_mark_off[n_cls], 0);
+        std::vector<uint8_t> grp_mark_all(grp_whats.size(), 0);
+        bool any = false;
+
+        const auto poisson_ok = [&](double lambda, int m_int) {
+            if (lambda <= 700.0) {
                 double term = std::exp(-lambda), below = term;
-                for (int k = 1; k < static_cast<int>(m); ++k) below += term *= lambda / k;
-                if ((1 - below) * met < 1) {
-                    // Link the shared mismatches of the accepted pair. The
-                    // marks are a union, not an input to the remaining tests.
+                for (int k = 1; k < m_int; ++k) below += term *= lambda / k;
+                return (1.0 - below) * met < 1.0;
+            }
+            if (static_cast<double>(m_int) <= lambda) return 0.5 * met < 1.0;
+            const double target = 1.0 / std::max(1.0, met);
+            const double lp = static_cast<double>(m_int) * std::log(lambda) - lambda - std::lgamma(static_cast<double>(m_int) + 1.0);
+            double term = std::exp(lp);
+            if (term == 0.0) return true;
+            double s = term;
+            int r = m_int;
+            while (s < target) {
+                ++r;
+                term *= lambda / static_cast<double>(r);
+                s += term;
+                if (term <= s * 1e-15) break;
+            }
+            return s * met < 1.0;
+        };
+        const auto eq_pair_ok = [&](const EqClass& a, const EqClass& b, double m, int m_int) {
+            const double oa = std::max(rate[a.is_sec], (a.own - m) / static_cast<double>(std::max<int64_t>(1, a.end - a.start)));
+            const double ob = std::max(rate[b.is_sec], (b.own - m) / static_cast<double>(std::max<int64_t>(1, b.end - b.start)));
+            const double lambda = static_cast<double>(std::min(a.end, b.end) - std::max(a.start, b.start)) * oa * ob / 3.0;
+            return poisson_ok(lambda, m_int);
+        };
+        const auto oth_lb_of = [](const WhatGroup& wg, double m) {
+            return std::max(wg.min_rate, wg.min_own > m ? (wg.min_own - m) / static_cast<double>(wg.max_len) : 0.0);
+        };
+        const auto oth_ub_of = [](const WhatGroup& wg, double m) {
+            return std::max(wg.max_rate, wg.max_own > m ? (wg.max_own - m) / static_cast<double>(wg.min_len) : 0.0);
+        };
+
+        // Step A: Intra-group tests (gA == gB, sharing all L_g marks of W_g)
+        for (size_t g = 0; g < n_grp; ++g) {
+            const WhatGroup& wg = groups[g];
+            if (wg.tot_mols < 2) continue;
+            const size_t wl = wg.w_to - wg.w_from;
+            const int m_int = static_cast<int>(wl);
+            const double m = static_cast<double>(wl);
+            const int64_t ov_lb = wg.min_end - wg.max_start;
+            const int64_t ov_ub = wg.max_end - wg.min_start;
+            if (ov_lb >= 0) {
+                const double ol = oth_lb_of(wg, m);
+                const double lam_lb = static_cast<double>(ov_lb) * ol * ol / 3.0 * (1.0 - 1e-12);
+                if (!poisson_ok(lam_lb, m_int)) continue;  // 0 pairs in G can pass!
+                const double ou = oth_ub_of(wg, m);
+                const double lam_ub = static_cast<double>(std::max<int64_t>(0, ov_ub)) * ou * ou / 3.0 * (1.0 + 1e-12);
+                if (poisson_ok(lam_ub, m_int)) {
                     any = true;
-                    size_t i = first[a], j = first[b];
-                    while (i < first[a + 1] && j < first[b + 1]) {
-                        const size_t x = member[i], y = member[j];
-                        if (carrier[x].what == carrier[y].what) linked[x] = linked[y] = 1;
-                        i += carrier[x].what <= carrier[y].what;
-                        j += carrier[y].what <= carrier[x].what;
+                    for (size_t c = wg.c_from; c < wg.c_to; ++c)
+                        std::fill(cls_linked.begin() + static_cast<ptrdiff_t>(cls_mark_off[c]),
+                                  cls_linked.begin() + static_cast<ptrdiff_t>(cls_mark_off[c + 1]), 1);
+                    std::fill(grp_mark_all.begin() + static_cast<ptrdiff_t>(wg.w_from),
+                              grp_mark_all.begin() + static_cast<ptrdiff_t>(wg.w_to), 1);
+                    continue;
+                }
+            }
+            // Straddling intra-group fallback: exact EqClass pairs in G
+            std::vector<uint8_t> c_done(wg.c_to - wg.c_from, 0);
+            for (size_t c1 = wg.c_from; c1 < wg.c_to; ++c1) {
+                if (classes[c1].mult >= 2 && !c_done[c1 - wg.c_from] && eq_pair_ok(classes[c1], classes[c1], m, m_int)) {
+                    any = true;
+                    c_done[c1 - wg.c_from] = 1;
+                }
+                for (size_t c2 = c1 + 1; c2 < wg.c_to; ++c2) {
+                    if (c_done[c1 - wg.c_from] && c_done[c2 - wg.c_from]) continue;
+                    if (eq_pair_ok(classes[c1], classes[c2], m, m_int)) {
+                        any = true;
+                        c_done[c1 - wg.c_from] = 1;
+                        c_done[c2 - wg.c_from] = 1;
+                    }
+                }
+            }
+            bool all_c = true;
+            for (size_t c = wg.c_from; c < wg.c_to; ++c) {
+                if (c_done[c - wg.c_from])
+                    std::fill(cls_linked.begin() + static_cast<ptrdiff_t>(cls_mark_off[c]),
+                              cls_linked.begin() + static_cast<ptrdiff_t>(cls_mark_off[c + 1]), 1);
+                else
+                    all_c = false;
+            }
+            if (all_c)
+                std::fill(grp_mark_all.begin() + static_cast<ptrdiff_t>(wg.w_from),
+                          grp_mark_all.begin() + static_cast<ptrdiff_t>(wg.w_to), 1);
+        }
+
+        // Step B: Cross-group incidence matrix over the n_grp distinct what_list groups!
+        std::vector<Carrier> g_carrier;
+        g_carrier.reserve(grp_whats.size());
+        for (size_t g = 0; g < n_grp; ++g)
+            for (size_t p = groups[g].w_from; p < groups[g].w_to; ++p)
+                g_carrier.push_back({grp_whats[p], static_cast<uint32_t>(g)});
+        std::sort(g_carrier.begin(), g_carrier.end(), [](const Carrier& x, const Carrier& y) {
+            return x.what != y.what ? x.what < y.what : x.molecule < y.molecule;
+        });
+        std::vector<size_t> g_first(n_grp + 1, 0), g_member(g_carrier.size());
+        for (const auto& c : g_carrier) ++g_first[c.molecule + 1];
+        std::partial_sum(g_first.begin(), g_first.end(), g_first.begin());
+        {
+            auto cur = g_first;
+            for (size_t i = 0; i < g_carrier.size(); ++i) g_member[cur[g_carrier[i].molecule]++] = i;
+        }
+        std::vector<uint32_t> g_count(n_grp, 0), g_adj;
+        std::vector<std::pair<size_t, size_t>> shared_slots;
+        for (size_t ga = 0; ga < n_grp; ++ga) {
+            const WhatGroup& wa = groups[ga];
+            g_adj.clear();
+            for (size_t i = g_first[ga]; i < g_first[ga + 1]; ++i) {
+                const size_t k = g_member[i];
+                for (size_t j = k + 1; j < g_carrier.size() && g_carrier[j].what == g_carrier[k].what; ++j) {
+                    const uint32_t gb = g_carrier[j].molecule;
+                    if (!g_count[gb]++) g_adj.push_back(gb);
+                }
+            }
+            for (uint32_t gb : g_adj) {
+                const int m_int = static_cast<int>(g_count[gb]);
+                g_count[gb] = 0;
+                if (m_int < 2) continue;
+                const WhatGroup& wb = groups[gb];
+                shared_slots.clear();
+                bool any_unlinked_grp = false;
+                for (size_t ia = wa.w_from, ib = wb.w_from; ia < wa.w_to && ib < wb.w_to;) {
+                    const uint32_t va = grp_whats[ia], vb = grp_whats[ib];
+                    if (va == vb) {
+                        shared_slots.emplace_back(ia - wa.w_from, ib - wb.w_from);
+                        if (!grp_mark_all[ia] || !grp_mark_all[ib]) any_unlinked_grp = true;
+                        ++ia; ++ib;
+                    } else if (va < vb) {
+                        ++ia;
+                    } else {
+                        ++ib;
+                    }
+                }
+                if (!any_unlinked_grp) continue;
+                const double m = static_cast<double>(m_int);
+                const int64_t ov_lb = std::min(wa.min_end, wb.min_end) - std::max(wa.max_start, wb.max_start);
+                const int64_t ov_ub = std::min(wa.max_end, wb.max_end) - std::max(wa.min_start, wb.min_start);
+                if (ov_lb >= 0) {
+                    const double lam_lb = static_cast<double>(ov_lb) * oth_lb_of(wa, m) * oth_lb_of(wb, m) / 3.0 * (1.0 - 1e-12);
+                    if (!poisson_ok(lam_lb, m_int)) continue;  // 0 pairs in gA x gB can pass!
+                    const double lam_ub = static_cast<double>(std::max<int64_t>(0, ov_ub)) * oth_ub_of(wa, m) * oth_ub_of(wb, m) / 3.0 * (1.0 + 1e-12);
+                    if (poisson_ok(lam_ub, m_int)) {
+                        any = true;
+                        for (const auto& [sa_off, sb_off] : shared_slots) {
+                            if (!grp_mark_all[wa.w_from + sa_off]) {
+                                for (size_t ca = wa.c_from; ca < wa.c_to; ++ca) cls_linked[cls_mark_off[ca] + sa_off] = 1;
+                                grp_mark_all[wa.w_from + sa_off] = 1;
+                            }
+                            if (!grp_mark_all[wb.w_from + sb_off]) {
+                                for (size_t cb = wb.c_from; cb < wb.c_to; ++cb) cls_linked[cls_mark_off[cb] + sb_off] = 1;
+                                grp_mark_all[wb.w_from + sb_off] = 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // Straddling cross-group fallback: exact EqClass pairs in gA x gB
+                for (size_t ca = wa.c_from; ca < wa.c_to; ++ca) {
+                    const size_t base_a = cls_mark_off[ca];
+                    for (size_t cb = wb.c_from; cb < wb.c_to; ++cb) {
+                        const size_t base_b = cls_mark_off[cb];
+                        bool need = false;
+                        for (const auto& [sa_off, sb_off] : shared_slots) {
+                            if (!cls_linked[base_a + sa_off] || !cls_linked[base_b + sb_off]) { need = true; break; }
+                        }
+                        if (!need) continue;
+                        if (eq_pair_ok(classes[ca], classes[cb], m, m_int)) {
+                            any = true;
+                            for (const auto& [sa_off, sb_off] : shared_slots) {
+                                cls_linked[base_a + sa_off] = 1;
+                                cls_linked[base_b + sb_off] = 1;
+                            }
+                        }
+                    }
+                }
+                for (const auto& [sa_off, sb_off] : shared_slots) {
+                    if (!grp_mark_all[wa.w_from + sa_off]) {
+                        bool all_a = true;
+                        for (size_t ca = wa.c_from; ca < wa.c_to; ++ca)
+                            if (!cls_linked[cls_mark_off[ca] + sa_off]) { all_a = false; break; }
+                        if (all_a) grp_mark_all[wa.w_from + sa_off] = 1;
+                    }
+                    if (!grp_mark_all[wb.w_from + sb_off]) {
+                        bool all_b = true;
+                        for (size_t cb = wb.c_from; cb < wb.c_to; ++cb)
+                            if (!cls_linked[cls_mark_off[cb] + sb_off]) { all_b = false; break; }
+                        if (all_b) grp_mark_all[wb.w_from + sb_off] = 1;
                     }
                 }
             }
@@ -2385,19 +2858,23 @@ class Window {
         if (!any) return;
         for (int w = 0; w < 2; ++w)
             for (size_t i = 0; i < sets[w].reads.size(); ++i)
-                if (owner[w][i] >= 0)
+                if (owner[w][i] >= 0) {
+                    const uint32_t mol_id = (w ? second : 0u) + static_cast<uint32_t>(owner[w][i]);
+                    const int32_t cid = cls_of_mol[mol_id];
+                    if (cid < 0) continue;
+                    const WhatGroup& wg = groups[grp_of_cls[static_cast<size_t>(cid)]];
+                    const auto w_beg = grp_whats.begin() + static_cast<ptrdiff_t>(wg.w_from);
+                    const auto w_end = grp_whats.begin() + static_cast<ptrdiff_t>(wg.w_to);
+                    const size_t l_base = cls_mark_off[static_cast<size_t>(cid)];
                     for (uint32_t k = sets[w].reads[i].mark[0]; k < sets[w].reads[i].mark[1]; ++k) {
-                        Mark& m = sets[w].marks[k];
-                        if (!m.linked) {
-                            const uint32_t a = (w ? second : 0u) + static_cast<uint32_t>(owner[w][i]);
-                            const auto begin = member.begin() + static_cast<int64_t>(first[a]);
-                            const auto end = member.begin() + static_cast<int64_t>(first[a + 1]);
-                            const auto it = std::lower_bound(begin, end, m.what, [&](size_t x, uint32_t what) {
-                                return carrier[x].what < what;
-                            });
-                            m.linked = it != end && carrier[*it].what == m.what && linked[*it];
+                        Mark& mk = sets[w].marks[k];
+                        if (!mk.linked) {
+                            const auto it = std::lower_bound(w_beg, w_end, mk.what);
+                            if (it != w_end && *it == mk.what && cls_linked[l_base + static_cast<size_t>(it - w_beg)])
+                                mk.linked = true;
                         }
                     }
+                }
     }
 
     // sequence context of a substitution, in reading direction: next to a run of three or more of the new base, the run
@@ -2518,8 +2995,7 @@ class Window {
                     if (ref.at(p) < 0 || !molecule_base(s, f, n, p, true, o) || o.allele == ref.at(p)) return;
                     miss[w].push_back({static_cast<int32_t>(in(p)), static_cast<uint8_t>(o.allele), o.code});
                     if (level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)]) {
-                        auto& x = good[w][in(p)][static_cast<size_t>(o.allele)];
-                        if (x < UINT8_MAX) ++x;
+                        ++good[w][in(p)][static_cast<size_t>(o.allele)];
                     }
                 });
                 if (!hets.empty()) {
@@ -2772,7 +3248,13 @@ class Window {
         return copy_mark(ref.code.data() + (a - ref.start), b - a, haplotype);
     }
     int need(int w, int64_t p) const {
-        return needed[static_cast<size_t>(w)][static_cast<size_t>(depth_bin(total(counts[w][at(p)])))];
+        const uint32_t d = total(counts[w][at(p)]);
+        if (d <= 16000) return needed[static_cast<size_t>(w)][static_cast<size_t>(depth_bin(d))];
+        auto& cache = high_need_cache_[static_cast<size_t>(w)];
+        auto it = cache.find(d);
+        if (it == cache.end())
+            it = cache.emplace(d, chance_limit(static_cast<double>(d) * believed_rate[static_cast<size_t>(w)], 150.0, d)).first;
+        return static_cast<int>(it->second);
     }  // molecules with believed bases that a candidate has
     // candidates: every allele with enough support in either library; and the callable positions
     void candidates() {
@@ -2937,6 +3419,19 @@ class Window {
         }
     }
     void collect_page(std::vector<Draft>::iterator first, std::vector<Draft>::iterator last) {
+        struct PosGroup {
+            int32_t pos;
+            uint32_t d_lo, d_hi;
+        };
+        std::vector<PosGroup> pos_groups;
+        pos_groups.reserve(static_cast<size_t>(last - first));
+        for (uint32_t i = 0, n_d = static_cast<uint32_t>(last - first); i < n_d;) {
+            const int32_t p = (first + i)->site.pos;
+            uint32_t j = i + 1;
+            while (j < n_d && (first + j)->site.pos == p) ++j;
+            pos_groups.push_back({p, i, j});
+            i = j;
+        }
         for (int w = 0; w < 2; ++w)
             each_molecule(w, [&](const Fragment* f, int n) {
                 const ReadSet& s = sets[w];
@@ -2945,32 +3440,90 @@ class Window {
                     from = std::min(from, f[j].start());
                     to = std::max(to, f[j].end());
                 }
-                auto it = std::lower_bound(first, last, from,
-                                           [](const Draft& d, int64_t p) { return d.site.pos < p; });
-                for (; it != last && it->site.pos < to; ++it) {
-                    Site& q = it->site;
+                auto pg = std::lower_bound(pos_groups.begin(), pos_groups.end(), from,
+                                           [](const PosGroup& g, int64_t p) { return g.pos < p; });
+                auto pg_end = std::lower_bound(pg, pos_groups.end(), to,
+                                               [](const PosGroup& g, int64_t p) { return g.pos < p; });
+                if (pg == pg_end) return;
+                const bool predesc = (n == 1 && (pg_end - pg) >= 24 &&
+                                      (!f->a || f->a->length <= 1024) && (!f->b || f->b->length <= 1024));
+                if (predesc) {
+                    if (f->a) describe(s, *f->a, code_of[0], f->a->origin, f->a->origin + f->a->kept);
+                    if (f->b) describe(s, *f->b, code_of[1], f->b->origin, f->b->origin + f->b->kept);
+                }
+                for (; pg != pg_end; ++pg) {
+                    const int64_t p = pg->pos;
                     Base o;
-                    if (!molecule_base(s, f, n, q.pos, true, o)) {
-                        if (uint32_t code; lacks_base(s, f, n, q.pos, code)) {
-                            it->ref[w].push_back(code);
+                    bool has_obs = false;
+                    if (predesc) {
+                        Base x, y;
+                        const bool first_ok = read_base(s, f->a, p, x), second_ok = read_base(s, f->b, p, y);
+                        if (first_ok || second_ok) {
+                            const int wm = first_ok && second_ok ? better_mate(x, y) : second_ok;
+                            if (wm >= 0) {
+                                o = wm ? y : x;
+                                o.code = code_of[wm][static_cast<size_t>(o.query)];
+                                if (first_ok && second_ok) {
+                                    o.quality = std::max(x.quality, y.quality);
+                                    if (x.allele == y.allele) {
+                                        const Base& other = wm ? x : y;
+                                        o.code = merge_codes(o.code, code_of[1 - wm][static_cast<size_t>(other.query)]);
+                                    }
+                                }
+                                has_obs = true;
+                            }
+                        }
+                    } else {
+                        has_obs = molecule_base(s, f, n, p, true, o);
+                    }
+                    if (!has_obs) {
+                        uint32_t lcode = 0;
+                        bool lacks = false;
+                        if (predesc) {
+                            const Read* mates[2] = {f->a, f->b};
+                            for (int mi = 0; mi < 2 && !lacks; ++mi) {
+                                const Read* r = mates[mi];
+                                if (!r || p < r->start || p >= r->end) continue;
+                                for (uint32_t k = r->gap[0]; k < r->gap[1]; ++k) {
+                                    const Gap& g = s.gaps[k];
+                                    const int64_t gf = g.position();
+                                    if (gf > p) break;
+                                    if ((g.key() & 1) || p >= g.until()) continue;
+                                    Base x, y;
+                                    if (read_base(s, f->a, p, x) || read_base(s, f->b, p, y)) { lacks = false; mi = 2; break; }
+                                    lcode = code_of[mi][static_cast<size_t>(std::max(0, g.query - 1))];
+                                    lacks = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            lacks = lacks_base(s, f, n, p, lcode);
+                        }
+                        if (lacks) {
+                            for (uint32_t di = pg->d_lo; di < pg->d_hi; ++di)
+                                (first + di)->ref[w].push_back(lcode);
                         }
                         continue;
                     }
-                    if (o.allele != q.alt) {  // the reference, or something else: not the allele
-                        q.o[w] += o.allele != q.ref;
-                        it->ref[w].push_back(o.code);
-                        continue;
-                    }
-                    it->alt[w].push_back(o.code);
-                    q.credible[w] += level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)];
-                    if (w == 0) {
-                        ++(o.read->reverse ? q.rev : q.fwd);
-                        ++(o.read->f1r2 ? q.f1r2 : q.f2r1);
-                    }
-                    for (int z = std::max(-kHaplotype, -o.query);
-                         z <= std::min(kHaplotype, o.read->length - 1 - o.query); ++z) {
-                        const int x = s.base(*o.read, o.query + z);
-                        if (x >= 0) ++it->vote[static_cast<size_t>(z + kHaplotype)][static_cast<size_t>(x)];
+                    for (uint32_t di = pg->d_lo; di < pg->d_hi; ++di) {
+                        auto it = first + di;
+                        Site& q = it->site;
+                        if (o.allele != q.alt) {  // the reference, or something else: not the allele
+                            q.o[w] += o.allele != q.ref;
+                            it->ref[w].push_back(o.code);
+                            continue;
+                        }
+                        it->alt[w].push_back(o.code);
+                        q.credible[w] += level(o.code, kBaseQ) >= believed[static_cast<size_t>(w)];
+                        if (w == 0) {
+                            ++(o.read->reverse ? q.rev : q.fwd);
+                            ++(o.read->f1r2 ? q.f1r2 : q.f2r1);
+                        }
+                        for (int z = std::max(-kHaplotype, -o.query);
+                             z <= std::min(kHaplotype, o.read->length - 1 - o.query); ++z) {
+                            const int x = s.base(*o.read, o.query + z);
+                            if (x >= 0) ++it->vote[static_cast<size_t>(z + kHaplotype)][static_cast<size_t>(x)];
+                        }
                     }
                 }
             });
@@ -3316,6 +3869,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         }
         e.believed[l] = q;
         e.error[l] = all.any[l].rate();
+        e.believed_rate[l] = rate[q];
         for (int b = 0; b < kDepthBins; ++b)
             e.need[l][static_cast<size_t>(b)] = static_cast<uint8_t>(std::min<uint32_t>(
                 255, chance_limit(bin_depth(b) * rate[q], budget, static_cast<uint32_t>(bin_depth(b)))));
@@ -3600,6 +4154,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
             done ? std::min(4.0 * static_cast<double>(done),
                             std::ceil((enough - sites) / std::max(1.0, sites) * static_cast<double>(done)))
                  : 8;
+        // never by the number of threads: what the model learns from must not depend on it
         const size_t to = std::min(spread.size(), done + std::max<size_t>(8, static_cast<size_t>(wanted)));
         sites += take(done, to);
         done = to;

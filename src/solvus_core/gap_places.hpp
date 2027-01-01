@@ -69,7 +69,9 @@ class Trust {
                 v[q] += h * copies[n] * look[d];
             });
             for (size_t q = 0; q < kQualityLevels; ++q) quality[q] = u[q] / v[q];
-            put_in_order(quality, v, true);
+            constexpr size_t kSingleReadLevels = kQualityLevels / 2;
+            put_in_order(std::span<double>(quality).first(kSingleReadLevels), std::span<const double>(v).first(kSingleReadLevels), true);
+            put_in_order(std::span<double>(quality).subspan(kSingleReadLevels), std::span<const double>(v).subspan(kSingleReadLevels), true);
             refit(differences, 1);
             refit(end, 8);
             refit(mapping, 32);

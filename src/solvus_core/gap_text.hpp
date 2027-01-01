@@ -102,7 +102,7 @@ struct Text {  // a string with its repeats
     int slots() const { return std::max(1, plain); }  // outside of repeats, where a gap can arise
 };
 
-constexpr int kMostChanges = 6;
+constexpr int kMostChanges = 16;
 struct Change {
     int16_t repeat = -1;  // number of the repeat of the first string of which it takes or adds whole units, -1: of none
     int16_t at = 0;       // where in the first string
@@ -667,7 +667,7 @@ struct Gap {  // against the reference: where, how many bases are gone, which ca
     bool operator==(const Gap&) const = default;
 };
 // The gaps by which a string differs from the reference, as few as possible, each as far to the left as it goes. A
-// changed base costs 4, a gap 6 and 1 for each base
+// changed base costs 8, a gap 12 and 1 for each base
 inline std::vector<Gap> fewest_gaps(const std::string& s, const std::string& ref) {
     const int a = static_cast<int>(s.size()), r = static_cast<int>(ref.size());
     int q = 0;
@@ -686,26 +686,26 @@ inline std::vector<Gap> fewest_gaps(const std::string& s, const std::string& ref
             for (int j = 0; j <= nr; ++j) {
                 if (!i && !j) continue;
                 const size_t c = static_cast<size_t>(i) * w + static_cast<size_t>(j);
-                if (i) more[c] = std::min(best[c - w] + 7, more[c - w] + 1);
-                if (j) less[c] = std::min(best[c - 1] + 7, less[c - 1] + 1);
+                if (i) more[c] = std::min(best[c - w] + 13, more[c - w] + 1);
+                if (j) less[c] = std::min(best[c - 1] + 13, less[c - 1] + 1);
                 best[c] = std::min(more[c], less[c]);
-                if (i && j) best[c] = std::min(best[c], best[c - w - 1] + (s[static_cast<size_t>(i) - 1] == ref[static_cast<size_t>(j) - 1] ? 0 : 4));
+                if (i && j) best[c] = std::min(best[c], best[c - w - 1] + (s[static_cast<size_t>(i) - 1] == ref[static_cast<size_t>(j) - 1] ? 0 : 8));
             }
         int state = 0;
         for (int i = na, j = nr; i || j;) {
             const size_t c = static_cast<size_t>(i) * w + static_cast<size_t>(j);
             if (!state) {
-                if (i && j && best[c] == best[c - w - 1] + (s[static_cast<size_t>(i) - 1] == ref[static_cast<size_t>(j) - 1] ? 0 : 4)) {
+                if (i && j && best[c] == best[c - w - 1] + (s[static_cast<size_t>(i) - 1] == ref[static_cast<size_t>(j) - 1] ? 0 : 8)) {
                     on[static_cast<size_t>(--i)] = --j;
                     continue;
                 }
                 state = i && best[c] == more[c] ? 1 : 2;
             }
             if (state == 1) {
-                if (more[c] == best[c - w] + 7) state = 0;
+                if (more[c] == best[c - w] + 13) state = 0;
                 --i;
             } else {
-                if (less[c] == best[c - 1] + 7) state = 0;
+                if (less[c] == best[c - 1] + 13) state = 0;
                 --j;
             }
         }

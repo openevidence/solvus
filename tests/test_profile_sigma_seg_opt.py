@@ -112,7 +112,7 @@ def test_state_prior_table_ct_groups_readonly() -> None:
     assert not priors.ct.flags.writeable
     assert not priors.uniq_ct.flags.writeable
     assert not priors.ct_inv.flags.writeable
-    assert priors.uniq_ct.shape == (pm._MAX_TOTAL_CN + 1,)
+    assert priors.uniq_ct.shape == (np.unique(sa + sb).size,)
     covered = sorted(int(i) for g in priors.ct_groups for i in g)
     assert covered == list(range(sa.size))
     for gi, g in enumerate(priors.ct_groups):

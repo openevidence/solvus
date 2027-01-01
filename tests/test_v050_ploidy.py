@@ -249,3 +249,47 @@ def test_v050_exact_bf_rejects_high_jitter_and_detects_low_purity_post_wgd():
     s_alt = rng_t.binomial(s_dp, np.where(rng_t.random(S_t * 500) < 0.5, pm_t[s_seg], 1.0 - pm_t[s_seg])).astype(np.int32)
     rt = pm.infer_cnv_ploidy(lrr_t, np.ones(S_t), s_seg, s_dp, s_alt, threads=2)
     assert rt["purity"] > 0.04 and rt["is_wgd"] is True and 2.2 <= rt["ploidy"] <= 3.3, rt
+
+
+def test_copy_number_that_goes_along_with_gc_content_is_kept():
+    """Few regions of different GC content: copy number is not taken for a GC trend, and a true trend is still removed."""
+    from solvus.somatic import _compute_bin_lrr
+
+    rng = np.random.default_rng(17)
+    regions, per = 22, 15
+    copies = rng.choice([2.0, 3.0, 4.0], regions)
+    level = np.log2(copies / copies.mean())
+    gc_region = 0.42 + 0.05 * level + rng.normal(0.0, 0.015, regions)
+    gc = (gc_region[:, None] + rng.normal(0.0, 0.02, (regions, per))).ravel()
+    for slope in (0.0, 1.5):
+        ratio = 2.0 ** (np.repeat(level, per) + slope * (gc - gc.mean()) + rng.normal(0.0, 0.02, regions * per))
+        bins = [
+            (i // per, f"chr{i // per + 1}", (i % per) * 100_000, (i % per + 1) * 100_000, int(20_000 * ratio[i]), 20_000, int(gc[i] * 100_000), 100_000)
+            for i in range(regions * per)
+        ]
+        got = np.median(_compute_bin_lrr(bins).reshape(regions, per), axis=1)
+        assert 0.95 <= np.polyfit(level, got, 1)[0] <= 1.05
+        assert np.std(got - np.polyval(np.polyfit(level, got, 1), level)) < 0.02
+
+
+def test_more_than_eight_copies_only_where_they_fit_better() -> None:
+    """Between 8 and 10 balanced copies (0.305 apart on the log2 scale) the call changes where the two fit alike, not before."""
+    n, rho = 48, 0.8
+    cn = np.tile([2, 2, 3, 1, 2, 2, 4, 2, 3, 2, 1, 2], 4).astype(float)
+    minor = np.tile([1, 1, 1, 0, 1, 1, 2, 1, 1, 1, 0, 1], 4).astype(float)
+    cn[0], minor[0] = 8, 4
+    width = np.ones(n)
+    width[0] = 0.05
+    dna = rho * cn + 2 * (1 - rho)
+    mean = rho * float((width * cn).sum() / width.sum()) + 2 * (1 - rho)
+    seg = np.repeat(np.arange(n, dtype=np.int32), 120)
+    for seed in (1, 2, 3):
+        for shift, expected in ((0.0, 8), (0.13, 8), (0.20, 10), (0.30, 10)):
+            rng = np.random.default_rng(seed)
+            lrr = np.log2(dna / mean) + rng.normal(0, 0.05, n)
+            lrr[0] = math.log2(dna[0] / mean) + shift
+            depth = rng.poisson(80, seg.size).astype(np.int32)
+            share = ((rho * minor + (1 - rho)) / dna)[seg]
+            alt = rng.binomial(depth, np.where(rng.random(seg.size) < 0.5, share, 1 - share)).astype(np.int32)
+            res = solvus.infer_cnv_ploidy(lrr, width, seg, depth, alt, threads=2)
+            assert (int(res["total_cn"][0]), int(res["n_minor"][0])) == (expected, expected // 2), (seed, shift)

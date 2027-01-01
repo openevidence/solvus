@@ -11,7 +11,7 @@ from solvus.ploidy import infer_cnv_ploidy
 from solvus.sccnv import call_sc_cnv, call_sc_cnv_pbx, load_pbx_sccnv
 from solvus.somatic import call_somatic
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 __all__ = [
     "__version__",
     "call_somatic",

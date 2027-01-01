@@ -452,6 +452,9 @@ py::dict py_call_pair(
     ivs.reserve(iv_tuples.size());
     for (const auto& t : iv_tuples) ivs.push_back({std::get<0>(t), std::get<1>(t), std::get<2>(t), std::get<3>(t)});
     solvus::TumorOnlyConfig to_cfg{seg_mu, seg_is_loh, germline_vcf, pon_vcf};
+#ifdef _OPENMP
+    threads = std::clamp(threads, 1, std::max(1, omp_get_thread_limit()));
+#endif
     solvus::SnvReport rep;
     solvus::IndelReport ind;
     std::vector<solvus::SnvCall> found;
@@ -508,6 +511,15 @@ py::dict py_call_pair(
     for (const auto& v : rep.lost) lost.append(py::make_tuple(v.chrom, v.start, v.end));
     d["normal_lost_a_copy"] = lost;
     d["somatic_where_lost"] = rep.somatic_where_lost;
+    py::list sv_list(ind.sv_calls.size());
+    for (size_t idx_sv = 0; idx_sv < ind.sv_calls.size(); ++idx_sv) {
+        const auto& c = ind.sv_calls[idx_sv];
+        sv_list[idx_sv] = py::make_tuple(
+            c.chrom, c.pos0 + 1, c.ref, c.alt, c.filter, c.vaf, c.t_dp, c.t_ref, c.t_alt,
+            c.n_dp, c.n_alt, c.log_bf, c.post, c.f1r2, c.f2r1, c.fwd, c.rev, 0, c.segment,
+            c.svtype, c.end1, c.svlen, c.id, c.mate_id, c.mate_chrom, c.mate_pos1, c.mate_segment);
+    }
+    d["sv_calls"] = std::move(sv_list);
     d["barcoded"] = rep.barcoded;
     d["indel_rounds"] = ind.rounds;
     d["indel_stretches"] = ind.stretches;
@@ -1033,7 +1045,8 @@ py::dict py_query_vcf_af_htslib(
     std::vector<solvus::VcfPriorEntry> hits;
     {
         py::gil_scoped_release rel;
-        solvus::query_vcf_entries_for_keys(vcf_path, std::move(keys), true, 1.0f, hits);
+        // A listed allele whose frequency is not known counts as rare: the normal tells whether it is inherited
+        solvus::query_vcf_entries_for_keys(vcf_path, std::move(keys), true, 0.0f, hits);
     }
     py::dict out;
     for (const auto& h : hits) {

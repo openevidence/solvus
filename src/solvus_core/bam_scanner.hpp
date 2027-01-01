@@ -49,8 +49,8 @@ inline constexpr int kLongestPairedGap = 2500;          // Longest insertion or 
 inline constexpr int kCalBuckets = 16;               // Equal-basepair calibration bucket count spanning the full target region.
 inline constexpr int kNoiseTiles = 8;                  // Tiles per calibration bucket whose error dispersion is fitted on its own (at most 128 over the region).
 inline constexpr uint64_t kMinCalChunkSites = 1000;    // Minimum interior normal sites in a chunk for per-chunk robust RT-BB pooling.
-inline constexpr double kRtbbPriorKappa = 2500.0;      // Log-normal hyperprior median for kappa_sub (open C3 cliff in v0.5.0; moves tumor-only 131->142 at 0.5x/2x).
-inline constexpr double kRtbbPriorSigma = 1.5;         // Log-normal hyperprior log-SD for kappa_sub (open C3 cliff in v0.5.0; moves calls at 0.5x/2x).
+inline constexpr double kRtbbPriorKappa = 2500.0;      // Log-normal hyperprior median for kappa_sub (moves tumor-only calls when halved or doubled, 131->142).
+inline constexpr double kRtbbPriorSigma = 1.5;         // Log-normal hyperprior log-SD for kappa_sub (moves calls when halved or doubled).
 inline constexpr double kNormalKappaShare = 0.6;      // Concentration of the matched normal's errors relative to the tumor's.
 inline constexpr double kKappaSearchLo = 10.0;         // Numerical lower search bound for log-normal MAP RT-BB optimization (outside +-3.6 sigma of prior).
 inline constexpr double kKappaSearchHi = 1.0e8;        // Numerical upper search bound; MLEs reaching this limit take the exact Binomial PMF (kKappaBinomial).
@@ -3107,7 +3107,7 @@ struct ChunkCalState {
             if (qb < 0 || rb < 0) return;
             const bool is_mm = (rb != qb);
             if (is_mm) ++nm_tot;
-            const int bq = has_qual ? ((qual[qidx] == 0xff) ? 0 : static_cast<int>(qual[qidx])) : 0;
+            const int bq = has_qual ? ((qual[qidx] == 0xff) ? 0 : static_cast<int>(qual[qidx])) : 30;
             CalTumorSlot& s = ring[static_cast<std::size_t>(off) & t_rmask];
             if (s.cnt[qb] < 65535) ++s.cnt[qb];
             const bool is_r2_ov = has_ov && (g >= ov_s && g < ov_e);
@@ -6391,7 +6391,7 @@ inline void process_chunk(
     const std::size_t Lclipu = static_cast<std::size_t>(Lclip);
 
     // Depth bins (100 kb) for GC-corrected LRR
-    constexpr int64_t kBinBp = 100000;
+    constexpr int64_t kBinBp = 10000;
     const int n_bins = static_cast<int>((L + kBinBp - 1) / kBinBp);
     out.depth_bins.resize(static_cast<std::size_t>(n_bins));
     for (int bi = 0; bi < n_bins; ++bi) {

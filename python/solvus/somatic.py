@@ -15,20 +15,23 @@ from solvus import _core
 from solvus._io import (
     CorruptInputError,
     InputMissingError,
+    InvalidListError,
     atomic_write_bytes,
     atomic_write_json,
     build_vcf_v43,
     check_safe_out_dir,
     is_cram_file,
     open_alignment_pysam,
+    require_complete,
+    require_shared_contigs,
     sanitize_json,
     validate_bam_and_fasta,
     write_vcf_gz_atomic,
 )
-from solvus.ploidy import _infer_cnv_ploidy_impl, segment_bins_joint
+from solvus.ploidy import _infer_cnv_ploidy_impl, _pelt_joint, segment_bins_joint
 
 
-# Gaps of more bases than this, gained or lost, are the scanner's to call; so far it follows deletions of that size only.
+# Threshold between allele-resolved local window calling (<= 2,500 bp) and global cross-tile SV/BND calling.
 _LONGEST_GAP = 2500
 
 
@@ -100,6 +103,8 @@ def _parse_region(region: str, contig_lens: dict[str, int]) -> list[tuple[str, i
     if "-" not in span:
         raise InputMissingError(f"Invalid region span (expected chrom:start-end): {region}")
     a_s, b_s = span.replace(",", "").split("-", 1)
+    if not (a_s.strip().isdecimal() and b_s.strip().isdecimal()):
+        raise InputMissingError(f"Invalid region span (expected chrom:start-end): {region}")
     start1 = max(1, int(a_s))
     end1 = min(contig_lens[chrom], int(b_s))
     if end1 < start1:
@@ -110,27 +115,32 @@ def _parse_region(region: str, contig_lens: dict[str, int]) -> list[tuple[str, i
 def _parse_bed(bed_path: str, contig_lens: dict[str, int]) -> list[tuple[str, int, int]]:
     if not os.path.isfile(bed_path):
         raise InputMissingError(f"Missing regions_bed: {bed_path}")
+    require_complete(bed_path, "regions_bed")
     ivs: list[tuple[str, int, int]] = []
     with open(bed_path, "rb") as _fb:
         _magic = _fb.read(2)
     _opener = gzip.open if (_magic == b"\x1f\x8b" or bed_path.endswith(".gz")) else open
-    with _opener(bed_path, "rt", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith(("#", "track ", "browser ")):
-                continue
-            p = line.split("\t")
-            if len(p) < 3:
-                p = line.split()
-            if len(p) < 3:
-                continue
-            ch = p[0]
-            if ch not in contig_lens:
-                continue
-            s0 = max(0, int(p[1]))
-            e0 = min(contig_lens[ch], int(p[2]))
-            if e0 > s0:
-                ivs.append((ch, s0, e0))
+    try:
+        with _opener(bed_path, "rt", encoding="utf-8") as f:
+            bed_lines = f.readlines()
+    except (EOFError, gzip.BadGzipFile) as exc:
+        raise CorruptInputError(f"Truncated or corrupt regions_bed: {bed_path} ({exc})") from exc
+    for line in bed_lines:
+        line = line.strip()
+        if not line or line.startswith(("#", "track ", "browser ")):
+            continue
+        p = line.split("\t")
+        if len(p) < 3:
+            p = line.split()
+        if len(p) < 3:
+            continue
+        ch = p[0]
+        if ch not in contig_lens:
+            continue
+        s0 = max(0, int(p[1]))
+        e0 = min(contig_lens[ch], int(p[2]))
+        if e0 > s0:
+            ivs.append((ch, s0, e0))
     if not ivs:
         raise CorruptInputError(f"No valid intervals found in BED: {bed_path}")
     # Merge/keep in canonical contig order preserving segment boundaries
@@ -177,21 +187,23 @@ def _compute_bin_lrr(depth_bins: list[tuple], mappable_bin: np.ndarray | None = 
     gc = gc_b[valid] / np.maximum(ac_b[valid], 1.0)
     corr_lrr = raw_lrr.copy()
 
-    # Robust degree-2 GC trend correction via IRLS (Cauchy weights) on standardized GC
-    gc_sd = float(np.std(gc))
-    if int(valid.sum()) >= 25 and gc_sd >= 0.015:
-        x = (gc - float(np.median(gc))) / gc_sd
-        X = np.column_stack([np.ones_like(x), x, x * x])
-        w = np.ones_like(x)
-        coef = np.zeros(3, dtype=np.float64)
-        reg = np.diag([0.0, 1.0, 5.0])
+    # Degree-2 trend of GC content, by robust least squares (Cauchy weights) on the steps between neighbouring bins. Neighbours
+    # have the same number of copies nearly everywhere. Across the genome GC content goes along with copy number by chance, all
+    # the more where few regions are covered, and a trend fitted to the levels themselves would take part of that away
+    x = (gc - float(np.median(gc))) / max(float(np.std(gc)), 1e-9)
+    trend = np.column_stack([x, x * x])
+    chrom = np.array([str(b[1]) for b in depth_bins])[valid]
+    near = np.flatnonzero(chrom[1:] == chrom[:-1])
+    if near.size >= 25 and float(np.std(gc)) >= 0.015:
+        dx, dy = trend[near + 1] - trend[near], raw_lrr[near + 1] - raw_lrr[near]
+        w = np.ones(near.size)
+        coef = np.zeros(2)
         for _ in range(6):
-            Xw = X * w[:, None]
-            coef = np.linalg.solve(Xw.T @ X + reg, Xw.T @ raw_lrr)
-            resid = raw_lrr - X @ coef
+            coef = np.linalg.solve((dx * w[:, None]).T @ dx + np.diag([1.0, 5.0]), (dx * w[:, None]).T @ dy)
+            resid = dy - dx @ coef
             mad = max(0.02, float(np.median(np.abs(resid))) * 1.4826)
             w = 1.0 / (1.0 + (resid / (2.0 * mad)) ** 2)
-        corr_lrr = raw_lrr - X @ coef
+        corr_lrr = raw_lrr - trend @ coef
         # Re-normalize so mean depth ratio equals 1.0 (matches log2((rho*c+2(1-rho))/(rho*psi+2(1-rho))))
         mean_r = float(np.mean(np.power(2.0, np.clip(corr_lrr, -3.0, 3.0))))
         if mean_r > 1e-4:
@@ -245,6 +257,27 @@ def _cauchy_segment_location(vals: Any) -> float:
             break
         mu = float(np.sum(w * arr) / w_sum)
     return mu
+
+
+def _in_blocks(bins: list[tuple], size: int = 100_000) -> tuple[list[tuple], list[np.ndarray]]:
+    """Join adjoining bins of one segment within each block of the genome, and tell which went into each.
+
+    Read depth wanders over tens of kilobases with base composition and replication, so neighbours in finer bins repeat each other:
+    the level of a segment, and how sure it is, are told by blocks.
+    """
+    out: list[list] = []
+    members: list[list[int]] = []
+    for i, b in enumerate(bins):
+        last = out[-1] if out else None
+        if last is not None and int(b[0]) == last[0] and str(b[1]) == last[1] and int(b[2]) == last[3] and int(b[2]) // size == last[2] // size:
+            last[3] = int(b[3])
+            for k in range(4, 8):
+                last[k] += int(b[k])
+            members[-1].append(i)
+        else:
+            out.append([int(b[0]), str(b[1]), *(int(x) for x in b[2:8])])
+            members.append([i])
+    return [tuple(x) for x in out], [np.asarray(m, dtype=np.int64) for m in members]
 
 
 def _gc_correct_lrr(
@@ -553,6 +586,10 @@ def call_somatic(
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Run unified joint somatic SNV/indel and CNV/ploidy calling."""
+    threads = max(1, int(threads))
+    _omp_lim = os.environ.get("OMP_THREAD_LIMIT", "").strip()
+    if _omp_lim.isdigit() and int(_omp_lim) > 0:
+        threads = min(threads, int(_omp_lim))
     _dev_norm = (device or "cpu").strip().lower()
     _device_warnings: list[str] = []
     if _dev_norm not in ("", "cpu"):
@@ -564,6 +601,10 @@ def call_somatic(
         _warn_dev.warn(_dev_msg, UserWarning, stacklevel=2)
         print(f"[solvus] warning: {_dev_msg}", file=sys.stderr)
         _device_warnings.append(_dev_msg)
+    if threads > 1 and not _core.HAVE_OPENMP:
+        _one = f"This build of SOLVUS has no OpenMP: it calls on 1 thread, not on {threads}."
+        print(f"[solvus] warning: {_one}", file=sys.stderr)
+        _device_warnings.append(_one)
     if not bool(getattr(_core, "HAVE_HTSLIB", False)):
         raise RuntimeError(
             "SOLVUS was compiled without htslib (SOLVUS_HAVE_HTSLIB=0); full somatic calling requires "
@@ -571,7 +612,7 @@ def call_somatic(
         )
     out_p = Path(out_dir)
     # 1. Refuse existing symlink targets BEFORE opening inputs or creating outputs
-    check_safe_out_dir(out_p, ("somatic.vcf.gz", "somatic.vcf.gz.tbi", "somatic.vcf", "segments.tsv", "summary.json"))
+    check_safe_out_dir(out_p, ("somatic.vcf.gz", "somatic.vcf.gz.tbi", "somatic.vcf.gz.csi", "somatic.vcf", "segments.tsv", "summary.json"))
 
     # 2. Validate BAM/FASTA inputs cleanly before touching out_dir
     contigs = validate_bam_and_fasta(tumor_bam, ref_fasta, normal_bam)
@@ -656,6 +697,10 @@ def call_somatic(
         raise InputMissingError(f"Missing VCF: {germline_vcf}")
     if pon_vcf is not None and not os.path.isfile(pon_vcf):
         raise InputMissingError(f"Missing VCF: {pon_vcf}")
+    for _vcf, _label in ((germline_vcf, "germline_vcf"), (pon_vcf, "pon_vcf"), (phased_vcf, "phased_vcf")):
+        if _vcf is not None and os.path.isfile(_vcf):
+            require_complete(_vcf, _label, InvalidListError)
+            require_shared_contigs(_vcf, _label, contig_lens)
     phased_map: dict[tuple[str, int], tuple[int, int]] | None = None
     if phased_vcf is not None:
         if not os.path.isfile(phased_vcf):
@@ -742,8 +787,7 @@ def call_somatic(
                         ),
                     }
         except RuntimeError as exc:
-            from ._io import CorruptInputError as _CIE
-            raise _CIE(str(exc)) from exc
+            raise (InvalidListError if "corrupt VCF" in str(exc) else CorruptInputError)(str(exc)) from exc
     else:
         raise RuntimeError(
             "SOLVUS was compiled without htslib (SOLVUS_HAVE_HTSLIB=0); full somatic calling requires "
@@ -752,21 +796,25 @@ def call_somatic(
 
     ch_info = scan["channel"]
     raw_calls = scan["calls"]
+    sv_raw_calls: list[tuple] = []
     if snv_model is not None:
-        # Small variants come from the models learned from this pair, deletions too long for a read to span from the scanner.
         contig_order = {c: i for i, (c, _) in enumerate(contigs)}
         lost, chance = snv_model["normal_lost_a_copy"], float(snv_model["somatic_where_lost"])
 
         raw_calls = _merge_paired_calls(raw_calls, snv_model["calls"], lost, chance, contig_order)
+        sv_raw_calls = list(snv_model.pop("sv_calls", []))
     germ_af_map: dict[tuple[str, int, str, str], float] = {}
     pon_af_map: dict[tuple[str, int, str, str], float] = {}
     if normal_bam is not None and (germline_vcf is not None or pon_vcf is not None):
         _pass_keys = [(c[0], int(c[1]), c[2], c[3]) for c in raw_calls if c[4] == "PASS"]
         if _pass_keys:
-            if germline_vcf is not None:
-                germ_af_map = _core.query_vcf_af_htslib(germline_vcf, _pass_keys)
-            if pon_vcf is not None:
-                pon_af_map = _core.query_vcf_af_htslib(pon_vcf, _pass_keys)
+            try:
+                if germline_vcf is not None:
+                    germ_af_map = _core.query_vcf_af_htslib(germline_vcf, _pass_keys)
+                if pon_vcf is not None:
+                    pon_af_map = _core.query_vcf_af_htslib(pon_vcf, _pass_keys)
+            except RuntimeError as exc:
+                raise InvalidListError(str(exc)) from exc
     records: list[dict[str, Any]] = []
     for tup in raw_calls:
         (chrom, pos1, ref_a, alt_a, flt, vaf, dp, t_ref, t_alt, ndp, nad,
@@ -793,6 +841,25 @@ def call_somatic(
     scan.pop("calls")
     if snv_model is not None:
         snv_model.pop("calls")
+    if sv_raw_calls:
+        for sv_tup in sv_raw_calls:
+            (chrom, pos1, ref_a, alt_a, flt, vaf, dp, t_ref, t_alt, ndp, nad,
+             lbf, post, f1r2, f2r1, fwd, rev, dup_k, sid,
+             svtype, end1, svlen, sv_id, mate_id, mate_ch, mate_p1, mate_sid) = sv_tup
+            records.append({
+                "chrom": chrom, "pos1": int(pos1), "ref": ref_a, "alt": alt_a,
+                "id": str(sv_id), "mate_id": str(mate_id),
+                "mate_chrom": str(mate_ch), "mate_pos1": int(mate_p1), "mate_seg_id": int(mate_sid),
+                "filter": flt, "vaf": float(vaf), "dp": int(dp), "t_ref": int(t_ref), "t_alt": int(t_alt),
+                "ndp": int(ndp), "nad": int(nad), "log_bf": float(lbf), "post": float(post),
+                "ccf": 0.0, "mult": 1, "f1r2": int(f1r2), "f2r1": int(f2r1),
+                "fwd": int(fwd), "rev": int(rev), "duplex": int(dup_k),
+                "seg_id": int(sid), "is_indel": True,
+                "svtype": str(svtype), "end1": int(end1), "svlen": int(svlen),
+            })
+        del sv_raw_calls
+        c_ord_sv = {c: i for i, (c, _) in enumerate(contigs)}
+        records.sort(key=lambda r: (c_ord_sv.get(r["chrom"], len(c_ord_sv)), r["pos1"], r["ref"], r["alt"]))
 
     # 5. Couple GC-corrected LRR + germline het SNPs + PASS somatic SNVs into infer_cnv_ploidy
     n_segs = len(seg_meta)
@@ -839,6 +906,18 @@ def call_somatic(
     if use_adaptive_seg:
         contig_rank = {c: i for i, (c, _) in enumerate(contigs)}
         depth_bins.sort(key=lambda b: (contig_rank.get(b[1], len(contig_rank)), int(b[2]), int(b[3])))
+        fine_bins: list[tuple] | None = None
+        macro_to_fine: list[np.ndarray] = []
+        if not is_capture_bed and len(depth_bins) >= 10:
+            med_bin_sp = float(np.median([int(b[3]) - int(b[2]) for b in depth_bins[:min(len(depth_bins), 200)]]))
+            if med_bin_sp <= 25_000.0:
+                fine_bins = list(depth_bins)
+                agg_macro, macro_to_fine = _in_blocks(fine_bins)
+                if len(agg_macro) >= 4:
+                    depth_bins = agg_macro
+                else:
+                    fine_bins = None
+                    macro_to_fine = []
         nb = len(depth_bins)
         b_ch = [str(b[1]) for b in depth_bins]
         b_st = np.array([b[2] for b in depth_bins], dtype=np.int64)
@@ -876,7 +955,6 @@ def call_somatic(
             b_ch, b_st, bin_lrr, sb_for_seg, het_tdp, het_talt,
             end=b_en, valid_mask=mapp_bin, min_seg=2, pen_mult=4.0,
         )
-        # Merge adaptive mappable segments with contiguous unmappable/gap runs so the full region stays covered
         used_bin = np.zeros(nb, dtype=bool)
         seg_entries: list[tuple[int, int, str, int, int, np.ndarray, bool]] = []
         for ch_s, s0_s, e0_s, bidx in adapt_segs:
@@ -896,18 +974,106 @@ def call_somatic(
             seg_entries.append((contig_rank.get(ch_u, len(contig_rank)), s0_u, ch_u, s0_u, e0_u, bidx_u, False))
             bi_u = bj_u
         seg_entries.sort(key=lambda x: (x[0], x[1]))
+        # Isolated 1-bin shards sandwiched between assembly gaps do not drive purity/ploidy. Told here, before finer bins
+        # give each shard many of them
+        if sum(e[6] and e[5].size >= 2 for e in seg_entries) >= 2:
+            seg_entries = [(*e[:6], e[6] and e[5].size >= 2) for e in seg_entries]
+
+        if fine_bins is not None and seg_entries:
+            nf_tot = len(fine_bins)
+            f_ch = [str(fb[1]) for fb in fine_bins]
+            f_st = np.array([fb[2] for fb in fine_bins], dtype=np.int64)
+            f_en = np.array([fb[3] for fb in fine_bins], dtype=np.int64)
+            f_nr = np.array([fb[5] for fb in fine_bins], dtype=np.float64)
+            f_ac = np.array([fb[7] for fb in fine_bins], dtype=np.float64)
+            f_sp = np.maximum(f_en - f_st, 1.0)
+            f_ok = (f_ac / f_sp) >= 0.85
+            f_reads_ref = np.array([fb[4] for fb in fine_bins], dtype=np.float64) if normal_bam is None else f_nr
+            f_rate = f_reads_ref / np.maximum(f_ac, 1.0)
+            f_mapp = f_ok.copy()
+            has_contiguous_10k_wgs = False
+            if int(f_ok.sum()) >= 10:
+                med_f_reads = float(np.median(f_reads_ref[f_ok]))
+                frac_covered_10k = float(np.mean(f_reads_ref[f_ok] >= 10.0))
+                med_fr = float(np.median(f_rate[f_ok]))
+                if med_f_reads >= 25.0 and frac_covered_10k >= 0.85 and med_fr > 0.0:
+                    has_contiguous_10k_wgs = True
+                    f_mapp &= (f_rate >= 0.50 * med_fr) & (f_rate <= 1.80 * med_fr)
+                else:
+                    f_mapp[:] = False
+            fine_lrr = _compute_bin_lrr(fine_bins, f_mapp, min_ac_bp=5000.0) if has_contiguous_10k_wgs and int(f_mapp.sum()) >= 10 else np.full(nf_tot, np.nan)
+            f_valid = f_mapp & np.isfinite(fine_lrr)
+            n_f_valid = int(f_valid.sum())
+            if has_contiguous_10k_wgs and n_f_valid >= 10:
+                diffs_by_ch: dict[str, list[float]] = {}
+                for fi_k in range(1, nf_tot):
+                    if f_valid[fi_k] and f_valid[fi_k - 1] and f_ch[fi_k] == f_ch[fi_k - 1] and f_st[fi_k] == f_en[fi_k - 1]:
+                        diffs_by_ch.setdefault(f_ch[fi_k], []).append(abs(float(fine_lrr[fi_k] - fine_lrr[fi_k - 1])))
+                sig_10k = {
+                    ch_k: max(0.04, 1.4826 * float(np.median(dv)) / math.sqrt(2.0)) if dv else 0.08
+                    for ch_k, dv in diffs_by_ch.items()
+                }
+                pen_foc = 6.0 * math.log(max(n_f_valid, 20))
+                any_focal_split = False
+                refined_entries: list[tuple[int, int, str, int, int, np.ndarray, bool]] = []
+                for ent in seg_entries:
+                    rk_e, s0_e, ch_e, _, e0_e, mb_idx, is_v = ent
+                    fidx_all = np.concatenate([macro_to_fine[int(mi)] for mi in mb_idx.tolist()])
+                    lv_m = bin_lrr[mb_idx]
+                    lv_m = lv_m[np.isfinite(lv_m)]
+                    macro_loc = _cauchy_segment_location(lv_m) if lv_m.size > 0 else 0.0
+                    if (not is_v) or fidx_all.size < 6:
+                        refined_entries.append((rk_e, s0_e, ch_e, s0_e, e0_e, fidx_all, is_v))
+                        continue
+                    fv_sub = fidx_all[f_valid[fidx_all]]
+                    if fv_sub.size < 6:
+                        refined_entries.append((rk_e, s0_e, ch_e, s0_e, e0_e, fidx_all, is_v))
+                        continue
+                    sc_ch = sig_10k.get(ch_e, 0.08)
+                    z_sub = fine_lrr[fv_sub] / sc_ch
+                    z0_sub = np.zeros_like(z_sub)
+                    p_sub = _pelt_joint(z_sub, z0_sub, z0_sub, pen_foc, min_seg=2)
+                    has_foc = False
+                    if len(p_sub) >= 2:
+                        for pa, pb in p_sub:
+                            n_pb = pb - pa
+                            if n_pb >= 2 and n_pb <= 12:
+                                sub_med = float(np.median(fine_lrr[fv_sub[pa:pb]]))
+                                if abs(sub_med - macro_loc) >= max(0.75, 5.0 * sc_ch / math.sqrt(float(n_pb))):
+                                    has_foc = True
+                                    break
+                    if not has_foc:
+                        refined_entries.append((rk_e, s0_e, ch_e, s0_e, e0_e, fidx_all, is_v))
+                    else:
+                        any_focal_split = True
+                        cur_pos = s0_e
+                        for si_p, (pa, pb) in enumerate(p_sub):
+                            sub_f = fv_sub[pa:pb]
+                            sub_s0 = cur_pos
+                            sub_e0 = e0_e if (si_p + 1 == len(p_sub)) else int(f_en[int(sub_f[-1])])
+                            cur_pos = sub_e0
+                            f_slice = fidx_all[(f_st[fidx_all] >= sub_s0) & (f_en[fidx_all] <= sub_e0)]
+                            refined_entries.append((rk_e, sub_s0, ch_e, sub_s0, sub_e0, f_slice if f_slice.size > 0 else sub_f, True))
+                if any_focal_split:
+                    depth_bins = fine_bins
+                    nb = nf_tot
+                    b_ch, b_st, b_en = f_ch, f_st, f_en
+                    bin_lrr = fine_lrr
+                    mapp_bin = f_mapp
+                    bin_ivs = [(b_ch[i], int(b_st[i]), int(b_en[i])) for i in range(nb)]
+                    snp_bin = _map_positions_to_intervals(het_ch_list, het_pos, bin_ivs)
+                    seg_entries = refined_entries
+
         if seg_entries:
             seg_meta = [(e[2], e[3], e[4]) for e in seg_entries]
             n_segs = len(seg_meta)
             bin_to_seg = np.full(nb, -1, dtype=np.int32)
-            seg_n_bins = np.zeros(n_segs, dtype=np.int32)
             seg_lrr = np.zeros(n_segs, dtype=np.float64)
             seg_w = np.zeros(n_segs, dtype=np.float64)
             seg_valid_run = np.zeros(n_segs, dtype=bool)
             for new_sid, ent in enumerate(seg_entries):
                 bidx = ent[5]
                 bin_to_seg[bidx] = new_sid
-                seg_n_bins[new_sid] = int(bidx.size)
                 seg_valid_run[new_sid] = ent[6]
                 lv = bin_lrr[bidx]
                 lv = lv[np.isfinite(lv)]
@@ -932,10 +1098,18 @@ def call_somatic(
                 for ri, r in enumerate(records):
                     ns = int(rec_new_sid[ri])
                     r["seg_id"] = ns if ns >= 0 else 0
-            # Exclude isolated 1-bin shards sandwiched between assembly gaps from driving purity/ploidy
+                sv_m_idx = [ri for ri, r in enumerate(records) if r.get("svtype")]
+                if sv_m_idx:
+                    m_chs = [records[ri].get("mate_chrom") or records[ri]["chrom"] for ri in sv_m_idx]
+                    m_p0s = np.array(
+                        [max(0, (int(records[ri]["mate_pos1"]) if records[ri]["svtype"] == "BND" else int(records[ri]["end1"])) - 1) for ri in sv_m_idx],
+                        dtype=np.int64,
+                    )
+                    m_sids = _map_positions_to_intervals(m_chs, m_p0s, seg_meta)
+                    for k_i, ri in enumerate(sv_m_idx):
+                        ms = int(m_sids[k_i])
+                        records[ri]["mate_seg_id"] = ms if ms >= 0 else records[ri]["seg_id"]
             mappable_seg = seg_valid_run.copy()
-            if int((seg_valid_run & (seg_n_bins >= 2)).sum()) >= 2:
-                mappable_seg &= (seg_n_bins >= 2)
         else:
             use_adaptive_seg = False
 
@@ -972,6 +1146,7 @@ def call_somatic(
         het_tdp = het_tdp[keep_h]
         het_talt = het_talt[keep_h]
     if not use_adaptive_seg:
+        depth_bins = _in_blocks(depth_bins)[0]
         b_sids_raw = np.array([b[0] for b in depth_bins], dtype=np.int32) if depth_bins else np.zeros(0, dtype=np.int32)
         mapp_bin_arg = mappable_seg[np.clip(b_sids_raw, 0, max(n_segs - 1, 0))] if (depth_bins and int(mappable_seg.sum()) >= 3) else None
         seg_lrr, seg_w, bin_lrr = _gc_correct_lrr(depth_bins, n_segs, mapp_bin_arg)
@@ -1138,15 +1313,127 @@ def call_somatic(
                 if ccf_v > 0.0:
                     fitted_set.add(rec_i)
         if purity > 0.0:
-            # Estimate CCF for PASS indels and any PASS SNV excluded from the ploidy-fit subset
+            def _flank_cn_for_del(ch_d: str, p0_d: int, e1_d: int, sid_default: int) -> tuple[float, int]:
+                c_in = float(tot_cn[sid_default])
+                best_c = c_in
+                best_m = max(1, int(n_maj[sid_default]))
+                cands: list[tuple[float, int]] = []
+                for probe_p in (max(0, p0_d - 2000), e1_d + 2000):
+                    for s_k, (sc, ss0, se0) in enumerate(seg_meta):
+                        if sc == ch_d and ss0 <= probe_p < se0:
+                            cands.append((float(tot_cn[s_k]), max(1, int(n_maj[s_k]))))
+                            break
+                if cands:
+                    best_c, best_m = max(cands, key=lambda x: x[0])
+                if best_c > c_in + 0.5:
+                    best_m = max(1, min(best_m, int(round(best_c - c_in))))
+                return best_c, best_m
+
+            def _fit_sv_ccf_mult(k_list: list[int], d_list: list[int], denom_list: list[float], max_mult: int) -> tuple[float, int]:
+                # Under infinite sites (matching ploidy._fit_snv_clones_bic), subclonal SVs (CCF < 1)
+                # arise post-CNV on m = 1 copy; m >= 2 arises pre-amplification on the clonal trunk (CCF = 1.0).
+                ratios1 = [
+                    (float(kv) / max(1.0, float(dv))) * den_v / max(purity, 1e-6)
+                    for kv, dv, den_v in zip(k_list, d_list, denom_list)
+                ]
+                w_sum_d = sum(max(1, dv) for dv in d_list)
+                c_hat1 = min(1.0, max(0.01, sum(rt * max(1, dv) for rt, dv in zip(ratios1, d_list)) / float(w_sum_d)))
+                if len(k_list) > 1:
+                    for g_i in range(40):
+                        c_try = 0.025 * (g_i + 1)
+                        ll_t = sum(
+                            kv * math.log(min(0.9999, max(1e-6, purity * c_try / max(den_v, 1e-4))))
+                            + max(0, dv - kv) * math.log1p(-min(0.9999, max(1e-6, purity * c_try / max(den_v, 1e-4))))
+                            for kv, dv, den_v in zip(k_list, d_list, denom_list)
+                        )
+                        ll_c = sum(
+                            kv * math.log(min(0.9999, max(1e-6, purity * c_hat1 / max(den_v, 1e-4))))
+                            + max(0, dv - kv) * math.log1p(-min(0.9999, max(1e-6, purity * c_hat1 / max(den_v, 1e-4))))
+                            for kv, dv, den_v in zip(k_list, d_list, denom_list)
+                        )
+                        if ll_t > ll_c:
+                            c_hat1 = c_try
+                best_ccf = c_hat1
+                best_mult = 1
+                best_ll = sum(
+                    kv * math.log(min(0.9999, max(1e-6, purity * c_hat1 / max(den_v, 1e-4))))
+                    + max(0, dv - kv) * math.log1p(-min(0.9999, max(1e-6, purity * c_hat1 / max(den_v, 1e-4))))
+                    for kv, dv, den_v in zip(k_list, d_list, denom_list)
+                )
+                m_cap = max(1, min(int(max_mult), 64))
+                if m_cap >= 2:
+                    m_cands = list(range(2, m_cap + 1)) if m_cap <= 12 else sorted({2, 3, 4, m_cap // 2, m_cap})
+                    for m_try in m_cands:
+                        ll_m = -0.35 * math.log(float(m_try))
+                        for kv, dv, den_v in zip(k_list, d_list, denom_list):
+                            p_m = min(0.9999, max(1e-6, purity * float(m_try) / max(den_v, 1e-4)))
+                            ll_m += kv * math.log(p_m) + max(0, dv - kv) * math.log1p(-p_m)
+                        if ll_m > best_ll:
+                            best_ll = ll_m
+                            best_ccf = 1.0
+                            best_mult = m_try
+                return min(1.0, max(0.0, best_ccf)), best_mult
+
+            id_to_ri = {r.get("id"): idx_r for idx_r, r in enumerate(records) if r.get("svtype") == "BND" and r.get("id")}
+            done_bnd: set[int] = set()
             for ri, r in enumerate(records):
-                if r["filter"] == "PASS" and (r["is_indel"] or ri not in fitted_set):
+                if r["filter"] != "PASS":
+                    continue
+                svt = r.get("svtype")
+                if svt == "BND":
+                    if ri in done_bnd:
+                        continue
+                    sid1 = r["seg_id"]
+                    den1 = purity * float(tot_cn[sid1]) + 2.0 * (1.0 - purity)
+                    ks = [int(r["t_alt"])]
+                    ds = [max(int(r["t_alt"]), int(r["dp"]))]
+                    dens = [den1]
+                    max_m = max(1, int(n_maj[sid1]))
+                    m_ri = id_to_ri.get(r.get("mate_id"))
+                    if m_ri is not None and m_ri != ri and records[m_ri]["filter"] == "PASS":
+                        r2 = records[m_ri]
+                        sid2 = r2["seg_id"]
+                        den2 = purity * float(tot_cn[sid2]) + 2.0 * (1.0 - purity)
+                        ks.append(int(r2["t_alt"]))
+                        ds.append(max(int(r2["t_alt"]), int(r2["dp"])))
+                        dens.append(den2)
+                        max_m = max(1, min(max_m, max(1, int(n_maj[sid2]))))
+                        ccf_b, mult_b = _fit_sv_ccf_mult(ks, ds, dens, max_m)
+                        r["ccf"] = r2["ccf"] = ccf_b
+                        r["mult"] = r2["mult"] = mult_b
+                        done_bnd.add(ri)
+                        done_bnd.add(m_ri)
+                    else:
+                        ccf_b, mult_b = _fit_sv_ccf_mult(ks, ds, dens, max_m)
+                        r["ccf"], r["mult"] = ccf_b, mult_b
+                        done_bnd.add(ri)
+                elif svt in ("DEL", "DUP", "INV"):
                     sid = r["seg_id"]
-                    denom = purity * float(tot_cn[sid]) + 2.0 * (1.0 - purity)
+                    if svt == "DEL":
+                        c_use, m_max = _flank_cn_for_del(r["chrom"], int(r["pos1"]) - 1, int(r["end1"]), sid)
+                    else:
+                        msid = int(r.get("mate_seg_id", sid))
+                        c_use = 0.5 * (float(tot_cn[sid]) + float(tot_cn[msid]))
+                        m_max = max(1, int(max(n_maj[sid], n_maj[msid])))
+                    denom = purity * c_use + 2.0 * (1.0 - purity)
+                    ccf_s, mult_s = _fit_sv_ccf_mult([int(r["t_alt"])], [max(int(r["t_alt"]), int(r["dp"]))], [denom], m_max)
+                    r["ccf"], r["mult"] = ccf_s, mult_s
+                elif r["is_indel"] or ri not in fitted_set:
+                    sid = r["seg_id"]
+                    is_mid_del = r["is_indel"] and (len(r["ref"]) - len(r["alt"]) >= 50)
+                    if is_mid_del:
+                        c_use, _ = _flank_cn_for_del(r["chrom"], int(r["pos1"]) - 1, int(r["pos1"]) - 1 + len(r["ref"]), sid)
+                    else:
+                        c_use = float(tot_cn[sid])
+                    denom = purity * c_use + 2.0 * (1.0 - purity)
                     ccf_raw = r["vaf"] * denom / max(purity, 1e-4)
                     mult = max(1, min(int(n_maj[sid]), int(round(ccf_raw)))) if not r["is_indel"] else 1
                     r["mult"] = mult
                     r["ccf"] = min(1.0, max(0.0, ccf_raw / float(mult)))
+
+    if purity <= 0.0:  # without a purity there is no telling how many of the tumor's cells have a variant
+        for r in records:
+            r["ccf"] = r["mult"] = None
 
     # 6. Write outputs atomically
     out_p.mkdir(parents=True, exist_ok=True)

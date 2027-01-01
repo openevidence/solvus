@@ -48,16 +48,32 @@ def _try_compile_and_link(cxx: str, code: str, extra_flags: list[str]) -> bool:
             return False
 
 
-def has_openmp(cxx: str) -> bool:
-    if sys.platform == "darwin" or os.environ.get("SOLVUS_DISABLE_OPENMP") == "1":
-        return False
+def openmp_flags(cxx: str) -> tuple[list[str], list[str]] | None:
+    """Flags to compile and to link with OpenMP, or None where there is none.
+
+    Apple's clang has no OpenMP runtime of its own; it uses LLVM's libomp, as Homebrew installs it."""
+    if os.environ.get("SOLVUS_DISABLE_OPENMP") == "1":
+        return None
+    ways = [(["-fopenmp"], ["-fopenmp"])]
+    if sys.platform == "darwin":
+        folders = [os.environ.get("SOLVUS_LIBOMP_DIR"), sys.prefix, "/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"]
+        if shutil.which("brew"):
+            r = subprocess.run(["brew", "--prefix", "libomp"], capture_output=True, text=True)
+            folders.insert(1, r.stdout.strip() if r.returncode == 0 else None)
+        for d in folders:
+            if d and os.path.isfile(os.path.join(d, "include", "omp.h")):
+                ways.append((["-Xpreprocessor", "-fopenmp", f"-I{d}/include"], [f"-L{d}/lib", f"-Wl,-rpath,{d}/lib", "-lomp"]))
     code = "#include <omp.h>\nint main() { return omp_get_max_threads() > 0 ? 0 : 1; }\n"
-    return _try_compile_and_link(cxx, code, ["-fopenmp"])
+    return next((w for w in ways if _try_compile_and_link(cxx, code, w[0] + w[1])), None)
 
 
 def probe_htslib(cxx: str) -> tuple[bool, str | None, str | None, list[str]]:
     if os.environ.get("SOLVUS_DISABLE_HTSLIB") == "1":
         return False, None, None, []
+    static = os.environ.get("SOLVUS_HTSLIB_DIR")
+    if static:  # made by scripts/build_htslib.sh, for wheels
+        libs = Path(static, "htslib_libs.txt").read_text(encoding="utf-8").split()
+        return True, os.path.join(static, "include"), os.path.join(static, "lib"), libs
     prefixes: list[str] = []
     for p in (os.environ.get("CONDA_PREFIX"), sys.prefix, "/usr/local", "/usr", "/opt/homebrew"):
         if p and p not in prefixes and os.path.isdir(p):
@@ -122,6 +138,8 @@ class SolvusBuildExt(build_ext):
         import pybind11
 
         cxx = _find_cxx()
+        # On macOS an extension leaves Python's own symbols to be found when it is loaded
+        shared = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
         # Ensure compiler respects our discovered C++20 compiler when default g++ is absent.
         if self.compiler.compiler_type == "unix":
             # Ensure setuptools 84+ uses the exact same discovered C++ compiler for probes, compile, and link.
@@ -129,8 +147,8 @@ class SolvusBuildExt(build_ext):
                 ("compiler_cxx", [cxx]),
                 ("compiler_so", [cxx, "-fPIC"]),
                 ("compiler_so_cxx", [cxx, "-fPIC"]),
-                ("linker_so", [cxx, "-shared"]),
-                ("linker_so_cxx", [cxx, "-shared"]),
+                ("linker_so", [cxx, *shared]),
+                ("linker_so_cxx", [cxx, *shared]),
             ):
                 if hasattr(self.compiler, attr):
                     cur = getattr(self.compiler, attr, None)
@@ -146,9 +164,11 @@ class SolvusBuildExt(build_ext):
                 if isinstance(vals, list):
                     setattr(self.compiler, attr, [v for v in vals if v not in ("-Wstrict-prototypes", "-fno-merge-constants")])
 
-        omp_ok = has_openmp(cxx)
+        openmp = openmp_flags(cxx)
+        if openmp is None:
+            print("[solvus build] warning: no OpenMP found, so SOLVUS will use one thread" + (" (brew install libomp)" if sys.platform == "darwin" else ""))
         hts_ok, hts_inc, hts_lib, hts_libs = probe_htslib(cxx)
-        print(f"[solvus build] cxx={cxx} openmp={omp_ok} htslib={hts_ok} (inc={hts_inc}, lib={hts_lib})")
+        print(f"[solvus build] cxx={cxx} openmp={openmp is not None} htslib={hts_ok} (inc={hts_inc}, lib={hts_lib})")
         if not hts_ok and os.environ.get("SOLVUS_ALLOW_NO_HTSLIB") != "1":
             raise RuntimeError(
                 "SOLVUS requires htslib development headers and library (libhts) to build the C++20 "
@@ -162,14 +182,17 @@ class SolvusBuildExt(build_ext):
         for ext in self.extensions:
             ext.include_dirs.append(pybind11.get_include())
             ext.include_dirs.append(str(Path(__file__).resolve().parent / "src"))
-            compile_args = ["-std=c++20", "-O3", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"]
+            compile_args = ["-std=c++20", "-O3", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-Wall", "-Wextra", "-fvisibility=hidden"]
+            if os.environ.get("SOLVUS_WERROR") == "1":  # for our own checks: a newer compiler may warn of more
+                compile_args.append("-Werror")
             link_args: list[str] = []
             if sys.platform == "darwin":
-                compile_args.extend(["-stdlib=libc++", "-mmacosx-version-min=11.0"])
-                link_args.extend(["-stdlib=libc++", "-mmacosx-version-min=11.0"])
-            if omp_ok:
-                compile_args.append("-fopenmp")
-                link_args.append("-fopenmp")
+                oldest = "-mmacosx-version-min=" + os.environ.get("MACOSX_DEPLOYMENT_TARGET", "11.0")
+                compile_args.extend(["-stdlib=libc++", oldest])
+                link_args.extend(["-stdlib=libc++", oldest, "-undefined", "dynamic_lookup"])
+            if openmp is not None:
+                compile_args.extend(openmp[0])
+                link_args.extend(openmp[1])
                 pref_lib = os.path.join(sys.prefix, "lib")
                 if sys.platform.startswith("linux") and os.path.isdir(pref_lib):
                     link_args.append(f"-Wl,-rpath,{pref_lib}")
@@ -183,12 +206,11 @@ class SolvusBuildExt(build_ext):
                         if "chtslib" in lb:
                             if sys.platform.startswith("linux"):
                                 link_args.append("-Wl,--allow-shlib-undefined")
-                            elif sys.platform == "darwin":
-                                link_args.extend(["-undefined", "dynamic_lookup"])
                     else:
                         ext.libraries.append(lb)
-                if sys.platform.startswith("linux") or sys.platform == "darwin":
+                if not os.environ.get("SOLVUS_HTSLIB_DIR"):
                     link_args.append(f"-Wl,-rpath,{hts_lib}")
+            link_args.append("-Wl,-x" if sys.platform == "darwin" else "-Wl,-s")
             ext.extra_compile_args = compile_args
             ext.extra_link_args = link_args
 

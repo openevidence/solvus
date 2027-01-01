@@ -4,6 +4,7 @@
 // A molecule shows an inherited allele with odds against every change: those of the kind of repeat, its copies and the
 // molecule's trust. How far single places stray from that is told by gap_spread.hpp.
 #include <memory>
+#include <span>
 
 #include "solvus_core/gap_reads.hpp"
 
@@ -51,7 +52,7 @@ GAP_INLINE float quick_exp(float x) {
     return y * s;
 }
 // Neighbours that are out of order share their weighted mean
-inline void put_in_order(std::vector<double>& f, const std::vector<double>& weight, bool falling) {
+inline void put_in_order(std::span<double> f, std::span<const double> weight, bool falling) {
     struct Pool {
         double mean, weight;
         size_t n;
@@ -249,7 +250,7 @@ struct Laws {
     Table<float> odds{{2, kContexts, kCopies, kTiers + 1, kSteps}, 0.f};  // of every change against none
     Table<float> log_all{{2, kContexts, kCopies, kTiers + 1}, 0.f};       // logarithm of one and all odds
     Table<double> usage{{2, kKinds, kTiers}, 0.};   // share of the molecules in each tier
-    double junk[2][kKin], junk_errors = .1;         // share of the molecules that do not belong here, by looks, and their errors per base
+    double junk[2][kKin], junk_errors = .1;  // misplaced molecules, and their errors
     double looks[2][kKin], strange[2][kKin];        // how common each look is among all molecules, and among those
     double born[kKinds][kCopies], turnover[kKinds][kCopies];  // how often an inherited copy differs from the reference; expected changes
     double favour[kKinds][kCopies];                 // new gaps against inherited ones
@@ -262,7 +263,7 @@ struct Laws {
     double leak = 0;                                // share of the tumour's DNA in the normal, as the single bases tell
     double spliced = 0;                             // molecules without an intron for every long deletion, if new ones were as common as inherited ones
     double mistake[kElsewhere][kMistakes];          // places with such a gap for every position of the genome, by how many reads there belong to no one place and by how often molecules show it
-    double share[kShares], alike[2][kShares];       // how common each share is among new alleles; rate of what looks new in both libraries, in repeats and outside
+    double share[kShares], alike[2][kShares], damage[kShares];
 
     Laws() {
         for (auto& a : junk) std::fill(a, a + kKin, 1e-3);
@@ -276,6 +277,7 @@ struct Laws {
         for (auto& a : mistake) std::fill(a, a + kMistakes, 1e-9);
         std::fill(hidden, hidden + kShares, 1e-3 / kShares);
         for (auto& a : alike) std::fill(a, a + kShares, 1e-4 / kShares);
+        std::fill(damage, damage + kShares, 1e-7 / kShares);
         settle_turnover();
     }
     void settle_turnover() {  // changes back and forth hide one another in a repeat that changes by steps

@@ -40,8 +40,8 @@ def test_v011_venter_n23_small_c_and_split_aneuploid():
 
 
 def test_v011_tin_small_indel_recall(tmp_path):
-    """RC4 Blocker 1 guard: gap_model.hpp must not prune (ref, ref) on un-leaked q.of_normal when law_.leak > 0.
-    Fails on d1ddc56b (15% TiN: 8/15, 30% TiN: 2/15); passes on RC4 (>=14/15 and >=9/15 with 0 FPs)."""
+    """gap_model.hpp must not prune (ref, ref) on un-leaked q.of_normal when law_.leak > 0.
+    At least 14 of 15 at 15% tumour in normal and 9 of 15 at 30%, with no false call."""
     for tin, min_ind in ((0.15, 13), (0.30, 8)):
         sub = tmp_path / f"tin_{int(round(tin * 100))}"
         sub.mkdir()
@@ -190,10 +190,3 @@ int main() {
     out_o3 = subprocess.check_output([str(bin_o3)], text=True).strip()
     out_ub = subprocess.check_output([str(bin_ub)], text=True).strip()
     assert out_o3 == "PASS_PARITY=200" and out_ub == "PASS_PARITY=200"
-
-
-def test_v011_manifest_includes_c3_tsv():
-    """Blocker 2 guard: MANIFEST.in must ship docs/c3_v011_literal_classification.tsv in PyPI sdist."""
-    repo_root = Path(__file__).resolve().parents[1]
-    mf = (repo_root / "MANIFEST.in").read_text()
-    assert "docs/c3_v011_literal_classification.tsv" in mf

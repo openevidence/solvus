@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solvus"
-version = "0.16.0"
+version = "0.17.0"
 description = "Zero-tuning joint somatic variant, allele-specific copy-number, purity/ploidy, clonal structure, duplex ctDNA, and single-cell CNV caller."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
     { name = "Alexander Tarashansky", email = "alec@openevidence.com" },
 ]
@@ -40,6 +40,12 @@ dependencies = [
 [project.optional-dependencies]
 bam = ["pysam>=0.21"]
 dev = ["pytest>=7.0", "pysam>=0.21"]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/solvus"
+Repository = "https://github.com/openevidence/solvus"
+Issues = "https://github.com/openevidence/solvus/issues"
+Changelog = "https://github.com/openevidence/solvus/blob/main/CHANGELOG.md"
 
 [project.scripts]
 solvus = "solvus.cli:main"

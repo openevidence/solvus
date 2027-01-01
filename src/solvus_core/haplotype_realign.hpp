@@ -37,7 +37,7 @@ constexpr int kMinClipLen = 15;
 constexpr int kMinClipIndelLen = 15;
 constexpr int kClipSeedLen = 16;
 // Maximum structural deletion length discovered via supplementary (SA) split alignments and discordant pairs.
-constexpr int kMaxSvDelLen = 2000;
+constexpr int kMaxSvDelLen = 100000;
 // Minimum unique non-overlapping query bases required on each side of a split-read deletion junction.
 constexpr int kMinSvQueryUnique = 10;
 
