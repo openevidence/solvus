@@ -1068,7 +1068,7 @@ class Model : public Beforehand {
     Model(std::vector<Bin> bins, const Labels& labels, Hints hints, int threads) : map_(std::move(bins)), hints_(std::move(hints)), threads_(threads) {
         has_normal = hints_.has_normal;
         for (int v = 0; v < 3; ++v) law.wrong_label[v] = std::clamp((static_cast<double>(labels.wrong[v]) + 1) / (static_cast<double>(labels.wrong[v] + labels.right[v]) + 100), 1e-5, .3);
-        map_.learn(law.wrong_label);
+        map_.learn(law.wrong_label, threads_);
         unlisted = hints_.unlisted;
     }
 
@@ -1094,6 +1094,7 @@ class Model : public Beforehand {
     struct { std::array<double, kShares> told{}, any{}; double met_told = 1, met_any = 1, as_told = .5; } origin_;  // met: chance to see one, on average
 
     CopyMap map_;
+    std::vector<size_t> order_;  // in which the places learned from are gone through
     Hints hints_;
     int threads_;
     Stands stands_;
@@ -1104,7 +1105,7 @@ class Model : public Beforehand {
         s.lost = std::any_of(hints_.lost.begin(), hints_.lost.end(), [&](const Span& x) { return x.chrom == s.window->chrom && x.from <= s.window->from && s.window->from < x.to; });
     }
     template <class F>
-    void each(size_t n, F&& body) const {  // body(number, thread's own, number of the thread)
+    void each(F&& body) const {  // body(number of a place, thread's own, number of the thread)
         NOISE_OMP(omp parallel num_threads(threads_)) {
 #ifdef _OPENMP
             const int thread = omp_get_thread_num();
@@ -1112,13 +1113,40 @@ class Model : public Beforehand {
             const int thread = 0;
 #endif
             Preparer p;
-            NOISE_OMP(omp for schedule(dynamic, 16))
-            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) body(static_cast<size_t>(i), p, static_cast<size_t>(thread));
+            NOISE_OMP(omp for schedule(dynamic, 1))
+            for (int64_t i = 0; i < static_cast<int64_t>(order_.size()); ++i) body(order_[static_cast<size_t>(i)], p, static_cast<size_t>(thread));
         }
     }
-    static Counts& together(std::vector<Counts>& counts) {
-        for (size_t t = 1; t < counts.size(); ++t) counts[0] += counts[t];
+    Counts& together(std::vector<Counts>& counts) const {
+        constexpr int64_t kParts = 64;  // INFRA: of the tables, added up side by side
+        NOISE_OMP(omp parallel for schedule(static) num_threads(threads_))
+        for (int64_t part = 0; part <= kParts; ++part)
+            for (size_t t = 1; t < counts.size(); ++t) part < kParts ? counts[0].add_tables(counts[t], part, kParts) : counts[0].add_rest(counts[t]);
         return counts[0];
+    }
+    void clear(std::vector<Counts>& counts) const {
+        NOISE_OMP(omp parallel for schedule(static) num_threads(threads_))
+        for (size_t t = 0; t < counts.size(); ++t) counts[t] = Counts();
+    }
+    template <size_t n>
+    struct Sums {
+        std::array<double, n> v{};
+        Sums& operator+=(const Sums& o) {
+            for (size_t k = 0; k < n; ++k) v[k] += o.v[k];
+            return *this;
+        }
+    };
+    // f(x, sums) for every x. The sums of many are made in blocks, and do not depend on the number of threads
+    template <size_t n, class T, class F>
+    std::array<double, n> sum_over(const std::vector<T>& of, F&& f) const {
+        if (of.size() <= size_t{1} << 17) {  // INFRA: fewer are added up sooner than threads are woken
+            Sums<n> sum;
+            for (const T& x : of) f(x, sum.v);
+            return sum.v;
+        }
+        return noise::block_sum(static_cast<int64_t>(of.size()), threads_, Sums<n>{}, [&](int64_t from, int64_t to, Sums<n>& sum) {
+            for (int64_t i = from; i < to; ++i) f(of[static_cast<size_t>(i)], sum.v);
+        }).v;
     }
     void first_laws(std::vector<Site>& site, std::vector<Counts>& counts);
     static constexpr double kAsKnown = 3, kUnstableRate = .5, kUnstableScale = 4.8, kUnstablePrior = 1e-4, kUnstableShape = 8;
@@ -1198,8 +1226,12 @@ inline void Model::learn(const std::vector<Window>& windows) {
         law.tabulate();
         return;
     }
+    // A place in a pile-up takes as long as thousands of others: these are begun first
+    order_.resize(of.size());
+    std::iota(order_.begin(), order_.end(), size_t{0});
+    std::stable_sort(order_.begin(), order_.end(), [&](size_t a, size_t b) { return of[a]->molecule.size() > of[b]->molecule.size(); });
     std::vector<Site> site(of.size());
-    each(of.size(), [&](size_t i, Preparer& p, size_t) { site[i] = p.alleles(*of[i]); });
+    each([&](size_t i, Preparer& p, size_t) { site[i] = p.alleles(*of[i]); });
     std::array<std::array<std::array<double, kCopies>, kKinds>, Sampler::kStates> weight{};
     for (const Window* w : of) weight[static_cast<size_t>(w->sort / kCopies / kKinds)][static_cast<size_t>(w->sort / kCopies % kKinds)][static_cast<size_t>(w->sort % kCopies)] = w->weight;
     for (size_t c = 0; c < kKinds; ++c)
@@ -1251,8 +1283,8 @@ inline double Model::learn_from(bool all_is_new, const Counts& first, std::vecto
         const bool more = round >= first_more, last = round == kRounds;
         law.tabulate();
         spread.tabulate(law, threads_);
-        for (Counts& c : counts) c = Counts();
-        each(site.size(), [&](size_t i, Preparer&, size_t thread) {
+        clear(counts);
+        each([&](size_t i, Preparer&, size_t thread) {
             const Case c(*this, site[i], more);
             if (!last) c.teach(counts[thread]);
             verdict[i] = c.verdict;
@@ -1286,7 +1318,7 @@ inline double Model::learn_from(bool all_is_new, const Counts& first, std::vecto
         Learner::odds(law, as_the_normal ? t.as_the_normal() : t, stands_, threads_);
         misplaced(t);
         law.no_labels = (Counts::part(t.unlabelled) + .5) / (Counts::part(t.split) + 300);
-        each(site.size(), [&](size_t i, Preparer&, size_t) { settle(site[i]); });
+        each([&](size_t i, Preparer&, size_t) { settle(site[i]); });
     }
     return log_p;
 }
@@ -1317,7 +1349,7 @@ inline void Model::first_laws(std::vector<Site>& site, std::vector<Counts>& coun
         }
     };
     const auto cell = [](int quality, const Molecule& m) { return static_cast<size_t>(quality * kLooks + m.look); };
-    each(site.size(), [&](size_t i, Preparer& p, size_t) {
+    each([&](size_t i, Preparer& p, size_t) {
         const Site& s = site[i];
         if (s.window->long_gap) return;
         const auto weight = static_cast<int64_t>(s.weight);
@@ -1340,7 +1372,7 @@ inline void Model::first_laws(std::vector<Site>& site, std::vector<Counts>& coun
     std::vector<int64_t>().swap(all.v);
     std::vector<int64_t>().swap(changed.v);
     counts.resize(static_cast<size_t>(threads_));
-    each(site.size(), [&](size_t i, Preparer& p, size_t thread) {
+    each([&](size_t i, Preparer& p, size_t thread) {
         Site& s = site[i];
         Counts& t = counts[thread];
         const int64_t weight = s.window->long_gap ? 0 : Counts::whole(s.weight);
@@ -1680,13 +1712,12 @@ inline void Model::rates(const std::vector<Site>& site, const std::vector<Verdic
         }
     }
     for (int it = 0; it < 200; ++it) {
-        double sum[kShares] = {};
-        for (const Copy& x : copy) {
+        const auto sum = sum_over<kShares>(copy, [&](const Copy& x, auto& to) {
             double all = x.inherited;
-            for (int k = 0; k < kShares; ++k) all += law.hidden[k] * x.by[k];
-            for (int k = 0; k < kShares; ++k) sum[k] += x.weight * law.hidden[k] * x.by[k] / all;
-        }
-        for (int k = 0; k < kShares; ++k) law.hidden[k] = std::clamp((sum[k] + 1. / kShares) / looked, 1e-9, .1);
+            for (size_t k = 0; k < kShares; ++k) all += law.hidden[k] * x.by[k];
+            for (size_t k = 0; k < kShares; ++k) to[k] += x.weight * law.hidden[k] * x.by[k] / all;
+        });
+        for (int k = 0; k < kShares; ++k) law.hidden[k] = std::clamp((sum[static_cast<size_t>(k)] + 1. / kShares) / looked, 1e-9, .1);
     }
     double long_ones = 0;
     for (int n = kLeastIntron; n <= kLongestGap + 500; ++n) long_ones += std::exp(law.inherited.log_any_size(-n));
@@ -1970,7 +2001,7 @@ inline void Model::how_uneven(const std::vector<Site>& site, const std::vector<V
     };
     std::vector<std::vector<One>> seen_by(static_cast<size_t>(threads_));
     std::vector<Silent> silent_by(static_cast<size_t>(threads_), Silent(outside + static_cast<size_t>(kKinds * kCopies)));
-    each(site.size(), [&](size_t i, Preparer&, size_t thread) {
+    each([&](size_t i, Preparer&, size_t thread) {
         const Site& s = site[i];
         const Verdict& v = verdict[i];
         const double w = s.weight * (1 - posterior(v));  // what comes from a new allele, its own errors included, is no measure of the usual one
@@ -2146,24 +2177,24 @@ inline void Model::what_is_alike(const std::vector<Site>& site, const std::vecto
     }
     const double start[kCauses] = {.1 * law.rate / kShares, .1 * law.rate / kShares};
     for (int it = 0; it < 1000; ++it) {
-        double sum[kCauses][kShares] = {}, total = 0, moved = 0;
-        for (const One& x : one) {
+        double total = 0, moved = 0;
+        const auto sum = sum_over<kCauses * kShares>(one, [&](const One& x, auto& to) {
             double p = x.other;
             for (size_t c = 0; c < kCauses; ++c)
-                for (int k = 0; k < kShares; ++k) p += law.alike[c][k] * x.by[c][k];
+                for (size_t k = 0; k < kShares; ++k) p += law.alike[c][k] * x.by[c][k];
             for (size_t c = 0; c < kCauses; ++c)
-                for (int k = 0; k < kShares; ++k) sum[c][k] += x.weight * law.alike[c][k] * x.by[c][k] / p;
-        }
+                for (size_t k = 0; k < kShares; ++k) to[c * kShares + k] += x.weight * law.alike[c][k] * x.by[c][k] / p;
+        });
         for (size_t c = 0; c < kCauses; ++c)
             for (int k = 0; k < kShares; ++k) {
                 double z = 1e-3, e = 1e-3 / start[c];
                 for (int d = -1; d <= 1; ++d)
                     if (k + d >= 0 && k + d < kShares) {
-                        z += (d ? .5 : 1) * sum[c][k + d];
+                        z += (d ? .5 : 1) * sum[c * kShares + static_cast<size_t>(k + d)];
                         e += (d ? .5 : 1) * chances[c];
                     }
                 moved += std::fabs(z / e - law.alike[c][k]) * chances[c];
-                total += sum[c][k];
+                total += sum[c * kShares + static_cast<size_t>(k)];
                 law.alike[c][k] = z / e;
             }
         if (moved < 1e-3 * (1 + total)) break;
@@ -2198,21 +2229,21 @@ inline void Model::what_is_damaged(const std::vector<Site>& site, const std::vec
     }
     const double start = .1 * law.rate / kShares;
     for (int it = 0; it < 1000; ++it) {
-        double sum[kShares] = {}, total = 0, moved = 0;
-        for (const One& x : one) {
+        double total = 0, moved = 0;
+        const auto sum = sum_over<kShares>(one, [&](const One& x, auto& to) {
             double p = x.other;
-            for (int k = 0; k < kShares; ++k) p += law.damage[k] * x.by[k];
-            for (int k = 0; k < kShares; ++k) sum[k] += x.weight * x.proof * law.damage[k] * x.by[k] / p;
-        }
+            for (size_t k = 0; k < kShares; ++k) p += law.damage[k] * x.by[k];
+            for (size_t k = 0; k < kShares; ++k) to[k] += x.weight * x.proof * law.damage[k] * x.by[k] / p;
+        });
         for (int k = 0; k < kShares; ++k) {
             double z = 1e-3, e = 1e-3 / start;
             for (int d = -1; d <= 1; ++d)
                 if (k + d >= 0 && k + d < kShares) {
-                    z += (d ? .5 : 1) * sum[k + d];
+                    z += (d ? .5 : 1) * sum[static_cast<size_t>(k + d)];
                     e += (d ? .5 : 1) * chances;
                 }
             moved += std::fabs(z / e - law.damage[k]) * chances;
-            total += sum[k];
+            total += sum[static_cast<size_t>(k)];
             law.damage[k] = z / e;
         }
         if (moved < 1e-3 * (1 + total)) break;

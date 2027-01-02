@@ -163,6 +163,7 @@ class Blocks {
   public:
     static constexpr size_t kSize = size_t{1} << 21;
     using Block = std::unique_ptr<uint8_t[]>;
+    explicit Blocks(size_t most = 48) : most_(most) {}
     Block take() {
         const std::scoped_lock lock(guard_);
         if (free_.empty()) return Block(new uint8_t[kSize]);
@@ -174,7 +175,7 @@ class Blocks {
     void give(std::vector<Block>& used) {
         {
             const std::scoped_lock lock(guard_);
-            while (!used.empty() && free_.size() < 48) {
+            while (!used.empty() && free_.size() < most_) {
                 free_.push_back(std::move(used.back()));
                 used.pop_back();
             }
@@ -183,6 +184,7 @@ class Blocks {
     }
 
   private:
+    size_t most_;  // kept for the next tile
     std::mutex guard_;
     std::vector<Block> free_;
 };
@@ -718,11 +720,40 @@ class Tile {
         std::sort(cut.begin(), cut.end(), [](const Cut& a, const Cut& b) { return std::tie(a.at, a.behind) < std::tie(b.at, b.behind); });
         std::vector<End> open;
         std::vector<Joint> found;  // gaps that are no long ones
+        // What follows at every end is compared with the reference on its own, with the help of threads that wait; what it
+        // means is then told in order
+        std::vector<std::pair<size_t, size_t>> together;
         for (size_t i = 0, j; i < cut.size(); i = j) {
             for (j = i; j < cut.size() && cut[j].at == cut[i].at && cut[j].behind == cut[i].behind;) ++j;
-            if (j - i < 2) continue;
-            for (End& e : ends_of(cut.begin() + static_cast<ptrdiff_t>(i), cut.begin() + static_cast<ptrdiff_t>(j)))
-                if (!explain(e, found)) open.push_back(std::move(e));
+            if (j - i >= 2) together.emplace_back(i, j);
+        }
+        constexpr size_t kPage = 1024, kPart = 16;  // INFRA: places whose ends are held, and those of a task
+        for (size_t page = 0; page < together.size(); page += kPage) {
+            const size_t count = std::min(kPage, together.size() - page);
+            std::vector<std::vector<std::pair<End, clips::Best>>> ends(count);
+            std::exception_ptr failure;
+            for (size_t from = 0; from < count; from += kPart) {
+                NOISE_OMP(omp task firstprivate(from) shared(ends, failure, cut, together) if (count > kPart))
+                {
+                    try {
+                        for (size_t k = from; k < std::min(count, from + kPart); ++k) {
+                            const auto [i, j] = together[page + k];
+                            for (End& e : ends_of(cut.begin() + static_cast<ptrdiff_t>(i), cut.begin() + static_cast<ptrdiff_t>(j))) {
+                                const clips::Best fit = compared(e);
+                                ends[k].emplace_back(std::move(e), fit);
+                            }
+                        }
+                    } catch (...) {
+                        NOISE_OMP(omp critical(gap_ends))
+                        failure = std::current_exception();
+                    }
+                }
+            }
+            NOISE_OMP(omp taskwait)
+            if (failure) std::rethrow_exception(failure);
+            for (auto& place : ends)
+                for (auto& [e, fit] : place)
+                    if (!explain(e, fit, found)) open.push_back(std::move(e));
         }
         for (Cut& c : cut)
             for (const Joint& x : found) {
@@ -801,12 +832,14 @@ class Tile {
 
     // Whether one gap explains all that follows at an end. Along every diagonal of what follows against the reference: from
     // which base on they agree, and how much better than by chance
-    bool explain(const End& e, std::vector<Joint>& found) {
+    clips::Best compared(const End& e) const {
+        clips::Best fit;
+        clips::Range(static_cast<int>(e.says.size()), kClipGap, kFar).visit(e.says, ref_.code.data(), width_, e.at, e.behind, fit);
+        return fit;
+    }
+    bool explain(const End& e, const clips::Best& found_fit, std::vector<Joint>& found) {
         const float kThousand = static_cast<float>(std::log(1000.));
         const int p = e.at;
-        clips::Best found_fit;
-        clips::Range(static_cast<int>(e.says.size()), kClipGap, kFar)
-            .visit(e.says, ref_.code.data(), width_, p, e.behind, found_fit);
         const auto& best = found_fit.best;
         const auto& second = found_fit.second;
         if (!best.diagonal || best.gain < kThousand + std::max(0.f, second.gain)) return false;
@@ -2532,7 +2565,7 @@ class Reader {
     // asked: for every chromosome the intervals that are to be looked at, in order and apart from each other
     // doubtful: bases at which molecules are to be counted by copy, in order
     Reader(std::string tumour, std::string normal, std::string fasta, std::vector<std::vector<Interval>> asked, const Known& known, const Known& doubtful, int threads)
-        : tumour_(std::move(tumour)), normal_(std::move(normal)), fasta_(std::move(fasta)), asked_(std::move(asked)), known_(known), doubtful_(doubtful), threads_(std::max(1, threads)), tile_(tiles_of(asked_)), opened_{Alignments(tumour_, fasta_), Alignments(normal_, fasta_)} {
+        : tumour_(std::move(tumour)), normal_(std::move(normal)), fasta_(std::move(fasta)), asked_(std::move(asked)), known_(known), doubtful_(doubtful), threads_(std::max(1, threads)), tile_(tiles_of(asked_)), opened_{Alignments(tumour_, fasta_), Alignments(normal_, fasta_)}, memory_(8 * static_cast<size_t>(lanes())) {
         base.resize(doubtful.size());
     }
 
@@ -2555,7 +2588,7 @@ class Reader {
     std::vector<SvJunctionObs> sv_obs;
     std::vector<uint64_t> sv_tumour_molecules;  // by contig, in the order of the intervals'
     bool complete = true;  // whether kept_pending holds every window that stands out
-    std::vector<Pending> kept_pending;
+    std::vector<std::vector<Pending>> kept_pending;  // by tile
     double spliced() const {  // long deletions that end like introns, beyond those that do by chance
         double n = 0;
         for (int ways = 1; ways <= kWays; ++ways) n += static_cast<double>(gone_[1][static_cast<size_t>(ways)]) - static_cast<double>(gone_[0][static_cast<size_t>(ways)]) * ends_by_chance(ways) / (1 - ends_by_chance(ways));
@@ -2566,30 +2599,52 @@ class Reader {
     // stand out, with weight 0
     std::vector<Window> sample() {
         Sampler sampler;
-        std::vector<Pending> pending;
-        std::mutex guard;
-        size_t actual = 0;
-        const auto taken = [&](const Window& w) { return sampler.takes(w.sort, w.zeros); };
-        const auto tidy = [&] {
-            size_t standing = 0;
-            for (const Pending& x : pending) standing += x.key().stands_out;
-            complete = complete && standing <= kKept;
-            std::erase_if(pending, [&](const Pending& x) { return !taken(x.key()) && !(complete && x.key().stands_out); });
+        struct Held {
+            std::vector<Pending> standing, other;  // out from the errors of their place, and not
         };
-        each_tile([&](Worker& w, const Span& s) {
+        std::vector<Held> held(tile_.size());
+        std::mutex guard;
+        std::atomic<bool> all{true};
+        size_t standing = 0, others = 0, tidied = 0;
+        const auto taken = [&](const Pending& x) { return sampler.takes(x.key().sort, x.key().zeros); };
+        const auto tidy = [&] {
+            others = 0;
+            for (Held& x : held) {
+                std::erase_if(x.other, [&](const Pending& y) { return !taken(y); });
+                if (!complete) std::erase_if(x.standing, [&](const Pending& y) { return !taken(y); });
+                others += x.other.size() + (complete ? 0 : x.standing.size());
+            }
+            tidied = others;
+        };
+        bool stale = false;  // whether some of them are no longer wanted
+        // An order that does not depend on when each tile was done
+        const auto before = [](const Pending& a, const Pending& b) {
+            const Window &wa = a.key(), &wb = b.key();
+            return std::make_tuple(wa.chrom, wa.from, wa.to, wa.stands_out, a.seq()) <
+                   std::make_tuple(wb.chrom, wb.from, wb.to, wb.stands_out, b.seq());
+        };
+        each_tile([&](Worker& w, size_t at) {
+            const Span& s = tile_[at];
             Told t;
             Tile(s, asked_[static_cast<size_t>(s.chrom)], known_, doubtful_, w, memory_).tell(&sampler, t);
-            std::vector<Pending> batch;
-            batch.reserve(t.window.size());
-            for (uint32_t idx = 0; idx < t.window.size(); ++idx) batch.emplace_back(std::move(t.window[idx]), idx);
-            const std::scoped_lock lock(guard);
-            for (Pending& x : batch) {
-                actual += x.key().stands_out;
-                if (taken(x.key()) || (complete && x.key().stands_out)) pending.push_back(std::move(x));
+            Held mine;
+            size_t stood = 0;
+            for (uint32_t idx = 0; idx < t.window.size(); ++idx) {
+                Pending x(std::move(t.window[idx]), idx);
+                const bool stands = x.key().stands_out;
+                stood += stands;
+                if (taken(x) || (stands && all.load(std::memory_order_relaxed))) (stands ? mine.standing : mine.other).push_back(std::move(x));
             }
-            const bool discard = complete && actual > kKept;
+            std::sort(mine.standing.begin(), mine.standing.end(), before);
+            std::sort(mine.other.begin(), mine.other.end(), before);
+            const std::scoped_lock lock(guard);
+            standing += stood;
+            others += mine.other.size() + (complete ? 0 : mine.standing.size());
+            held[at] = std::move(mine);
+            const bool discard = complete && standing > most_kept();
             if (discard) {
                 complete = false;
+                all.store(false, std::memory_order_relaxed);
                 sampler.sample_only.store(true, std::memory_order_relaxed);
             }
             bins.insert(bins.end(), t.bin.begin(), t.bin.end());
@@ -2605,103 +2660,68 @@ class Reader {
             if (sv_tumour_molecules.empty()) sv_tumour_molecules.resize(asked_.size());
             sv_tumour_molecules[static_cast<size_t>(s.chrom)] += t.sv_tumour_molecules;
             sv_obs.insert(sv_obs.end(), t.sv_obs.begin(), t.sv_obs.end());
-            // Every entry still satisfies the selection predicate unless
-            // its threshold or the one-pass requirement has changed.
-            if (sampler.consume_changes() || discard) tidy();
+            // Every entry is still wanted unless a threshold or the one-pass requirement has changed.
+            // Going through all of them costs the others their turn, so it waits until they have grown by an eighth
+            stale = sampler.consume_changes() || stale;
+            if (discard || (stale && 8 * others > 9 * tidied)) {
+                tidy();
+                stale = false;
+            }
         });
         memory_.clear();
-        tidy();
-        // Sort pending deterministically BEFORE unpacking so window order is
-        // completely independent of worker tile-completion timing.
-        std::sort(pending.begin(), pending.end(), [](const Pending& a, const Pending& b) {
-            const Window &wa = a.key(), &wb = b.key();
-            return std::make_tuple(wa.chrom, wa.from, wa.to, wa.stands_out, a.seq()) <
-                   std::make_tuple(wb.chrom, wb.from, wb.to, wb.stands_out, b.seq());
-        });
-        std::vector<Window> out;
+        // The windows to learn from, and those that stand out if all of them are held, still by tile
+        std::vector<std::vector<Window>> learn(held.size());
         kept_pending.clear();
-        if (complete) {
-            size_t n_so = 0;
-            for (const Pending& x : pending) n_so += x.key().stands_out;
-            kept_pending.reserve(n_so);
-        }
-        for (Pending& x : pending) {
-            const bool is_taken = taken(x.key());
-            const bool keep_so = complete && x.key().stands_out;
-            if (is_taken && keep_so) {
-                Window w = x.open_copy();
+        kept_pending.resize(held.size());
+        NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(threads_))
+        for (size_t at = 0; at < held.size(); ++at) {
+            const auto open = [&](Pending& x, bool keep) {
+                Window w = keep ? x.open_copy() : std::move(x).open();
                 w.weight = std::ldexp(1.0, sampler.need(w.sort));
-                out.push_back(std::move(w));
-                kept_pending.push_back(std::move(x));
-            } else if (is_taken) {
-                Window w = std::move(x).open();
-                w.weight = std::ldexp(1.0, sampler.need(w.sort));
-                out.push_back(std::move(w));
-            } else if (keep_so) {
-                kept_pending.push_back(std::move(x));
-            }
+                learn[at].push_back(std::move(w));
+            };
+            for (Pending& x : held[at].other)
+                if (taken(x)) open(x, false);
+            for (Pending& x : held[at].standing)
+                if (taken(x)) open(x, complete);
+            if (complete) kept_pending[at] = std::move(held[at].standing);
+            held[at] = Held();
         }
-        std::vector<Pending>().swap(pending);
+        if (!complete) kept_pending.clear();
+        std::vector<Window> out;
+        for (auto& tile : learn) {
+            std::move(tile.begin(), tile.end(), std::back_inserter(out));
+            std::vector<Window>().swap(tile);
+        }
+        std::stable_sort(out.begin(), out.end(), [](const Window& a, const Window& b) { return std::tie(a.chrom, a.from, a.to, a.stands_out) < std::tie(b.chrom, b.from, b.to, b.stands_out); });
         trim_heap_pages();
         std::sort(bins.begin(), bins.end(), [](const Bin& a, const Bin& b) { return std::tie(a.chrom, a.at, a.block) < std::tie(b.chrom, b.at, b.block); });
         return out;
     }
 
-    // every window that stands out, tile by tile (preserved for C++ unit test compatibility)
+    // Every window that stands out, tile by tile: use(number of the tile, windows), for several tiles at a time. The tile's
+    // own memory has been given back by then
     template <class F>
     void read_again(F&& use) {
-        each_tile([&](Worker& w, const Span& s) {
+        each_tile([&](Worker& w, size_t at) {
             Told t;
+            const Span& s = tile_[at];
             Tile(s, asked_[static_cast<size_t>(s.chrom)], known_, doubtful_, w, memory_).tell(nullptr, t);
-            use(t.window);
+            std::erase_if(t.window, [](const Window& x) { return !x.stands_out; });
+            use(at, t.window);
         });
-    }
-
-    // every window that stands out, streamed in bounded compressed Pending batches across all workers
-    template <class F>
-    void read_again_pending(F&& use) {
-        constexpr size_t kChunkTiles = 12;
-        for (size_t base_t = 0; base_t < tile_.size(); base_t += kChunkTiles) {
-            const size_t end_t = std::min(tile_.size(), base_t + kChunkTiles);
-            std::vector<Pending> chunk_pending;
-            std::mutex chunk_mu;
-            std::string failure;
-            const int lanes = std::min(static_cast<int>(end_t - base_t), threads_ <= 2 ? 1 : std::clamp((threads_ + 2) / 3, 2, 6));
-            std::atomic<size_t> next{base_t};
-            NOISE_OMP(omp parallel for schedule(static, 1) num_threads(threads_))
-            for (int lane = 0; lane < lanes; ++lane) {
-                try {
-                    auto w = std::make_unique<Worker>(tumour_, normal_, fasta_, opened_);
-                    for (;;) {
-                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= end_t) break;
-                        Told t;
-                        Tile(tile_[i], asked_[static_cast<size_t>(tile_[i].chrom)], known_, doubtful_, *w, memory_).tell(nullptr, t);
-                        std::vector<Pending> loc;
-                        for (uint32_t idx = 0; idx < t.window.size(); ++idx)
-                            if (t.window[idx].stands_out) loc.emplace_back(std::move(t.window[idx]), idx);
-                        const std::scoped_lock lk(chunk_mu);
-                        for (Pending& px : loc) chunk_pending.push_back(std::move(px));
-                    }
-                } catch (const std::exception& e) {
-                    const std::scoped_lock lk(chunk_mu);
-                    if (failure.empty()) failure = e.what();
-                }
-            }
-            if (!failure.empty()) throw std::runtime_error(failure);
-            std::sort(chunk_pending.begin(), chunk_pending.end(), [](const Pending& a, const Pending& b) {
-                const Window &wa = a.key(), &wb = b.key();
-                return std::make_tuple(wa.chrom, wa.from, wa.to, wa.stands_out, a.seq()) <
-                       std::make_tuple(wb.chrom, wb.from, wb.to, wb.stands_out, b.seq());
-            });
-            use(chunk_pending);
-        }
         memory_.clear();
         trim_heap_pages();
     }
+    size_t tiles() const { return tile_.size(); }
 
   private:
-    static constexpr size_t kKept = 100000;
+    // Windows that are kept rather than read again: those of about a chromosome, and room for more with every thread past
+    // sixteen. It changes what is held in memory and how often files are read, never a result
+    size_t most_kept() const { return 100000 + 100000 * static_cast<size_t>(std::max(0, threads_ - 16)); }
+    // Tiles that are read at the same time. Up to sixteen threads share five at most, and help with each other's, so that no
+    // more than these are in memory; every further thread has one of its own
+    int lanes() const { return threads_ <= 2 ? 1 : std::max(std::clamp(threads_ / 3, 2, 5), threads_ - 12); }
     std::string tumour_, normal_, fasta_;
     std::vector<std::vector<Interval>> asked_;
     const Known &known_, &doubtful_;
@@ -2715,12 +2735,10 @@ class Reader {
     template <class F>
     void each_tile(F&& body) {
         std::string failure;
-        // Two independent input streams per tile. More tiles keep the same
-        // processor busy at the cost of a second resident alignment span.
-        const int lanes = threads_ <= 2 ? 1 : std::clamp((threads_ + 2) / 3, 2, 6);
+        const int open = static_cast<int>(std::min<size_t>(static_cast<size_t>(lanes()), tile_.size()));
         std::atomic<size_t> next{0};
         NOISE_OMP(omp parallel for schedule(static, 1) num_threads(threads_))
-        for (int lane = 0; lane < lanes; ++lane) {
+        for (int lane = 0; lane < open; ++lane) {
             std::unique_ptr<Worker> w;
             bool ok = true;
             const auto guarded = [&](auto&& f) {
@@ -2736,7 +2754,7 @@ class Reader {
             while (ok) {
                 const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                 if (i >= tile_.size()) break;
-                guarded([&] { body(*w, tile_[i]); });
+                guarded([&] { body(*w, i); });
             }
         }
         if (!failure.empty()) throw std::runtime_error(failure);

@@ -316,16 +316,21 @@ struct Counts {
     Table<int64_t> changed{{2, kContexts, kCopies, kTiers, kSteps}, 0}, same{{2, kContexts, kCopies, kTiers}, 0};  // molecules
     int64_t junk[2][kKin][2] = {}, junk_errors[2] = {};  // junk molecules and all; their errors and bases
     int64_t split = 0, unlabelled = 0;                   // places with two alleles, those where labels mean nothing
-    Counts& operator+=(const Counts& o) {
-        for (size_t i = 0; i < changed.v.size(); ++i) changed.v[i] += o.changed.v[i];
-        for (size_t i = 0; i < same.v.size(); ++i) same.v[i] += o.same.v[i];
+    void add_tables(const Counts& o, int64_t part, int64_t parts) {  // one of so many parts of either
+        const auto add = [&](std::vector<int64_t>& to, const std::vector<int64_t>& from) {
+            const int64_t n = static_cast<int64_t>(to.size());
+            for (int64_t i = n * part / parts; i < n * (part + 1) / parts; ++i) to[static_cast<size_t>(i)] += from[static_cast<size_t>(i)];
+        };
+        add(changed.v, o.changed.v);
+        add(same.v, o.same.v);
+    }
+    void add_rest(const Counts& o) {
         for (int l = 0; l < 2; ++l)
             for (int k = 0; k < kKin; ++k)
                 for (int i = 0; i < 2; ++i) junk[l][k][i] += o.junk[l][k][i];
         for (int i = 0; i < 2; ++i) junk_errors[i] += o.junk_errors[i];
         split += o.split;
         unlabelled += o.unlabelled;
-        return *this;
     }
     Counts as_the_normal() const {  // as if the tumour's molecules had erred as those of the normal do
         Counts c = *this;

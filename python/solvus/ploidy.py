@@ -12,12 +12,8 @@ from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
 from scipy.special import gammaln
 
-from . import _twin
+from . import _core
 
-try:
-    from . import _core
-except ImportError:  # pragma: no cover
-    _core = None  # type: ignore[assignment]
 
 # Canonical hierarchical CNV/ploidy constants (all dimensionless, continuous, and self-normalizing)
 _MAX_EXACT_CN = 8
@@ -269,77 +265,6 @@ def _convolve_baf_table(
     return out
 
 
-def _count_support(n: np.ndarray, p: np.ndarray, m: int, c: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Log mass at or above m, probability below m and first moment below m."""
-    nn, pp = np.broadcast_arrays(n, p)
-    d, u = nn.ravel(), pp.ravel()
-    if _core is not None:
-        parts = _core._count_support(d, u, m, c)
-        return tuple(v.reshape(nn.shape) for v in parts)
-    if m < 1 or not math.isfinite(c) or c < 0:
-        raise ValueError("invalid detection parameters")
-
-    def one(n: float, p: float) -> tuple[float, float, float]:
-        if not (m <= n <= np.iinfo(np.int32).max and n == int(n) and 0. < p < 1.):
-            raise ValueError("count or rate outside support")
-        a, b = (p * c, (1. - p) * c) if c else (p, 1. - p)
-        room = math.ldexp(1., 512)
-        if not max(a, b) < room / n or min(a, b) < (n + max(a, b)) * (n * n / room):
-            raise ValueError("count-law shape outside numerical range")
-
-        def back(j: int) -> float:
-            left, right = (j - 1. + a, n - j + b) if c else (a, b)
-            return (j * right) / ((n - j + 1.) * left)
-
-        def sum_side(indices: range, below: bool) -> tuple[float, float]:
-            mass, first, unit, scale = 1., 0., 1., 0
-            for j in indices:
-                if mass > room or mass < 1. / room:
-                    mass, e = math.frexp(mass)
-                    first = math.ldexp(first, -e)
-                    scale += e
-                    unit = 0. if scale > 1074 else math.ldexp(1., -scale)
-                ratio = back(j) if below else 1. / back(j)
-                mass = unit + ratio * mass
-                first = (j if below else 0.) * unit + ratio * first
-            return math.log(mass) + scale * math.log(2.), first / mass
-
-        low, mu = sum_side(range(1, m), True)
-        high, _ = sum_side(range(int(n), m, -1), False)
-        odds = low - high + math.log(back(m))
-        z = math.exp(-abs(odds))
-        lt = (1. if odds > 0 else z) / (1. + z)
-        return -max(0., odds) - math.log1p(z), lt, lt * mu
-
-    memo = {}
-    out = np.empty((3, d.size), dtype=np.float64)
-    for j, pair in enumerate(zip(d.tolist(), u.tolist())):
-        if pair not in memo:
-            memo[pair] = one(*pair)
-        out[:, j] = memo[pair]
-    return tuple(v.reshape(nn.shape) for v in out)
-
-
-def _log_binom_and_trunc(
-    k: np.ndarray, n: np.ndarray, p: np.ndarray, k_min: int = 0, conc: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return (ll_untrunc, log_p_det, p_lt, ek_lt) for exact left-truncated (Beta-)Binomial EM."""
-    pc = np.clip(p, 1.0e-12, 1.0 - 1.0e-12)
-    is_bb = 0.0 < conc < 1.0e5
-    if is_bb:
-        a = pc * conc
-        b = (1.0 - pc) * conc
-        log_norm = gammaln(n + 1.0) - gammaln(n + conc) - gammaln(a) - gammaln(b) + gammaln(conc)
-        llu = log_norm - gammaln(k + 1.0) - gammaln(n - k + 1.0) + gammaln(k + a) + gammaln(n - k + b)
-    else:
-        lc = gammaln(n + 1.0) - gammaln(k + 1.0) - gammaln(n - k + 1.0)
-        llu = lc + k * np.log(pc) + (n - k) * np.log1p(-pc)
-    if k_min < 2:
-        z = np.zeros_like(pc, dtype=np.float64)
-        return llu, z, z, z
-    return llu, *_count_support(n, pc, k_min, conc if is_bb else 0.)
-
-
 def _estimate_baf_conc_pair(
     alt: np.ndarray, dp: np.ndarray, seg_offsets: np.ndarray, threads: int = 1,
 ) -> tuple[float, float]:
@@ -493,20 +418,7 @@ def _baf_table(
     seg_offsets: np.ndarray, p_grid: np.ndarray, sw_err: float, conc: float, threads: int,
 ) -> np.ndarray:
     """Segment x major-allele-frequency BAF log-likelihoods at one concentration (conc = 0 is Binomial)."""
-    if _core is not None:
-        return _core.precompute_baf_table(alt, dp, ps, phase, seg_offsets, p_grid, sw_err, conc, threads)
-    n_segs = seg_offsets.size - 1
-    out = np.zeros((n_segs, p_grid.size), dtype=np.float64)
-    for s in range(n_segs):
-        lo, hi = int(seg_offsets[s]), int(seg_offsets[s + 1])
-        if ps is not None and phase is not None:
-            out[s] = [_twin.phased_baf_loglik(alt[lo:hi], dp[lo:hi], ps[lo:hi], phase[lo:hi], float(pm), sw_err, conc) for pm in p_grid]
-        elif hi > lo:
-            n = dp[lo:hi, None].astype(np.float64)
-            k = np.clip(alt[lo:hi, None].astype(np.float64), 0.0, n)
-            e = [_log_binom_and_trunc(k, n, p[None, :], 0, conc)[0] for p in (p_grid, 1.0 - p_grid)]
-            out[s] = np.sum(np.logaddexp(e[0], e[1]) + _LOG_HALF, axis=0)
-    return out
+    return _core.precompute_baf_table(alt, dp, ps, phase, seg_offsets, p_grid, sw_err, conc, threads)
 
 
 def _fit_mixing_law(lik: np.ndarray) -> tuple[float, np.ndarray]:
@@ -574,8 +486,6 @@ def _estimate_switch_error(
     alt: np.ndarray, dp: np.ndarray, ps: np.ndarray, phase: np.ndarray,
     seg_offsets: np.ndarray, conc: float,
 ) -> float:
-    if _core is None:
-        return 0.02
     n_segs = seg_offsets.size - 1
     seg_scores = []
     for s in range(n_segs):
@@ -753,6 +663,54 @@ class _StatePriorTable:
         if not self.has_high:
             return lp_mix
         return np.where(self.is_high, self.log_slab, lp_mix + self.log_keep_base)
+
+
+class _SubclonalStates:
+    """Segments that only some of the tumor's cells changed: every one-copy change of a clonal state, in a share of the cells.
+
+    A change gains or loses one copy of either parental chromosome, each as likely as the others that the state allows (a
+    chromosome that is gone does not come back). The cells of a changed segment are as likely those of one clone, which has
+    a size of its own, as any others; any size is as likely as another. But that clone may be all of the cells as well, as
+    likely as not: changes that came late and yet before the cells parted, as after a doubling. An edge joins two states one copy apart, and its
+    points are at the middle of equal steps of the share of the cells with the higher one. SIZE has none and all before and
+    behind them.
+    """
+
+    STEPS = 24  # INFRA: quadrature points of the share; neighbouring ones differ by no more than 0.02 in allele fraction
+    SIZE = np.concatenate([[0.0], np.full(STEPS, 0.5 / STEPS), [0.5]])  # how likely the one clone has so many of the cells
+    SHARES = (np.arange(10) + 0.5) / 20.0  # INFRA: quadrature points of the share of segments with such a change, uniform up to one half
+
+    def __init__(self, sa: np.ndarray, sb: np.ndarray) -> None:
+        low = {(int(a), int(b)): k for k, (a, b) in enumerate(zip(sa.tolist(), sb.tolist())) if a + b <= _MAX_EXACT_CN}
+        gain: dict[tuple[int, int], float] = {}
+        loss: dict[tuple[int, int], float] = {}
+        for (a, b), k in low.items():
+            to = [(a + 1, b), (a - 1, b), (a, b + 1), (a, b - 1)]
+            to = [(max(x), min(x)) for x, had in zip(to, (a, a, b, b)) if had > 0 and max(x) + min(x) <= _MAX_EXACT_CN]
+            for x in to:
+                j = low[x]
+                e, of = ((k, j), gain) if sum(x) > a + b else ((j, k), loss)
+                gain.setdefault(e, 0.0)
+                loss.setdefault(e, 0.0)
+                of[e] += 1.0 / len(to)
+        self.low = np.array([e[0] for e in gain], dtype=np.int64)
+        self.high = np.array([e[1] for e in gain], dtype=np.int64)
+        self.gain = np.array(list(gain.values()), dtype=np.float64)  # how likely a change of the lower state is this one
+        self.loss = np.array([loss[e] for e in gain], dtype=np.float64)  # and one of the higher
+        self.total = (sa + sb)[self.low].astype(np.int64)
+        self.frac = (np.arange(self.STEPS) + 0.5) / self.STEPS  # of the cells that have the higher state
+        self.a = np.outer(sa[self.low], 1.0 - self.frac) + np.outer(sa[self.high], self.frac)
+        self.ct = self.total[:, None] + self.frac[None, :]
+        self.all_a = np.hstack([sa[self.low][:, None], self.a, sa[self.high][:, None]])
+        self.all_frac = np.concatenate([[0.0], self.frac, [1.0]])
+        for v in (self.low, self.high, self.gain, self.loss, self.total, self.frac, self.a, self.ct, self.all_a, self.all_frac):
+            v.setflags(write=False)
+
+    def most(self, subclonal: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """By segment: the state of most of its cells, the share of the cells that have it, and the mean copies of all."""
+        e, f = np.divmod(np.argmax(subclonal.reshape(subclonal.shape[0], -1), axis=1), self.STEPS)
+        higher = self.frac[f] >= 0.5
+        return np.where(higher, self.high[e], self.low[e]), np.where(higher, self.frac[f], 1.0 - self.frac[f]), self.a[e, f], self.ct[e, f] - self.a[e, f]
 
 
 _STUDENT_T_C = float(gammaln(0.5 * (_LRR_T_DF + 1.0)) - gammaln(0.5 * _LRR_T_DF) - 0.5 * math.log(_LRR_T_DF * math.pi))
@@ -1072,6 +1030,48 @@ def _best_sigma_seg(
     return sigs[0]
 
 
+class _WithSubclones(NamedTuple):
+    """A karyotype as _fit_with_subclones sees it."""
+
+    ll: float  # at the best noise scale
+    over_scales: float  # on average over them
+    ss: float
+    inlier: np.ndarray  # by segment: chance that it follows the karyotype at all
+    clonal: np.ndarray  # by segment and state: posterior, with that of the next adding up to it
+    subclonal: np.ndarray  # by segment, edge and step of _SubclonalStates
+
+
+_OUTLIERS = (_LOG_INLIER, _LOG_OUTLIER, _OUTLIER_T_C, _OUTLIER_T_DF, _OUTLIER_SIGMA_FLOOR)
+
+
+def _fit_with_subclones(
+    lrr: np.ndarray, se: np.ndarray, baf_conv: np.ndarray, p_grid: np.ndarray,
+    priors: _StatePriorTable, sub: _SubclonalStates, rho: float, psi: float, sig_grid: np.ndarray,
+    ll_baf_out: np.ndarray, alpha: float | _ScaleLaw = 0.0, threads: int = 1,
+) -> _WithSubclones:
+    """Marginal likelihood of a karyotype whose segments may have changed in some of the cells only, over noise scales."""
+    dg = max(rho * psi + 2.0 * (1.0 - rho), 1.0e-3)
+    lps = [priors.log_prior_main(psi)]
+    lw = [0.0]
+    if priors.doubled(psi):
+        lps += [priors.log_prior_2x(psi), priors.log_prior_2x_post(psi)]
+        lw = list(_class_log_weights(psi, True))
+    prior = np.exp(np.maximum(np.stack(lps), -700.0))
+    def depth(ct: np.ndarray) -> np.ndarray:
+        return np.maximum(rho * ct + 2.0 * (1.0 - rho), 1.0e-3)
+    law = alpha if isinstance(alpha, _ScaleLaw) else _ScaleLaw((0.0,), (1.0,))
+    ll, over_scales, m, inlier, clonal, subclonal = _core._karyotype_fit(
+        lrr, se, ll_baf_out, baf_conv, p_grid, _OUTLIERS, 0.0 if isinstance(alpha, _ScaleLaw) else float(alpha), law.log_w, law.ratio,
+        (rho * priors.sa + (1.0 - rho)) / depth(priors.ct), np.log2(depth(priors.uniq_ct) / dg), priors.ct_inv,
+        (rho * sub.all_a + (1.0 - rho)) / depth(sub.total[:, None] + sub.all_frac), np.log2(depth(np.arange(_MAX_EXACT_CN)[:, None] + sub.all_frac) / dg), sub.total,
+        prior, np.array(lw), prior[:, sub.low] * sub.gain, prior[:, sub.high] * sub.loss, sub.SHARES, sub.SIZE, sig_grid, _SIGMA_LRR_FLOOR, threads,
+    )
+    # Where all cells have changed, the segment has a clonal state
+    np.add.at(clonal, (slice(None), sub.low), subclonal[:, :, 0])
+    np.add.at(clonal, (slice(None), sub.high), subclonal[:, :, -1])
+    return _WithSubclones(float(ll), float(over_scales), float(sig_grid[m]), inlier, clonal, subclonal[:, :, 1:-1])
+
+
 def _delta_lrr_center(lrr: np.ndarray, weights: np.ndarray | None = None) -> float:
     """Depth-ratio weighted mean log2 offset (0 when already mean-ratio normalized)."""
     lin = np.power(2.0, np.clip(lrr, -3.0, 3.0))
@@ -1221,7 +1221,7 @@ def _coarse_marginal_grid(
     log_w_t4: float = _LRR_BOX_LOG_W[0],
     threads: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Batched-BLAS marginalized 2D (rho, psi) grid over {0x, 2x_pure, 2x_post}, all sigma_p, sigma_seg, and delta_lrr.
+    """Marginalized 2D (rho, psi) grid over {0x, 2x_pure, 2x_post}, all sigma_p, sigma_seg, and delta_lrr.
 
     Layer 0 holds the three broadly altered classes; layer j the j-th mostly unaltered prior in quiet, at the mean ploidies
     its altered fraction allows."""
@@ -1248,104 +1248,18 @@ def _coarse_marginal_grid(
     else:
         d_coarse = np.array([0.0], dtype=np.float64)
         prior_d = np.array([0.0], dtype=np.float64)
-    n_d = d_coarse.size
-    p0, p1 = float(p_grid[0]), float(p_grid[-1])
-    ng = p_grid.size
-    ds = np.maximum(rho_grid[:, None] * priors.ct[None, :] + 2.0 * (1.0 - rho_grid[:, None]), 1.0e-3)
-    p_maj = np.clip((rho_grid[:, None] * priors.sa[None, :] + (1.0 - rho_grid[:, None])) / ds, p0, p1)
-    hi = np.clip(np.searchsorted(p_grid, p_maj, side="right"), 1, ng - 1)
-    lo = hi - 1
-    frac = (p_maj - p_grid[lo]) / np.maximum(p_grid[hi] - p_grid[lo], 1.0e-15)
-    log2_dgs = np.log2(np.maximum(rho_grid[:, None] * psi_grid[None, :] + 2.0 * (1.0 - rho_grid[:, None]), 1.0e-3))
-
-    lps0 = np.stack([priors.log_prior_0x(float(p)) for p in psi_grid], axis=0)
-    lps2p = np.stack([priors.log_prior_2x(float(p)) for p in psi_grid], axis=0)
-    lps2m = np.stack([priors.log_prior_2x_post(float(p)) for p in psi_grid], axis=0)
-    quiet_at = [
-        [
-            j + 1 for j, q in enumerate(quiet) if q.ploidy_allowed(float(p))
-        ]
-        for p in psi_grid
-    ]
-
-    bcs_arr = np.stack([baf_convs[sp] for sp in sigma_p_grid], axis=0)  # (n_sp, S, ng)
-    n_sp = bcs_arr.shape[0]
-    sig_g = np.concatenate([[0.0], np.geomspace(0.003, 0.35, 10)])  # 11 sigma_seg points
-    n_m = sig_g.size
-    sig_m = np.sqrt(se[:, None] ** 2 + sig_g[None, :] ** 2 + _SIGMA_LRR_FLOOR ** 2)  # (S, M)
-    log_sig_m = np.log(sig_m)
-    inv_df_s2 = 1.0 / (_LRR_T_DF * sig_m * sig_m)
-    sig_o = np.maximum(_OUTLIER_SIGMA_FLOOR, 3.0 * sig_m)
-    log_so = np.log(sig_o)
-    inv_odf_s2 = 1.0 / (_OUTLIER_T_DF * sig_o * sig_o)
-    half_odf1 = 0.5 * (_OUTLIER_T_DF + 1.0)
-    llo_by_d = [
-        _LOG_OUTLIER + _OUTLIER_T_C - log_so - half_odf1 * np.log1p(((lrr - float(dl))[:, None] ** 2) * inv_odf_s2) + ll_baf_out[:, None]
-        for dl in d_coarse
-    ]  # each (S, M)
-
-    # Exact algebraic Student-t4 kernel: exp(-2.5*log1p(x)) == 1 / ((1+x)^2 * sqrt(1+x)) (zero log1p/exp in inner loop).
-    # States with equal total copy number share one LRR density, and every mostly unaltered prior mixes the same sums
-    # (starting state, 0x or post-WGD law), so each segment costs one log1p per prior against its outlier component.
-    base_ll_m = _LOG_INLIER + _STUDENT_T_C - log_sig_m  # (S, M)
-    by_ct = np.zeros((priors.ct.size, priors.uniq_ct.size), dtype=np.float64)
-    by_ct[np.arange(priors.ct.size), priors.ct_inv] = 1.0
-    log2_ds_u = np.log2(np.maximum(rho_grid[:, None] * priors.uniq_ct[None, :] + 2.0 * (1.0 - rho_grid[:, None]), 1.0e-3))
-    chunk, rows = 1024, 128  # segments at a time; rows of one matrix product, few enough that BLAS makes it on the calling thread
     psis = [float(p) for p in psi_grid]
-    n_law = [3 if p > 2.0 + 1.0e-6 else 1 for p in psis]  # classes: undoubled, and above two copies both doubled ones
-    e_lps = [[np.exp(np.maximum(lp[ip], -700.0)) for lp in (lps0, lps2p, lps2m)[:n_law[ip]]] for ip in range(n_p)]
-    starts_at = [
-        [(wgd, js) for wgd in (False, True) if (js := [j for j in quiet_at[ip] if quiet[j - 1].wgd == wgd])]
-        for ip in range(n_p)
-    ]
-
-    def at_purity(ir: int) -> None:
-        lo_k, hi_k, fr_k = lo[ir], hi[ir], frac[ir]
-        mu_at = [log2_ds_u[ir] - float(log2_dgs[ir, ip]) for ip in range(n_p)]
-        t_all = [np.zeros((n_d, n_m, n_law[ip] * n_sp), dtype=np.float64) for ip in range(n_p)]
-        t_quiet = [{j: np.zeros((n_d, n_m, n_sp), dtype=np.float64) for j in quiet_at[ip]} for ip in range(n_p)]
-        for s0 in range(0, n_s, chunk):
-            s1 = min(n_s, s0 + chunk)
-            baf_k = bcs_arr[:, s0:s1, lo_k] * (1.0 - fr_k) + bcs_arr[:, s0:s1, hi_k] * fr_k  # (n_sp, chunk, K)
-            mb = np.max(baf_k, axis=2)  # (n_sp, chunk)
-            eb_k = np.exp(np.maximum(baf_k - mb[:, :, None], -700.0))
-            inlier = [
-                np.exp(np.minimum((base_ll_m[s0:s1] - llo[s0:s1])[:, :, None] + mb.T[:, None, :], 700.0)) for llo in llo_by_d
-            ]
-            for ip in range(n_p):
-                # (chunk, U, classes * n_sp): prior-weighted BAF likelihood of each total copy number
-                eb_u = np.concatenate([
-                    np.concatenate([np.transpose((eb_k[:, a:a + rows] * e_lp) @ by_ct, (1, 2, 0)) for e_lp in e_lps[ip]], axis=2)
-                    for a in range(0, s1 - s0, rows)
-                ])
-                for id_, ratio in enumerate(inlier):
-                    d2 = ((lrr[s0:s1] - float(d_coarse[id_]))[:, None] - mu_at[ip][None, :]) ** 2
-                    u = 1.0 + d2[:, None, :] * inv_df_s2[s0:s1, :, None]
-                    el = 1.0 / (u * u * np.sqrt(u))  # (chunk, M, U)
-                    s_prod = np.matmul(el, eb_u).reshape(s1 - s0, n_m, n_law[ip], n_sp)
-                    t_all[ip][id_] += np.sum(np.log1p(ratio[:, :, None, :] * s_prod), axis=0).reshape(n_m, -1)
-                    for wgd, js in starts_at[ip]:
-                        k_start = quiet[js[0] - 1].k_start
-                        keep = ratio * el[:, :, priors.ct_inv[k_start], None] * eb_k[:, :, k_start].T[:, None, :]
-                        draw = ratio * s_prod[:, :, 2 if wgd else 0]
-                        for j in js:
-                            t_quiet[ip][j][id_] += np.sum(np.log1p(keep + quiet[j - 1].altered * (draw - keep)), axis=0)
-        for ip in range(n_p):
-            lw = _class_log_weights(psis[ip], n_law[ip] > 1)[:n_law[ip]]
-            for id_ in range(n_d):
-                out_sum = np.sum(llo_by_d[id_], axis=0)[:, None]  # (M, 1)
-                t_cls = (t_all[ip][id_] + out_sum).reshape(n_m, n_law[ip], n_sp)
-                offset = float(prior_d[id_]) + log_w_t4
-                tot = _logsumexp(t_cls + np.array(lw)[None, :, None], axis=1)
-                peaks = [float(np.max(tot)), *(float(np.max(t_quiet[ip][j][id_] + out_sum)) for j in quiet_at[ip])]
-                for lay, v in zip([0, *quiet_at[ip]], peaks):
-                    if v + offset > best_sc[lay, ir, ip]:
-                        best_sc[lay, ir, ip] = v + offset
-                        best_dc[lay, ir, ip] = float(d_coarse[id_])
-
-    _each(at_purity, range(n_r), threads)
-    return best_sc, best_dc
+    laws = np.stack([[priors.log_prior_0x(p), priors.log_prior_2x(p), priors.log_prior_2x_post(p)] for p in psis])
+    doubled = [p > 2.0 + 1.0e-6 for p in psis]
+    return _core._karyotype_grid(
+        lrr, se, ll_baf_out, np.stack([baf_convs[sp] for sp in sigma_p_grid]), p_grid, _OUTLIERS,
+        priors.sa, priors.uniq_ct, priors.ct_inv, rho_grid, psi_grid, np.exp(np.maximum(laws, -700.0)), np.where(doubled, 3, 1),
+        np.stack([_class_log_weights(p, d) for p, d in zip(psis, doubled)]),
+        np.array([q.altered for q in quiet], dtype=np.float64), np.array([q.k_start for q in quiet], dtype=np.int64),
+        np.array([2 if q.wgd else 0 for q in quiet], dtype=np.int64),
+        np.array([[q.ploidy_allowed(p) for q in quiet] for p in psis], dtype=np.uint8).reshape(n_p, len(quiet)),
+        d_coarse, prior_d, np.concatenate([[0.0], np.geomspace(0.003, 0.35, 10)]), _SIGMA_LRR_FLOOR, _STUDENT_T_C, log_w_t4, threads,
+    )
 
 
 def _extract_candidate_modes(scores: np.ndarray, rho_grid: np.ndarray, psi_grid: np.ndarray) -> list[tuple[float, float]]:
@@ -1399,523 +1313,49 @@ def _extract_candidate_modes(scores: np.ndarray, rho_grid: np.ndarray, psi_grid:
     return modes
 
 
-def _clonal_mult_set(na: int, nb: int) -> list[int]:
-    if na <= 1:
-        return [1]
-    ms = {1, int(na)}
-    if nb >= 2:
-        ms.add(int(nb))
-    return sorted(ms)
-
-
 def _fit_snv_clones_bic(
     snv_seg: np.ndarray, snv_dp: np.ndarray, snv_alt: np.ndarray,
     n_maj: np.ndarray, n_min: np.ndarray, rho: float, conc: float = 0.0,
-    max_iter: int = 2000,
+    max_iter: int = 2000, threads: int = 1, like: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Exact left-truncated mixture EM with Dirichlet(1)-marginalized multiplicities and VDM splitting."""
-    V = snv_dp.size
-    k_min_trunc = int(np.min(snv_alt)) if (V > 0 and int(np.min(snv_alt)) >= 2) else 0
-    if V == 0 or rho <= 0.01:
-        return {
-            "n_clones": 1, "clone_ccfs": [1.0 if rho > 0.01 else 0.0], "clone_weights": [1.0],
-            "snv_ccf": np.zeros(V, dtype=np.float64), "snv_mult": np.ones(V, dtype=np.int32),
-            "bic": 0.0, "ll": 0.0, "n_mult_params": 0, "converged": True, "n_iter": 0,
-        }
-    na_v = n_maj[snv_seg]
-    nb_v = n_min[snv_seg]
-    # With one clonal state and one pair of counts the likelihood rows
-    # are identical. Evaluate each once; expand before every reduction
-    # over variants (not a weighted sum, which rounds differently).
-    keys = np.column_stack((na_v, nb_v, snv_dp, snv_alt))
-    _, unique, original = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-    original = original.reshape(-1)
-    n_observed = V
-    if unique.size == V:
-        original = slice(None)
-    else:
-        na_v, nb_v = na_v[unique], nb_v[unique]
-        snv_dp, snv_alt = snv_dp[unique], snv_alt[unique]
-        V = unique.size
-    ct_v = (na_v + nb_v).astype(np.float64)
-    denom_v = np.maximum(rho * ct_v + 2.0 * (1.0 - rho), 1.0e-3)
-    unit_f = rho / denom_v
-    dp_f = snv_dp.astype(np.float64)
-    alt_f = snv_alt.astype(np.float64)
-    is_bb = 0.0 < conc < 1.0e5
-    def _unique_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        _, index, inverse = np.unique(np.column_stack(columns), axis=0, return_index=True, return_inverse=True)
-        return index, inverse.reshape(-1)
+    """Left-truncated mixture of clones over the SNVs, with as many as their evidence pays for.
 
-    # A single multiplicity depends on total copies and depth. Its mixture
-    # over multiplicities depends on the copy state and depth but not the
-    # observed alternate count. Keep both detection tables compressed.
-    depth_row, by_depth = _unique_rows(ct_v, dp_f)
-    n = dp_f[depth_row]
-    state_depth, as_variant = _unique_rows(na_v, nb_v, dp_f)
-    distinct = state_depth.size
-    log_n1 = gammaln(dp_f + 1.0)
-    count_norm, other_norm = gammaln(alt_f + 1.0), gammaln(dp_f - alt_f + 1.0)
-    lcomb_k = log_n1 - count_norm - other_norm
-    # At fixed allele fraction, beta-binomial normalisation depends on
-    # total copies and depth only; read-count terms stay in variant order.
-    if is_bb:
-        ref_f = dp_f - alt_f
-        alt_idx, alt_inv = _unique_rows(ct_v, alt_f)
-        ref_idx, ref_inv = _unique_rows(ct_v, ref_f)
-        alt_count, ref_count = alt_f[alt_idx], ref_f[ref_idx]
-        alt_depth, ref_depth = by_depth[alt_idx], by_depth[ref_idx]
-        base_norm = log_n1[depth_row] - gammaln(n + conc)
-        full_norm = gammaln(conc)
+    n_maj and n_min are the mean copies of each parental chromosome, by segment: where only some of the cells have changed,
+    they lie between whole numbers. "evidence" also allows for inherited variants among the calls. like: a fit to much the same
+    copies, whose clones are tried first.
+    """
+    ccfs, weights, snv_ccf, copies, ll, bic, evidence, converged, n_iter = _core._snv_mixture(
+        snv_seg, snv_dp, snv_alt, n_maj, n_min, float(rho), float(conc), int(max_iter), _MAX_EXACT_CN, *(like["clones"] if like else ([], [])), int(threads),
+    )
+    order = np.argsort(-np.asarray(ccfs), kind="mergesort")
+    return {
+        "n_clones": len(ccfs), "clone_ccfs": [round(ccfs[int(i)], 4) for i in order], "clone_weights": [round(weights[int(i)], 4) for i in order],
+        "snv_ccf": snv_ccf, "snv_mult": np.maximum(np.rint(copies), 1.0).astype(np.int32),
+        "bic": bic, "ll": ll, "evidence": evidence, "clones": (ccfs, weights), "converged": converged, "n_iter": n_iter,
+    }
 
-    def _fast_binom_trunc(p_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        p = np.clip(p_arr[depth_row], 1.0e-12, 1.0 - 1.0e-12)
-        if is_bb:
-            a, b = p * conc, (1.0 - p) * conc
-            norm = base_norm - gammaln(a) - gammaln(b) + full_norm
-            left = gammaln(alt_count + a[alt_depth])[alt_inv]
-            right = gammaln(ref_count + b[ref_depth])[ref_inv]
-            llu = norm[by_depth] - count_norm - other_norm + left + right
-        else:
-            llu = lcomb_k + alt_f * np.log(p)[by_depth] + (dp_f - alt_f) * np.log1p(-p)[by_depth]
-        if k_min_trunc < 2:
-            z = np.zeros_like(llu)
-            return llu, z, z, z
-        lpd, plt, ek = _count_support(n, p, k_min_trunc, conc if is_bb else 0.)
-        return llu, lpd[by_depth], plt[by_depth], ek[by_depth]
 
-    states_present = sorted(set(zip(na_v.tolist(), nb_v.tolist())))
-    n_st = len(states_present)
-    st_to_id = {st: i for i, st in enumerate(states_present)}
-    st_id_v = np.array([st_to_id[(int(a), int(b))] for a, b in zip(na_v.tolist(), nb_v.tolist())], dtype=np.int32)
-    states_full = st_id_v[original]
-    st_mults = [_clonal_mult_set(a, b) for a, b in states_present]
-    uniq_mults = sorted({int(m) for ms in st_mults for m in ms})
-    m_to_col = {m: idx for idx, m in enumerate(uniq_mults)}
-    max_m = len(uniq_mults)
-    uniq_mults_arr = np.asarray(uniq_mults, dtype=np.int32)
-    valid_m_st = np.zeros((n_st, max_m), dtype=bool)
-    for sid, ms in enumerate(st_mults):
-        for m in ms:
-            valid_m_st[sid, m_to_col[int(m)]] = True
-    any_amp = any(len(ms) > 1 for ms in st_mults)
-    amp_v = np.array([len(st_mults[int(sid)]) > 1 for sid in states_full], dtype=bool)
-    n_amp_states = sum(1 for ms in st_mults if len(ms) > 1)
-
-    llu_cm = np.full((V, max_m), -1.0e12, dtype=np.float64)
-    lpd_cm = np.zeros((distinct, max_m), dtype=np.float64)
-    plt_cm = np.zeros((distinct, max_m), dtype=np.float64)
-    for col_i, m in enumerate(uniq_mults):
-        llu_m, lpd_m, plt_m, _ = _fast_binom_trunc(np.clip(unit_f * float(m), 1.0e-6, 0.999))
-        llu_cm[:, col_i] = llu_m
-        lpd_cm[:, col_i] = lpd_m[state_depth]
-        plt_cm[:, col_i] = plt_m[state_depth]
-
-    # A width of eight starts NumPy's pairwise sum down a contiguous
-    # row. Keep such rows contiguous to preserve the reduction tree;
-    # otherwise use unit-stride columns, as for the (at most five) clones.
-    mult_order = "F" if max_m < 8 else "C"
-    llu_cm = np.asanyarray(llu_cm, order=mult_order)
-    lpd_cm = np.asanyarray(lpd_cm, order=mult_order)
-    plt_cm = np.asanyarray(plt_cm, order=mult_order)
-
-    phi_grid = np.linspace(0.06, 0.92, 44, dtype=np.float64)
-    llu_sg = np.empty((V, phi_grid.size), dtype=np.float64)
-    lpd_sg = np.empty((V, phi_grid.size), dtype=np.float64)
-    for gi, gc in enumerate(phi_grid):
-        llu_g, lpd_g, _, _ = _fast_binom_trunc(np.clip(unit_f * float(gc), 1.0e-6, 0.999))
-        llu_sg[:, gi] = llu_g
-        lpd_sg[:, gi] = lpd_g
-
-    def _make_shared_gamma(tau_val: float) -> np.ndarray:
-        g = np.zeros((n_st, max_m), dtype=np.float64)
-        for sid, ((na_s, nb_s), ms) in enumerate(zip(states_present, st_mults)):
-            if len(ms) == 1:
-                g[sid, 0] = 1.0
-                continue
-            ct_s = float(na_s + nb_s)
-            w1 = (1.0 - tau_val) * ct_s + (tau_val if na_s < 2 else 0.0) + (tau_val if nb_s == 1 else 0.0)
-            g[sid, 0] = w1
-            if na_s >= 2 and int(na_s) in m_to_col:
-                g[sid, m_to_col[int(na_s)]] += tau_val
-            if nb_s >= 2 and int(nb_s) in m_to_col:
-                g[sid, m_to_col[int(nb_s)]] += tau_val
-            s_tot = float(np.sum(g[sid]))
-            if s_tot > 0.0:
-                g[sid] /= s_tot
-            else:
-                g[sid, 0] = 1.0
-        return g
-
-    # The golden search revisits the same brackets in every EM pass. Its
-    # likelihood weights depend on the current responsibilities; the log
-    # prior for a given tau depends only on this fit's copy-number states.
-    prior_cache: dict[float, np.ndarray] = {}
-
-    def _log_shared(tau: float) -> np.ndarray:
-        prior = prior_cache.get(tau)
-        if prior is None:
-            prior = np.log(np.maximum(_make_shared_gamma(tau), 1.0e-12))
-            prior_cache[tau] = prior
-        return prior
-
-    def _opt_alpha_gs(st_rc: np.ndarray) -> float:
-        a_lo, b_hi = 0.01, 0.99
-        phi = 0.6180339887498949
-        def _q(tv: float) -> float:
-            return float(np.sum(st_rc * _log_shared(tv)))
-        c_pt = b_hi - phi * (b_hi - a_lo)
-        d_pt = a_lo + phi * (b_hi - a_lo)
-        fc, fd = _q(c_pt), _q(d_pt)
-        for _ in range(18):
-            if fc > fd:
-                b_hi = d_pt; d_pt = c_pt; fd = fc; c_pt = b_hi - phi * (b_hi - a_lo); fc = _q(c_pt)
-            else:
-                a_lo = c_pt; c_pt = d_pt; fc = fd; d_pt = a_lo + phi * (b_hi - a_lo); fd = _q(d_pt)
-        return 0.5 * (a_lo + b_hi)
-
-    # Apply the inverse map during accumulation. Always sum in variant
-    # order: multiplying an identical row by its frequency rounds differently.
-    state_index = states_full.astype(np.intp, copy=False)
-    row_index = np.arange(n_observed, dtype=np.intp) if isinstance(original, slice) else original
-    total_bin = np.zeros(n_observed, dtype=np.intp)
-    native_counts = getattr(_core, "_ordered_clone_counts", None)
-
-    def _counts(weights: np.ndarray, state: np.ndarray, groups: int) -> np.ndarray:
-        if native_counts is not None and row_index.size >= groups >= 1:
-            return native_counts(weights, row_index, state, groups)
-        sums = np.empty((groups, weights.shape[1]), dtype=np.float64)
-        for c in range(weights.shape[1]):
-            sums[:, c] = np.bincount(state, weights=weights[:, c][original], minlength=groups)
-        return sums
-
-    def _fit_k_mode(sub_inits: list[float], shared_mult: bool) -> dict[str, Any]:
-        K = 1 + len(sub_inits)
-        pi_k = np.full(K, 1.0 / K, dtype=np.float64)
-        ccfs = np.array([1.0] + list(sub_inits), dtype=np.float64)
-        alpha = 0.5
-        gamma = np.where(valid_m_st, 1.0, 0.0)
-        gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1.0)
-        zeros_v = np.zeros(V, dtype=np.float64)
-
-        def _pack(pk: np.ndarray, cc: np.ndarray, al: float, gm: np.ndarray) -> np.ndarray:
-            parts = [pk, cc[1:]]
-            if any_amp:
-                parts.append(np.array([al], dtype=np.float64) if shared_mult else gm[valid_m_st])
-            return np.concatenate(parts)
-
-        def _unpack(th: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
-            pk = np.clip(th[:K], 1.0e-6, None)
-            pk /= pk.sum()
-            cc = np.empty(K, dtype=np.float64)
-            cc[0] = 1.0
-            if K > 1:
-                cc[1:] = np.clip(th[K : 2 * K - 1], 0.04, 0.95)
-            al = alpha
-            gm = gamma
-            if any_amp:
-                off = 2 * K - 1
-                if shared_mult:
-                    al = float(np.clip(th[off], 0.01, 0.99))
-                    gm = _make_shared_gamma(al)
-                else:
-                    gm = np.zeros((n_st, max_m), dtype=np.float64)
-                    gm[valid_m_st] = np.clip(th[off:], 1.0e-6, None)
-                    gm /= np.maximum(gm.sum(axis=1, keepdims=True), 1.0e-12)
-            return pk, cc, al, gm
-
-        # The clonal component depends on the copy-state distribution,
-        # not on the subclonal prevalence or mixture proportions. Reuse
-        # just its previous value when every weight is bit-identical.
-        last_key = None
-        memo = None
-
-        def _em_step(pk: np.ndarray, cc: np.ndarray, al: float, gm: np.ndarray):
-            nonlocal last_key, memo
-            key = gm.tobytes()
-            if key != last_key:
-                gm_log = np.where(gm > 1.0e-12, np.log(np.maximum(gm, 1.0e-12)), -1.0e12)
-                lc = llu_cm + np.asanyarray(gm_log[st_id_v], order=mult_order)
-                lpd = lpd_cm + np.asanyarray(gm_log[st_id_v[state_depth]], order=mult_order)
-                num = _logsumexp(lc, axis=1)
-                cond = np.exp(np.clip(lc - num[:, None], -700.0, 0.0)) if any_amp else None
-                memo = lc, num, _logsumexp(lpd, axis=1), cond
-                last_key = key
-            lc_mat, ll_c, lpd_c, conditional = memo
-            ll_k = np.empty((V, K), dtype=np.float64, order="F")
-            lpd_k = np.empty((distinct, K), dtype=np.float64, order="F")
-            plt_k = np.zeros((distinct, K), dtype=np.float64)
-            ek_k = np.zeros((distinct, K), dtype=np.float64)
-            lp0 = math.log(max(pk[0], 1.0e-9))
-            ll_k[:, 0] = ll_c + lp0
-            lpd_k[:, 0] = lpd_c + lp0
-            for k in range(1, K):
-                llu_s, lpd_s, plt_s, ek_s = _fast_binom_trunc(np.clip(unit_f * cc[k], 1.0e-6, 0.999))
-                lpk = math.log(max(pk[k], 1.0e-9))
-                ll_k[:, k] = llu_s + lpk
-                lpd_k[:, k] = lpd_s[state_depth] + lpk
-                plt_k[:, k] = plt_s[state_depth]
-                ek_k[:, k] = ek_s[state_depth]
-            log_num = _logsumexp(ll_k, axis=1)
-            detected = _logsumexp(lpd_k, axis=1) if k_min_trunc >= 2 else zeros_v[state_depth]
-            log_den = detected[as_variant]
-            ll_tot = float(np.sum((log_num - log_den)[original]))
-            resp = np.exp(np.clip(ll_k - log_num[:, None], -700.0, 0.0))
-            if k_min_trunc >= 2:
-                inv_pdet = np.exp(np.clip(-detected, 0.0, 12.0))
-                r_miss_cm = pk[0] * np.asanyarray(gm[st_id_v[state_depth]], order=mult_order) * plt_cm * inv_pdet[:, None]
-                r_tot = resp.copy(order="F")
-                r_tot[:, 0] += r_miss_cm.sum(axis=1)[as_variant]
-                for k in range(1, K):
-                    r_tot[:, k] += (pk[k] * plt_k[:, k] * inv_pdet)[as_variant]
-            else:
-                inv_pdet = zeros_v
-                r_miss_cm = None
-                r_tot = resp
-            # For more than one component the original K-column row
-            # table is reduced down strided columns, left to right.
-            if K > 1:
-                pk_n = _counts(r_tot, total_bin, 1)[0]
-                np.maximum(pk_n, 1.0e-6, out=pk_n)
-            else:
-                pk_n = np.clip(r_tot[original].sum(axis=0), 1.0e-6, None)
-            pk_n /= pk_n.sum()
-            al_n, gm_n = al, gm
-            if any_amp:
-                rc_m = resp[:, 0:1] * conditional
-                if r_miss_cm is not None:
-                    rc_m = rc_m + r_miss_cm[as_variant]
-                st_rc = _counts(rc_m, state_index, n_st)
-                if shared_mult:
-                    al_n = _opt_alpha_gs(st_rc)
-                    gm_n = _make_shared_gamma(al_n)
-                else:
-                    st_rc_p = np.where(valid_m_st, st_rc + 0.5, 0.0)
-                    gm_n = st_rc_p / np.maximum(st_rc_p.sum(axis=1, keepdims=True), 1.0e-12)
-            ll_eval = ll_tot
-            cc_n = cc.copy()
-            for k in range(1, K):
-                reads = resp[:, k] * alt_f + ((pk[k] * ek_k[:, k] * inv_pdet)[as_variant] if k_min_trunc >= 2 else 0.0)
-                num = float(np.sum(reads[original]))
-                den = float(np.sum((r_tot[:, k] * dp_f * unit_f)[original]))
-                if den <= 1.0e-6:
-                    continue
-                c_bin = float(np.clip(num / den, 0.04, 0.95))
-                if (not is_bb) or conc >= 1.0e4:
-                    cc_n[k] = c_bin
-                else:
-                    # Exact monotone 1D Beta-Binomial coordinate ascent (guarded 1-step Newton)
-                    lpk_v = math.log(max(pk[k], 1.0e-9))
-                    def _slice_ll(cv: float) -> tuple[float, np.ndarray, np.ndarray]:
-                        llu_v, lpd_v, _, _ = _fast_binom_trunc(np.clip(unit_f * cv, 1.0e-6, 0.999))
-                        ll_tmp = ll_k.copy()
-                        ll_tmp[:, k] = llu_v + lpk_v
-                        if k_min_trunc >= 2:
-                            lpd_tmp = lpd_k.copy()
-                            lpd_tmp[:, k] = lpd_v[state_depth] + lpk_v
-                            val = float(np.sum((_logsumexp(ll_tmp, axis=1) - _logsumexp(lpd_tmp, axis=1)[as_variant])[original]))
-                        else:
-                            val = float(np.sum(_logsumexp(ll_tmp, axis=1)[original]))
-                        return val, llu_v, lpd_v
-                    c0 = float(cc[k])
-                    f0 = ll_tot
-                    fb, lub, lpb = _slice_ll(c_bin)
-                    if fb > f0 + 1.0e-3:
-                        cc_n[k] = c_bin
-                        ll_k[:, k] = lub + lpk_v
-                        lpd_k[:, k] = lpb[state_depth] + lpk_v
-                        ll_tot = fb
-                    else:
-                        h = 1.0e-3
-                        cp = min(0.95, c0 + h)
-                        cm = max(0.04, c0 - h)
-                        fp, lup, lpp = _slice_ll(cp)
-                        fm, lum, lpm = _slice_ll(cm)
-                        best_c, best_f, best_lu, best_lp = c0, f0, None, None
-                        for vc, vf, vlu, vlp in ((c_bin, fb, lub, lpb), (cp, fp, lup, lpp), (cm, fm, lum, lpm)):
-                            if vf > best_f:
-                                best_c, best_f, best_lu, best_lp = vc, vf, vlu, vlp
-                        if cp > c0 and cm < c0:
-                            g = (fp - fm) / (cp - cm)
-                            H = (fp - 2.0 * f0 + fm) / (h * h)
-                            if H < -1.0e-6:
-                                c_nr = float(np.clip(c0 - g / H, 0.04, 0.95))
-                                fnr, lunr, lpnr = _slice_ll(c_nr)
-                                if fnr > best_f:
-                                    best_c, best_f, best_lu, best_lp = c_nr, fnr, lunr, lpnr
-                        cc_n[k] = best_c
-                        if best_lu is not None:
-                            ll_k[:, k] = best_lu + lpk_v
-                            lpd_k[:, k] = best_lp[state_depth] + lpk_v
-                            ll_tot = best_f
-            snap = (cc.tolist(), pk.copy(), resp, lc_mat, ll_c, log_num, log_den)
-            return ll_eval, pk_n, cc_n, al_n, gm_n, snap
-
-        best_ll = -1.0e300
-        best_snap: tuple[list[float], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-        conv = False
-        em_it = 0
-        th0 = _pack(pi_k, ccfs, alpha, gamma)
-        while em_it < max_iter:
-            ll0, pk1, cc1, al1, gm1, sn0 = _em_step(*_unpack(th0))
-            em_it += 1
-            if ll0 >= best_ll:
-                best_ll = ll0
-                best_snap = sn0
-            if em_it >= max_iter:
-                break
-            th1 = _pack(pk1, cc1, al1, gm1)
-            ll1, pk2, cc2, al2, gm2, sn1 = _em_step(pk1, cc1, al1, gm1)
-            em_it += 1
-            if ll1 >= best_ll:
-                best_ll = ll1
-                best_snap = sn1
-            if abs(ll1 - ll0) < 1.0e-4:
-                conv = True
-                break
-            th2 = _pack(pk2, cc2, al2, gm2)
-            r_vec = th1 - th0
-            v_vec = (th2 - th1) - r_vec
-            r2 = float(np.dot(r_vec, r_vec))
-            v2 = float(np.dot(v_vec, v_vec))
-            if v2 > 1.0e-16 and r2 > 1.0e-16 and em_it < max_iter:
-                step = -math.sqrt(r2 / v2)
-                if step > -1.0:
-                    step = -1.0
-                th_s = th0 - 2.0 * step * r_vec + (step * step) * v_vec
-                lls, pks1, ccs1, als1, gms1, sns = _em_step(*_unpack(th_s))
-                em_it += 1
-                if lls >= ll1:
-                    if lls >= best_ll:
-                        best_ll = lls
-                        best_snap = sns
-                    th0 = _pack(pks1, ccs1, als1, gms1)
-                    if abs(lls - ll1) < 1.0e-4 and abs(lls - ll0) < 1.0e-4:
-                        conv = True
-                        break
-                    continue
-            th0 = th2
-
-        assert best_snap is not None
-        ccfs_b, pi_k_b, resp, lc_mat, ll_c, log_num, log_den = best_snap
-        occam_mult = 0.0
-        n_mp = 0
-        if any_amp:
-            rc_obs = resp[:, 0:1] * np.exp(np.clip(lc_mat - ll_c[:, None], -700.0, 0.0))
-            rc_obs = np.ascontiguousarray(rc_obs[original])
-            if shared_mult:
-                r_m1 = float(np.sum(rc_obs[amp_v, 0]))
-                r_hi = float(np.sum(rc_obs[amp_v, 1:])) if max_m > 1 else 0.0
-                n_s = r_m1 + r_hi
-                if n_s >= 1.0:
-                    n_mp = 1
-                    g1 = max(r_m1 / n_s, 1.0e-12)
-                    g2 = max(r_hi / n_s, 1.0e-12)
-                    log_dm = float(gammaln(2.0) - gammaln(n_s + 2.0) + gammaln(r_m1 + 1.0) + gammaln(r_hi + 1.0))
-                    log_mle = r_m1 * math.log(g1) + r_hi * math.log(g2)
-                    occam_mult = max(0.0, log_mle - log_dm)
-            else:
-                st_obs = np.zeros((n_st, max_m), dtype=np.float64)
-                np.add.at(st_obs, states_full, rc_obs)
-                for sid, ms in enumerate(st_mults):
-                    if len(ms) <= 1:
-                        continue
-                    n_s = float(st_obs[sid].sum())
-                    if n_s < 1.0:
-                        continue
-                    n_mp += len(ms) - 1
-                    rs = np.array([st_obs[sid, m_to_col[int(m)]] for m in ms], dtype=np.float64)
-                    gs = np.maximum(rs / n_s, 1.0e-12)
-                    log_dm = float(gammaln(float(len(ms))) - gammaln(n_s + float(len(ms))) + np.sum(gammaln(rs + 1.0)))
-                    log_mle = float(np.sum(rs * np.log(gs)))
-                    occam_mult += max(0.0, log_mle - log_dm)
-        bic = -2.0 * best_ll + 2 * (K - 1) * math.log(max(n_observed, 2)) + 2.0 * occam_mult
-        best_k = np.argmax(resp, axis=1)
-        snv_ccf = np.array([ccfs_b[int(k)] for k in best_k], dtype=np.float64)
-        snv_mult = np.where(best_k == 0, uniq_mults_arr[np.argmax(lc_mat, axis=1)], 1).astype(np.int32)
-        return {
-            "n_clones": K, "clone_ccfs": [float(c) for c in ccfs_b],
-            "clone_weights": [float(w) for w in pi_k_b],
-            "snv_ccf": snv_ccf, "snv_mult": snv_mult,
-            "bic": float(bic), "ll": float(best_ll), "n_mult_params": int(n_mp),
-            "converged": conv, "n_iter": int(em_it),
-            "_log_num": log_num, "_log_den": log_den,
-        }
-
-    def fit_k(sub_inits: list[float]) -> dict[str, Any]:
-        # Exact BIC selection between 1-param shared-timing multiplicity and per-state multiplicity
-        res_sh = _fit_k_mode(sub_inits, True)
-        if n_amp_states <= 1 and max_m <= 2:
-            return res_sh
-        res_ps = _fit_k_mode(sub_inits, False)
-        return res_ps if res_ps["bic"] < res_sh["bic"] else res_sh
-
-    # Vertex-direction forward addition. The mean of f_phi / f - 1 over the variants, times their number, bounds what any further
-    # clone can add to the log-likelihood (which is concave in the mixture), so once it is under the BIC price of one, log n, none pays
-    best = fit_k([])
-    cur = best
-    n_all = float(max(int(n_observed), 2))
-    while cur["n_clones"] <= phi_grid.size:
-        term1 = np.exp(np.clip(llu_sg - cur["_log_num"][:, None], -50.0, 50.0))
-        term2 = np.exp(np.clip(lpd_sg - cur["_log_den"][:, None], -50.0, 50.0)) if k_min_trunc >= 2 else 1.0
-        d_phi = np.mean((term1 - term2)[original], axis=0)
-        bi = int(np.argmax(d_phi))
-        if n_all * float(d_phi[bi]) <= math.log(n_all):
-            break
-        seed_phi = float(phi_grid[bi])
-        split_h = 0.35 / float(cur["n_clones"])
-        cands = [cur["clone_ccfs"][1:] + [seed_phi]]
-        if cur["n_clones"] >= 2:
-            si = int(np.argmax(cur["clone_weights"][1:]))
-            sc = cur["clone_ccfs"][1 + si]
-            other = [c for j, c in enumerate(cur["clone_ccfs"][1:]) if j != si]
-            cands.append(other + [max(0.06, sc - split_h), min(0.92, sc + split_h)])
-        best_next = min((fit_k(init) for init in cands), key=lambda x: x["bic"])
-        if best_next["bic"] < cur["bic"]:
-            cur = best_next
-            best = best_next
-        else:
-            break
-
-    order = np.argsort(-np.asarray(best["clone_ccfs"]), kind="mergesort")
-    best["clone_ccfs"] = [round(best["clone_ccfs"][int(i)], 4) for i in order]
-    best["clone_weights"] = [round(best["clone_weights"][int(i)], 4) for i in order]
-    best.pop("_log_num", None)
-    best["snv_ccf"] = best["snv_ccf"][original]
-    best["snv_mult"] = best["snv_mult"][original]
-    best.pop("_log_den", None)
-    return best
-
-def _null_snv_bic(
+def _null_snv_evidence(
     snv_seg: np.ndarray, snv_dp: np.ndarray, snv_alt: np.ndarray,
-    n_segs: int, conc: float, ref_rho: float,
+    n_segs: int, conc: float, ref_rho: float, threads: int = 1,
 ) -> float:
-    """Diploid all-(1,1) SNV mixture BIC profiled over free clonal purity rho0 and subclones."""
-    if snv_dp.size == 0:
-        return 0.0
-    ones = np.ones(n_segs, dtype=np.int32)
-    vaf = snv_alt.astype(np.float64) / np.maximum(snv_dp.astype(np.float64), 1.0)
-    qs = np.quantile(vaf, (0.5, 0.75, 0.85, 0.92, 0.97)) * 2.0
-    # Restrict candidate rho0 to the solver's valid clonal purity interval [0.015, 0.99]
-    grid = np.unique(np.round(np.clip(
-        np.concatenate((np.geomspace(0.02, 0.96, 14), qs, np.array([ref_rho], dtype=np.float64))),
-        0.015, 0.99,
-    ), 4))
-    best_bic = 1.0e300
-    best_r0 = float(grid[0])
-    for r0 in grid:
-        fit = _fit_snv_clones_bic(snv_seg, snv_dp, snv_alt, ones, ones, float(r0), conc=conc, max_iter=100)
-        if fit["bic"] < best_bic:
-            best_bic = float(fit["bic"])
-            best_r0 = float(r0)
-    for dr in (-0.015, -0.008, -0.004, 0.004, 0.008, 0.015):
-        r0 = float(min(0.99, max(0.015, best_r0 + dr)))
-        fit = _fit_snv_clones_bic(snv_seg, snv_dp, snv_alt, ones, ones, r0, conc=conc, max_iter=150)
-        if fit["bic"] < best_bic:
-            best_bic = float(fit["bic"])
-    # Include exact BIC DOF penalty (+log(V)) for profiling the extra free diploid purity rho0 under H0_snv
-    return best_bic + math.log(max(int(snv_dp.size), 2))
+    """Evidence for a diploid all-(1,1) SNV mixture over the free purity of its largest clone.
 
+    Any further clone is free as well. So the largest one only needs to be tried where it may be: in all cells, at the purity
+    that a tumor would have, at the median fraction, and at each clone that the first of these finds."""
+    ones = np.ones(n_segs, dtype=np.int32)
+
+    def fits(starts: list[float]) -> list[dict[str, Any]]:
+        inner = max(1, threads // max(1, len(starts)))
+        return _each(
+            lambda r0: _fit_snv_clones_bic(snv_seg, snv_dp, snv_alt, ones, ones, min(0.99, max(0.015, float(r0))), conc=conc, max_iter=200, threads=inner),
+            starts, threads,
+        )
+
+    first = fits([0.99, ref_rho, 2.0 * float(np.median(snv_alt / np.maximum(snv_dp, 1)))])
+    again = fits([0.99 * c for c in first[0]["clone_ccfs"] if c < 1.0])
+    # Include exact BIC DOF penalty for profiling the extra free diploid purity rho0 under H0_snv
+    return max(fit["evidence"] for fit in first + again) - 0.5 * math.log(max(int(snv_dp.size), 2))
 
 
 def _pelt_joint(
@@ -1926,68 +1366,7 @@ def _pelt_joint(
     min_seg: int = 2,
 ) -> list[tuple[int, int]]:
     """Exact PELT joint two-channel piecewise-constant Gaussian SSE segmentation."""
-    m = int(z_lrr.size)
-    if m < 2 * min_seg:
-        return [(0, m)]
-    pl1 = np.empty(m + 1, dtype=np.float64)
-    pl2 = np.empty(m + 1, dtype=np.float64)
-    pl1[0] = 0.0
-    pl2[0] = 0.0
-    np.cumsum(z_lrr, out=pl1[1:])
-    np.cumsum(z_lrr * z_lrr, out=pl2[1:])
-
-    wb = np.maximum(w_baf, 0.0)
-    zb = np.where(wb > 0.0, z_baf, 0.0)
-    pb0 = np.empty(m + 1, dtype=np.float64)
-    pb1 = np.empty(m + 1, dtype=np.float64)
-    pb2 = np.empty(m + 1, dtype=np.float64)
-    pb0[0] = 0.0
-    pb1[0] = 0.0
-    pb2[0] = 0.0
-    np.cumsum(wb, out=pb0[1:])
-    np.cumsum(wb * zb, out=pb1[1:])
-    np.cumsum(wb * zb * zb, out=pb2[1:])
-
-    f_cost = np.full(m + 1, np.inf, dtype=np.float64)
-    f_cost[0] = -pen
-    prev = np.zeros(m + 1, dtype=np.int32)
-    cand_starts = np.array([0], dtype=np.int32)
-    last = np.full(m + 1, m, dtype=np.int64)
-    for t in range(min_seg, m + 1):
-        new_s = t - min_seg
-        if new_s >= min_seg:
-            cand_starts = np.concatenate((cand_starts, np.asarray(new_s, dtype=cand_starts.dtype).ravel()))
-        nl = (t - cand_starts).astype(np.float64)
-        sl1 = pl1[t] - pl1[cand_starts]
-        sl2 = pl2[t] - pl2[cand_starts]
-        c_lrr = np.maximum(sl2 - (sl1 * sl1) / nl, 0.0)
-
-        nb = pb0[t] - pb0[cand_starts]
-        sb1 = pb1[t] - pb1[cand_starts]
-        sb2 = pb2[t] - pb2[cand_starts]
-        c_baf = np.where(nb > 0.0, np.maximum(sb2 - (sb1 * sb1) / np.maximum(nb, 1.0), 0.0), 0.0)
-
-        seg_c = c_lrr + c_baf
-        tot = f_cost[cand_starts] + seg_c + pen
-        bi = int(np.argmin(tot))
-        ft = float(tot[bi])
-        f_cost[t] = ft
-        prev[t] = int(cand_starts[bi])
-        # A cheaper path through t can replace a segment starting at s
-        # only at endpoints u >= t + min_seg. Earlier endpoints would
-        # leave the replacement [t, u) shorter than the minimum length.
-        dominated = cand_starts[f_cost[cand_starts] + seg_c > ft]
-        last[dominated] = np.minimum(last[dominated], t + min_seg - 1)
-        cand_starts = cand_starts[last[cand_starts] > t]
-
-    segs: list[tuple[int, int]] = []
-    cur = m
-    while cur > 0:
-        st = int(prev[cur])
-        segs.append((st, cur))
-        cur = st
-    segs.reverse()
-    return segs
+    return _core._cheapest_cuts(z_lrr, z_baf, w_baf, float(pen), int(min_seg))
 
 
 def segment_bins_joint(
@@ -2342,7 +1721,7 @@ def _infer_cnv_ploidy_impl(
     layer_lw = np.concatenate([[_LOG_HALF], altered_lw, altered_lw])
     scores, best_dc = _coarse_marginal_grid(
         lv, sev, baf_convs, p_grid, priors, rho_grid, psi_grid, ll_bo_raw, sigma_p_grid, weights=wv, quiet=layer_priors[1:],
-        log_w_t4=shape_lw[0], threads=nt_np,
+        log_w_t4=shape_lw[0], threads=nt,
     )
     scores += layer_lw[:, None, None]
     best_quiet = 1 + np.argmax(scores[1:], axis=0)
@@ -2390,18 +1769,16 @@ def _infer_cnv_ploidy_impl(
         has_snv = False
 
     sd_lrr = float(_SIGMA_DELTA_LRR)
+    snv_conc = conc
     sig_fine = _SIGMA_SEG_GRID
+    subclonal = _SubclonalStates(sa, sb)
     sp_init_cands = tuple(dict.fromkeys(keys[min(len(keys) - 1, i)] for keys in sigma_p_by_law for i in (0, 3, 5)))
 
-    def _refine_mode(r0: float, p0: float, dl0: float, fixed_sp: tuple[int, float] | None = None, layer: int = 0) -> dict[str, Any]:
+    def _refine_mode(r0: float, p0: float, dl0: float, layer: int = 0) -> dict[str, Any]:
         priors = layer_priors[layer]
         r, p, dl = r0, p0, dl0
         lv_d = lv - dl
-        sp = (
-            fixed_sp
-            if fixed_sp is not None
-            else _best_sigma_p(lv_d, sev, baf_convs, sp_init_cands, p_grid, priors, r, p, 0.02, ll_bo_raw, alpha=0.0)
-        )
+        sp = _best_sigma_p(lv_d, sev, baf_convs, sp_init_cands, p_grid, priors, r, p, 0.02, ll_bo_raw, alpha=0.0)
         al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, baf_convs[sp], p_grid, priors, r, p, sig_fine, ll_bo_raw, alphas=shapes)
         bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, shape_lw)]))
         alpha = shapes[bi_a]
@@ -2410,8 +1787,7 @@ def _infer_cnv_ploidy_impl(
             dl = _best_delta_lrr(lv, sev, baf_convs[sp], p_grid, priors, r, p, ss, ll_bo_raw, dl, wide=True, alpha=alpha)
             lv_d = lv - dl
         for _ in range(8):
-            if fixed_sp is None:
-                sp = _best_sigma_p(lv_d, sev, baf_convs, sigma_p_grid, p_grid, priors, r, p, ss, ll_bo_raw, alpha=alpha)
+            sp = _best_sigma_p(lv_d, sev, baf_convs, sigma_p_grid, p_grid, priors, r, p, ss, ll_bo_raw, alpha=alpha)
             bc = baf_convs[sp]
             ss = _best_sigma_seg(lv_d, sev, bc, p_grid, priors, r, p, sig_fine, ll_bo_raw, alpha=alpha)
             if sd_lrr > 0.0:
@@ -2432,8 +1808,11 @@ def _infer_cnv_ploidy_impl(
             )
             r = float(opt.x)
             _, comp, _ = _eval_marginal_cn(lv_d, sev, bc, p_grid, priors, r, p, ss, ll_bo_raw, alpha=alpha)
-            post = np.exp(np.clip(comp - _logsumexp(comp, axis=1, keepdims=True), -700.0, 0.0))
-            p_new = float(np.clip(np.sum(wv * (post @ priors.ct)) / w_sum, float(psi_grid[0]), float(priors.ct[-1])))
+            says = _logsumexp(comp, axis=1)
+            post = np.exp(np.clip(comp - says[:, None], -700.0, 0.0))
+            # A segment that fits no state well tells nothing about the mean
+            w_in = wv / (1.0 + np.exp(np.clip(lo_cm - _LOG_INLIER - says, -700.0, 700.0)))
+            p_new = float(np.clip(np.sum(w_in * (post @ priors.ct)) / max(float(np.sum(w_in)), 1.0e-300), float(psi_grid[0]), float(priors.ct[-1])))
             if abs(p_new - p_prev) < 1.0e-4 and abs(r - r_prev) < 1.0e-3:
                 p = p_new
                 break
@@ -2461,14 +1840,72 @@ def _infer_cnv_ploidy_impl(
         if sd_lrr > 0.0:
             ll_cn -= 0.5 * (dl / sd_lrr) ** 2
         ll_cn += float(layer_lw[layer])
-        bk = np.argmax(comp, axis=1)
+        return _climb({
+            "rho": r, "psi": p, "psi_marg": p, "ss": ss, "sp": sp, "dl": dl, "alpha": alpha, "ll_cn": ll_cn, "lp": best_lp, "layer": layer,
+        }, False)
+
+    # Segments that changed in some of the cells only lie between the whole numbers. Without them, a genome of twice the
+    # copies, whose whole numbers lie closer, would explain them better
+    def _with_subclones(x: dict[str, Any], sig_grid: np.ndarray, with_snvs: bool) -> dict[str, Any]:
+        """The karyotype, its states and its evidence at these values of purity, ploidy and offset."""
+        fit = _fit_with_subclones(
+            lv - x["dl"], sev, baf_convs[x["sp"]], p_grid, layer_priors[x["layer"]], subclonal, x["rho"], x["psi_marg"], sig_grid, ll_bo_raw, alpha=x["alpha"], threads=nt,
+        )
+        w_in = wv * fit.inlier
+        w_in /= max(float(np.sum(w_in)), 1.0e-300)
+        copies = np.sum(fit.clonal * priors.ct, axis=1) + np.sum(fit.subclonal * subclonal.ct, axis=(1, 2))
+        mean = float(np.sum(wv * copies) / max(float(np.sum(wv * fit.inlier)), 1.0e-300))
+        part = np.sum(fit.subclonal, axis=(1, 2)) > np.sum(fit.clonal, axis=1)
+        k_most, _, mean_a, mean_b = subclonal.most(fit.subclonal)
+        bk = np.where(part, k_most, np.argmax(fit.clonal, axis=1))
         nm_v, nn_v = sa[bk].astype(np.int32), sb[bk].astype(np.int32)
-        psi_hat = float(np.sum(wv * (nm_v + nn_v)) / w_sum)
-        is_wgd = float(np.sum(wv[nm_v >= 2]) / w_sum) >= 0.50
-        return {
-            "rho": r, "psi": psi_hat, "psi_marg": p, "ss": ss, "sp": sp, "dl": dl, "alpha": alpha,
-            "ll_cn": ll_cn, "is_wgd": is_wgd, "nm_v": nm_v, "nn_v": nn_v, "lp": best_lp, "layer": layer,
-        }
+        doublings = 0  # the major chromosome of at least half of the genome has 2, 4, ... copies
+        while float(np.sum(w_in[nm_v >= 2 ** (doublings + 1)])) >= 0.50:
+            doublings += 1
+        # A karyotype that holds over many scales of noise is more likely than one that needs just this one
+        scales = fit.over_scales - fit.ll if sig_grid.size > 1 else x.get("scales", 0.0)
+        ll = fit.ll + scales + shape_lw[shapes.index(x["alpha"])] + float(layer_lw[x["layer"]])
+        if sd_lrr > 0.0:
+            ll -= 0.5 * (x["dl"] / sd_lrr) ** 2
+        # Each doubling is as likely after the last one as the first. How often genomes double is all that is known of their mean
+        # copies beforehand
+        joint = ll + doublings * math.log(_DOUBLED_SHARE) + math.log1p(-_DOUBLED_SHARE)
+        snv_fit = None
+        if with_snvs and has_snv:
+            snv_fit = _fit_snv_clones_bic(
+                vs_s, vd_s, va_s, np.where(part, mean_a, nm_v), np.where(part, mean_b, nn_v), x["rho"], conc=snv_conc, max_iter=200, threads=nt, like=x.get("snv_fit"),
+            )
+            joint += snv_fit["evidence"]
+        return dict(x, psi=mean, ss=fit.ss, scales=scales, ll_all=ll, joint=joint, snv_fit=snv_fit, nm_v=nm_v, nn_v=nn_v, doublings=doublings, is_wgd=doublings > 0)
+
+    def _climb(x: dict[str, Any], with_snvs: bool) -> dict[str, Any]:
+        """The best values near these, by the segments alone or by the SNVs as well."""
+        x = _with_subclones(x, sig_fine, with_snvs)
+        for step in (0.02, 0.01, 0.005):
+            tries = [lambda y: {"psi_marg": float(np.clip(y["psi"], float(psi_grid[0]), float(priors.ct[-1])))}]
+            tries += [lambda y, d=s * step: {"rho": float(np.clip(y["rho"] + d, 0.015, 0.995))} for s in (-1.0, 1.0)]
+            if sd_lrr > 0.0 and not with_snvs:
+                tries += [lambda y, d=s * step: {"dl": float(np.clip(y["dl"] + d, -_DELTA_LRR_BOUND, _DELTA_LRR_BOUND))} for s in (-1.0, 1.0)]
+            better = True
+            while better:
+                before = x["joint"]
+                for change in tries:
+                    y = _with_subclones(dict(x, **change(x)), np.array([x["ss"]]), with_snvs)
+                    if y["joint"] > x["joint"]:
+                        x = y
+                y = _with_subclones(x, sig_fine, with_snvs)
+                if y["joint"] > x["joint"]:
+                    x = y
+                better = x["joint"] > before + 0.1  # INFRA: of the logarithm of the evidence; less decides nothing
+        return x
+
+    def _with_likelihood(x: dict[str, Any]) -> dict[str, Any]:
+        """The same, with its evidence if no segment had changed in some of the cells only, and the prior of its states."""
+        ll, _, lp = _eval_marginal_cn(
+            lv - x["dl"], sev, baf_convs[x["sp"]], p_grid, layer_priors[x["layer"]], x["rho"], x["psi_marg"], x["ss"], ll_bo_raw, alpha=x["alpha"],
+        )
+        ll += shape_lw[shapes.index(x["alpha"])] + float(layer_lw[x["layer"]])
+        return dict(x, lp=lp, ll_cn=ll - (0.5 * (x["dl"] / sd_lrr) ** 2 if sd_lrr > 0.0 else 0.0))
 
     cn_modes: list[dict[str, Any]] = []
 
@@ -2476,30 +1913,31 @@ def _infer_cnv_ploidy_impl(
         r0, p0, lay = at
         ir = int(np.argmin(np.abs(rho_grid - r0)))
         ip = int(np.argmin(np.abs(psi_grid - p0)))
-        return _refine_mode(r0, p0, float(best_dc[lay, ir, ip]), fixed_sp=None, layer=lay)
+        return _refine_mode(r0, p0, float(best_dc[lay, ir, ip]), layer=lay)
 
     for m in _each(_refine_peak, modes, nt_np):
         if any(m["layer"] == x["layer"] and abs(m["rho"] - x["rho"]) < 0.015 and abs(m["psi"] - x["psi"]) < 0.05 and m["is_wgd"] == x["is_wgd"] for x in cn_modes):
             continue
         cn_modes.append(m)
 
-    # Preserve self-consistent halved WGD gauge twins at moderate BAF dispersion so sharp low-sp
-    # high-ploidy Farey attractors cannot hide their lower-ploidy twin before joint SNV scoring.
-    cn_modes.sort(key=lambda x: (-x["ll_cn"], x["psi"], x["rho"]))
-    for x in cn_modes[:3]:
-        p_half = 0.5 * x["psi"]
-        if p_half >= _PSI_GRID_MIN:
-            law_keys = sigma_p_by_law[x["sp"][0]]
-            sp_twin = law_keys[min(len(law_keys) - 1, 4)]
-            r_half = float(np.clip(2.0 * x["rho"] / (1.0 + x["rho"]), 0.015, 0.995))
-            m = _refine_mode(r_half, p_half, 0.0, fixed_sp=sp_twin)
-            if not any(abs(m["rho"] - y["rho"]) < 0.015 and abs(m["psi"] - y["psi"]) < 0.05 and m["is_wgd"] == y["is_wgd"] for y in cn_modes):
-                cn_modes.append(m)
+    # Every karyotype predicts the same depths and allele fractions as one with half the copies, at the purity below, wherever
+    # its copies are even; where they are odd, half the cells would have changed. That one is a candidate as well
+    cn_modes.sort(key=lambda x: (-x["ll_all"], x["psi"], x["rho"]))
+    halves = [
+        dict(
+            x, rho=float(np.clip(2.0 * x["rho"] / (1.0 + x["rho"]), 0.015, 0.995)), psi_marg=0.5 * x["psi_marg"],
+            layer=max(0, x["layer"] - altered.size),  # one that was mostly as it was after doubling was so before it
+        )
+        for x in cn_modes[:3] if 0.5 * x["psi_marg"] >= _PSI_GRID_MIN
+    ]
+    for m in _each(lambda x: _with_likelihood(_climb(x, False)), halves, nt_np):
+        if not any(m["layer"] == y["layer"] and abs(m["rho"] - y["rho"]) < 0.015 and abs(m["psi"] - y["psi"]) < 0.05 and m["is_wgd"] == y["is_wgd"] for y in cn_modes):
+            cn_modes.append(m)
 
     if not cn_modes:
         return _diploid_result(n_segs, n_snv_out, sw_err, warnings)
 
-    cn_modes.sort(key=lambda x: (-x["ll_cn"], x["psi"], x["rho"]))
+    cn_modes.sort(key=lambda x: (-x["ll_all"], x["psi"], x["rho"]))
     # Score every deduplicated CN mode jointly with SNVs so low-purity modes are not truncated
     # behind near-zero-purity CN-only modes before SNV multiplicity evidence is evaluated.
     psi_lo_c, psi_hi_c = float(psi_grid[0]), float(psi_grid[-1])
@@ -2509,20 +1947,20 @@ def _infer_cnv_ploidy_impl(
     ]
     cand_modes = _in_dom if _in_dom else list(cn_modes)
 
-    snv_conc = conc
-    refined: list[dict[str, Any]] = []
-    for x in cand_modes:
-        snv_fit = None
-        if has_snv:
-            snv_fit = _fit_snv_clones_bic(vs_s, vd_s, va_s, x["nm_v"], x["nn_v"], x["rho"], conc=snv_conc, max_iter=200)
-        joint = x["ll_cn"] + (-0.5 * snv_fit["bic"] if snv_fit is not None else 0.0) - math.log(max(float(x["psi"]), 0.5)) + math.log(_DOUBLED_SHARE if x["is_wgd"] else 1.0 - _DOUBLED_SHARE)
-        entry = dict(x)
-        entry["snv_fit"] = snv_fit
-        entry["joint"] = joint
-        refined.append(entry)
-
-    refined.sort(key=lambda x: (-x["joint"], x["psi"], x["rho"]))
-    best = refined[0]
+    order = lambda x: (-x["joint"], x["psi"], x["rho"])
+    refined = sorted(_each(lambda x: _with_subclones(x, np.array([x["ss"]]), True), cand_modes, nt_np), key=order)
+    if has_snv:
+        # The fractions of the SNVs tell the purity as well. Every karyotype is also tried at that of the best one; then the best
+        # of every number of doublings at the purity that suits it and the SNVs
+        suited = refined[0]["rho"]
+        refined = sorted((min(pair, key=order) for pair in zip(refined, _each(lambda x: _with_subclones(dict(x, rho=suited), np.array([x["ss"]]), True), refined, nt_np))), key=order)
+        leaders: dict[int, int] = {}
+        for i, x in enumerate(refined):
+            leaders.setdefault(x["doublings"], i)
+        for i, x in zip(leaders.values(), _each(lambda i: _climb(refined[i], True), leaders.values(), nt_np)):
+            refined[i] = x
+        refined.sort(key=order)
+    best = refined[0] = _with_likelihood(refined[0])
 
     # Exact 2D integrated marginal log-Bayes factor log P(D | H1) - log P(D | H0)
     # under canonical Jeffreys Beta(0.5, 0.5) prior on purity rho and scale-invariant Jeffreys 1/psi prior on ploidy psi.
@@ -2549,9 +1987,9 @@ def _infer_cnv_ploidy_impl(
                 bf_scores[x["layer"], ir_m, ip_m] = float(x["ll_cn"])
     log_bf_cn = float(_logsumexp((bf_scores + log_w_rp).ravel())) - null_ll
     if has_snv and best["snv_fit"] is not None:
-        null_snv = _null_snv_bic(vs_s, vd_s, va_s, n_valid, snv_conc, float(best["rho"]))
+        null_snv = _null_snv_evidence(vs_s, vd_s, va_s, n_valid, snv_conc, float(best["rho"]), nt)
         max_ll_cn = max(x["ll_cn"] for x in cn_modes)
-        dsnv_best = (float(best["ll_cn"]) - max_ll_cn) - 0.5 * (float(best["snv_fit"]["bic"]) - null_snv)
+        dsnv_best = (float(best["ll_cn"]) - max_ll_cn) + best["snv_fit"]["evidence"] - null_snv
         log_bf_joint = log_bf_cn + dsnv_best
         dll_null = float(np.logaddexp(log_bf_cn, log_bf_joint)) - math.log(2.0)
     else:
@@ -2584,8 +2022,17 @@ def _infer_cnv_ploidy_impl(
         lrr - dl_best, sig_all, bc_all, p_grid, nm_out, nn_out,
         score_all[np.arange(n_segs), bk_low], sa[bk_low], sb[bk_low], rho, dg, best["alpha"],
     )
+    # Where only some of the cells have changed, the state of most, and how many have it
+    fit_all = _fit_with_subclones(
+        lrr - dl_best, se_all, bc_all, p_grid, layer_priors[best["layer"]], subclonal, rho, best["psi_marg"], np.array([best["ss"]]),
+        _logsumexp(baf_table + np.log(_trapz_weights(p_grid) / float(p_grid[-1] - p_grid[0]))[None, :], axis=1), alpha=best["alpha"], threads=nt,
+    )
+    seg_ccf = np.where((nm_out != 1) | (nn_out != 1), 1.0, 0.0)
+    part = np.sum(fit_all.subclonal, axis=(1, 2)) > np.sum(fit_all.clonal, axis=1)
+    k_most, cells, mean_a, mean_b = subclonal.most(fit_all.subclonal)
+    nm_out[part], nn_out[part], seg_ccf[part] = sa[k_most[part]], sb[k_most[part]], cells[part]
     if sf is not None and not sf["converged"]:
-        sf = _fit_snv_clones_bic(vs_s, vd_s, va_s, nm_out[v_ord], nn_out[v_ord], rho, conc=snv_conc, max_iter=2000)
+        sf = _fit_snv_clones_bic(vs_s, vd_s, va_s, np.where(part, mean_a, nm_out)[v_ord], np.where(part, mean_b, nn_out)[v_ord], rho, conc=snv_conc, max_iter=2000, threads=nt)
 
     dip_modes = [x["joint"] for x in refined if not x["is_wgd"]]
     wgd_modes = [x["joint"] for x in refined if x["is_wgd"]]
@@ -2621,7 +2068,7 @@ def _infer_cnv_ploidy_impl(
         "n_major": nm_out,
         "n_minor": nn_out,
         "total_cn": nm_out + nn_out,
-        "seg_ccf": np.where((nm_out != 1) | (nn_out != 1), 1.0, 0.0),
+        "seg_ccf": seg_ccf,
         "n_clones": int(sf["n_clones"]),
         "clone_ccfs": sf["clone_ccfs"],
         "clone_weights": sf["clone_weights"],

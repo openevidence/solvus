@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     if (argc != 4) return 1;
     Known known;
     Reader input(argv[1], argv[2], argv[3], {{{"example", 0, 180}}}, known, known, 1);
-    input.read_again([&](const std::vector<Window>& windows) {
+    input.read_again([&](size_t, const std::vector<Window>& windows) {
         for (const Window& w: windows) {
             int count[2][2] = {};
             std::vector<bool> seen(w.text.size(), false);

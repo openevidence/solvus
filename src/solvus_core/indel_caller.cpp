@@ -171,8 +171,6 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     std::vector<Window>().swap(sample);
     trim_heap_pages();
 
-    std::vector<IndelCall> out;
-    double stretches = 0, somatic = 0, both = 0;
     const auto write = [&](const Window& w, const Site& s, const Verdict& v, double post, const std::vector<Already>& new_ones, std::vector<IndelCall>& found) {
         const std::string& ref = s.text[0];
         const auto as_seen = [&](int a, int whose) {
@@ -210,56 +208,92 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
             found.push_back(q);
         }
     };
-    const auto judge_pending = [&](std::vector<Pending>& given_pending, [[maybe_unused]] int with) {
-        NOISE_OMP(omp parallel num_threads(with)) {
-            Preparer p;
-            std::vector<IndelCall> found;
-            double counted[3] = {0, 0, 0};
-            NOISE_OMP(omp for schedule(dynamic, 32))
-            for (int64_t k = 0; k < static_cast<int64_t>(given_pending.size()); ++k) {
-                if (!given_pending[static_cast<size_t>(k)].key().stands_out) continue;
-                const Window w = std::move(given_pending[static_cast<size_t>(k)]).open();
-                const Site s = model.ready(w, p);
-                const Verdict v = model.judge(s);
-                const double post = model.posterior(v), old = model.as_old(v);
-                ++counted[0];
-                counted[1] += post;
-                counted[2] += (1 - post) * (std::exp(model.as_hidden(v) - old) + std::exp(model.as_alike(v) - old));
-                // either copy of the chromosome may have changed, and in some of the cells further: what is new becomes part of what
-                // the tumour has, and the question is asked again
-                std::vector<std::pair<Verdict, double>> told{{v, post}};
-                std::vector<Already> new_ones;
-                while (told.back().second >= .5) {
-                    const Verdict& last = told.back().first;
-                    new_ones.push_back({last.changed, last.to});
-                    const Verdict more = model.judge(s, v.own, new_ones);
-                    told.push_back({more, model.posterior(more)});
-                }
-                for (const auto& [x, p_new] : told)
-                    if (p_new > .05) write(w, s, x, p_new, new_ones, found);  // what has one chance in twenty of being new
-            }
-            NOISE_OMP(omp critical(gap_found)) {
-                out.insert(out.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
-                stretches += counted[0];
-                somatic += counted[1];
-                both += counted[2];
-            }
+    // What the windows of one part hold. Sums are whole numbers of 2^-36, which add up to the same in any order
+    struct Part {
+        std::vector<IndelCall> found;
+        int64_t stretches = 0, somatic = 0, both = 0;
+    };
+    constexpr double kUnit = 68719476736.0;
+    std::vector<Preparer> preparer(static_cast<size_t>(threads));
+    const auto judge_window = [&](const Window& w, Part& part) {
+#ifdef _OPENMP
+        Preparer& p = preparer[static_cast<size_t>(omp_get_thread_num())];
+#else
+        Preparer& p = preparer[0];
+#endif
+        const Site s = model.ready(w, p);
+        const Verdict v = model.judge(s);
+        const double post = model.posterior(v), old = model.as_old(v), shared = (1 - post) * (std::exp(model.as_hidden(v) - old) + std::exp(model.as_alike(v) - old));
+        if (!std::isfinite(post + shared)) throw std::runtime_error("the model of insertions and deletions met an undefined number");  // never told as "no variants"
+        ++part.stretches;
+        part.somatic += std::llround(post * kUnit);
+        part.both += std::llround(shared * kUnit);
+        // either copy of the chromosome may have changed, and in some of the cells further: what is new becomes part of what
+        // the tumour has, and the question is asked again
+        std::vector<std::pair<Verdict, double>> told{{v, post}};
+        std::vector<Already> new_ones;
+        while (told.back().second >= .5) {
+            const Verdict& last = told.back().first;
+            new_ones.push_back({last.changed, last.to});
+            const Verdict more = model.judge(s, v.own, new_ones);
+            told.push_back({more, model.posterior(more)});
+        }
+        for (const auto& [x, p_new] : told)
+            if (p_new > .05) write(w, s, x, p_new, new_ones, part.found);  // what has one chance in twenty of being new
+    };
+    const auto add = [&](Part& to, Part&& from) {
+        to.found.insert(to.found.end(), std::make_move_iterator(from.found.begin()), std::make_move_iterator(from.found.end()));
+        to.stretches += from.stretches;
+        to.somatic += from.somatic;
+        to.both += from.both;
+    };
+    constexpr size_t kTogether = 32;
+    Part all;
+    std::string failure;
+    const auto guarded = [&](auto&& f) {
+        try {
+            f();
+        } catch (const std::exception& e) {
+            NOISE_OMP(omp critical(gap_judged))
+            if (failure.empty()) failure = e.what();
         }
     };
     if (reader.complete) {
-        judge_pending(reader.kept_pending, threads);
-        std::vector<Pending>().swap(reader.kept_pending);
+        auto& kept = reader.kept_pending;
+        std::vector<std::pair<size_t, size_t>> start;  // of every part: the tile and the window in it
+        for (size_t tile = 0; tile < kept.size(); ++tile)
+            for (size_t k = 0; k < kept[tile].size(); k += kTogether) start.emplace_back(tile, k);
+        std::vector<Part> part(start.size());
+        NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(threads))
+        for (size_t j = 0; j < part.size(); ++j)
+            guarded([&] {
+                auto& of = kept[start[j].first];
+                for (size_t k = start[j].second; k < std::min(of.size(), start[j].second + kTogether); ++k) {
+                    judge_window(std::move(of[k]).open(), part[j]);
+                }
+            });
+        for (Part& x : part) add(all, std::move(x));
+        std::vector<std::vector<Pending>>().swap(kept);
     } else {
-        reader.read_again_pending([&](std::vector<Pending>& batch) {
-            judge_pending(batch, threads);
+        std::vector<Part> part(reader.tiles());
+        reader.read_again([&](size_t tile, std::vector<Window>& window) {
+            std::vector<Part> piece((window.size() + kTogether - 1) / kTogether);
+            for (size_t j = 0; j < piece.size(); ++j) {  // threads without a tile of their own help
+                NOISE_OMP(omp task firstprivate(j) shared(window, piece, guarded, judge_window))
+                guarded([&] { for (size_t k = j * kTogether; k < std::min(window.size(), (j + 1) * kTogether); ++k) judge_window(std::exchange(window[k], Window{}), piece[j]); });
+            }
+            NOISE_OMP(omp taskwait)
+            for (Part& x : piece) add(part[tile], std::move(x));
         });
+        for (Part& x : part) add(all, std::move(x));
     }
+    if (!failure.empty()) throw std::runtime_error(failure);
+    std::vector<IndelCall> out = std::move(all.found);
     report.sv_calls = call_somatic_svs(tumour, normal, fasta, chroms, intervals, told, reader.sv_obs, reader.sv_tumour_molecules, &to_cfg, threads);
-    report.stretches = stretches;
-    report.somatic = somatic;
-    report.both = both;
-    if (!std::isfinite(somatic + both)) throw std::runtime_error("the model of insertions and deletions met an undefined number");  // never told as "no variants"
-    std::sort(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return std::tie(a.chrom, a.pos0, a.ref, a.alt, b.post) < std::tie(b.chrom, b.pos0, b.ref, b.alt, a.post); });
+    report.stretches = static_cast<double>(all.stretches);
+    report.somatic = static_cast<double>(all.somatic) / kUnit;
+    report.both = static_cast<double>(all.both) / kUnit;
+    std::stable_sort(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return std::tie(a.chrom, a.pos0, a.ref, a.alt, b.post) < std::tie(b.chrom, b.pos0, b.ref, b.alt, a.post); });
     out.erase(std::unique(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return a.chrom == b.chrom && a.pos0 == b.pos0 && a.ref == b.ref && a.alt == b.alt; }), out.end());
 #if defined(__GLIBC__)
     malloc_trim(0);

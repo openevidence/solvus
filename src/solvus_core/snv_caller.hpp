@@ -86,6 +86,7 @@ struct SnvReport {  // how the noise model fitted this pair
         int64_t start0 = 0, end0 = 0;
         uint64_t t_reads = 0, n_reads = 0;
         uint32_t gc_bases = 0, acgt_bases = 0;
+        uint64_t depth = 0, depth2 = 0;  // of the normal (of a tumour alone), summed over the bases, and its square
     };
     std::vector<HetObs> to_hets;
     std::vector<PairedHetObs> paired_hets;

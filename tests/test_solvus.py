@@ -23,7 +23,7 @@ pytestmark = pytest.mark.filterwarnings("error")
 
 
 def test_version_and_zero_knob_api():
-    assert solvus.__version__ == "0.17.0"
+    assert solvus.__version__ == "0.18.0"
     allowed = {
         "call_somatic": {
             "tumor_bam", "ref_fasta", "out_dir", "normal_bam", "region", "regions_bed",
@@ -86,21 +86,6 @@ def test_twin_parity_all_kernels_and_negative_ps():
     sc_c = _core.score_somatic_locus(lc, ch)
     sc_t = _twin.score_somatic_locus(lc, ch)
     assert math.isclose(sc_c[1], sc_t[1], rel_tol=1e-10, abs_tol=1e-12)
-
-
-def test_ploidy_pure_python_fallback_no_core():
-    orig = ploidy_mod._core
-    ploidy_mod._core = None
-    try:
-        res = ploidy_mod.infer_cnv_ploidy(
-            np.zeros(4), np.ones(4),
-            np.repeat(np.arange(4, dtype=np.int32), 20),
-            np.full(80, 30, dtype=np.int32),
-            np.full(80, 15, dtype=np.int32),
-        )
-        assert res["purity"] == 0.0 and res["ploidy"] == 2.0
-    finally:
-        ploidy_mod._core = orig
 
 
 def test_cli_exit_codes_nonfinite_and_pickle_rejection(tmp_path: Path):
@@ -959,23 +944,6 @@ def test_v031_diploid_baf_jitter_null_symmetric_sigma_p():
         s_alt = rng.binomial(s_dp, s_p).astype(np.int32)
         res = solvus.infer_cnv_ploidy(lrr, w, s_seg, s_dp, s_alt, threads=4)
         assert res["purity"] == 0.0 and res["ploidy"] == 2.0 and not res["is_wgd"], f"seed={seed}: {res}"
-    # Pure-Python fallback (_core=None) on seed 1000
-    rng = np.random.default_rng(1000)
-    S_py = 10
-    s_seg_py = np.repeat(np.arange(S_py, dtype=np.int32), 400)
-    lrr_py = rng.normal(0.0, 0.008, S_py)
-    s_dp_py = rng.poisson(45, s_seg_py.size).astype(np.int32)
-    seg_p_py = np.clip(rng.normal(0.5, 0.035, S_py), 0.35, 0.65)
-    s_p_py = np.where(rng.random(s_seg_py.size) < 0.5, seg_p_py[s_seg_py], 1.0 - seg_p_py[s_seg_py])
-    s_alt_py = rng.binomial(s_dp_py, s_p_py).astype(np.int32)
-    orig_core = pm._core
-    try:
-        pm._core = None
-        res_py = pm.infer_cnv_ploidy(lrr_py, np.ones(S_py), s_seg_py, s_dp_py, s_alt_py, threads=1)
-        assert res_py["purity"] == 0.0 and res_py["ploidy"] == 2.0 and not res_py["is_wgd"], f"py fallback: {res_py}"
-    finally:
-        pm._core = orig_core
-
 
 
 def test_v040_delta_lrr_shift_invariance_and_null_calibration():
@@ -1356,7 +1324,7 @@ def test_v041_offtarget_low_ndp_eb_em_contraction_and_bed_invariance(tmp_path):
     """Adding poorly covered (NDP=0..2) off-target germline hets must not inflate pi_som or alter in-BED calls."""
     import gzip, shutil, subprocess
     import solvus
-    assert solvus.__version__ == "0.17.0"
+    assert solvus.__version__ == "0.18.0"
     sam = shutil.which("samtools")
     if sam is None or not solvus._core.HAVE_HTSLIB:
         pytest.skip("requires samtools and htslib")

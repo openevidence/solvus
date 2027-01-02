@@ -3,7 +3,9 @@
 // and how far the molecule can be trusted at every repeat. And where on the chromosome it lies: how much of each inherited
 // copy the tumour has kept there.
 #include "solvus_core/gap_laws.hpp"
+#include <exception>
 #include <span>
+#include <unordered_map>
 
 namespace solvus::gap {
 
@@ -321,6 +323,31 @@ class Preparer {
   private:
     Comparer compare_;
 
+    // f(i, comparer) for every i below n. A place in a pile-up may have tens of thousands of strings: threads that wait help
+    template <class F>
+    void shared_out(size_t n, F&& f) {
+        constexpr size_t kPart = 64;  // INFRA: strings of a task
+        if (n < 2 * kPart) {
+            for (size_t i = 0; i < n; ++i) f(i, compare_);
+            return;
+        }
+        std::exception_ptr failure;
+        for (size_t from = 0; from < n; from += kPart) {
+            NOISE_OMP(omp task firstprivate(from) shared(f, failure, n))
+            {
+                try {
+                    Comparer compare;
+                    for (size_t i = from; i < std::min(n, from + kPart); ++i) f(i, compare);
+                } catch (...) {
+                    NOISE_OMP(omp critical(gap_strings))
+                    failure = std::current_exception();
+                }
+            }
+        }
+        NOISE_OMP(omp taskwait)
+        if (failure) std::rethrow_exception(failure);
+    }
+
     // How long every repeat of every allele is with the changed bases of each string that has some
     static void with_bases(Site& s) {
         const Window& w = *s.window;
@@ -378,19 +405,13 @@ class Preparer {
         }
         struct Known {
             Text raw;
-            int freed;
+            std::string freed;
             double log_p;
             int number;
         };
         std::vector<Known> known;
         s.left_of.assign(n, 0);
         s.bases_of.assign(n, -1);
-        const auto add = [&](std::string t) {
-            for (size_t k = 0; k < s.text.size(); ++k)
-                if (s.text[k] == t) return static_cast<int>(k);
-            s.text.push_back(std::move(t));
-            return static_cast<int>(s.text.size()) - 1;
-        };
         // what it costs to take a base for a changed one: a variant beside the gap has a chance of one in a thousand, a
         // misread base that of its quality. Of every string on average over its molecules
         std::vector<size_t> at(n + 1, 0);
@@ -398,63 +419,78 @@ class Preparer {
         std::vector<double> changed(at[n], 0);
         for (const Molecule& m : w.molecule)
             for (size_t i = 0; i < w.text[m.text].size(); ++i) changed[at[m.text] + i] += m.n * std::min(7., 1.1 + .69 * w.quality[m.quality + i + 1]);
-        std::vector<int> points;
-        for (size_t b = 0; b < n; ++b) {
+        struct Source {
+            std::string freed;
+            double cost = 1e300;
+            int from = -1;
+        };
+        std::vector<Source> source(n);
+        const auto molecules_of = [&](size_t b) { return count[b][0] + count[b][1]; };
+        // of the first so many known strings, the one that string b comes from
+        const auto trace = [&](size_t b, size_t so_many, Comparer& compare) {
             const std::string& shown = w.text[b];
-            const int molecules = count[b][0] + count[b][1];
             double* cost_of = changed.data() + at[b];
-            if (!b) {
-                s.left_of[b] = add(shown);
-            } else {
-                points.resize(shown.size());
-                for (size_t i = 0; i < shown.size(); ++i) {
-                    cost_of[i] /= std::max(1, molecules);
-                    points[i] = static_cast<int>(cost_of[i] * (16 * 64 / 7.));
-                }
-                double best = 1e300;
-                std::string freed_best = shown;
-                const Known* from = nullptr;
-                for (const Known& k : known) {
-                    const bool same = k.raw.s.size() == shown.size();
-                    if ((same ? 0 : 4) - k.log_p >= best) continue;  // a gap costs four at the least
-                    int other = 0;
-                    double cost = -k.log_p;
-                    if (same)
-                        for (size_t i = 0; i < shown.size(); ++i)
-                            if (shown[i] != k.raw.s[i]) {
-                                ++other;
-                                cost += cost_of[i];
-                            }
-                    if (same && other == 1) {
-                        if (cost < best) {
-                            best = cost;
-                            from = &k;
-                            freed_best = s.text[static_cast<size_t>(k.freed)];
-                        }
-                        continue;
-                    }
-                    const Difference d = compare_(k.raw, shown, points.data());
-                    if (d.n < 0) continue;
-                    cost = -k.log_p;
-                    for (int j = 0; j < d.n; ++j) {
-                        const Change& x = d.change[static_cast<size_t>(j)];
-                        const double size = std::abs(static_cast<int>(x.size));
-                        cost += !x.size ? cost_of[x.shown] : x.repeat < 0 ? 9 + .5 * std::log(size) : 4 + 2 * (size / unit_of(k.raw, x) - 1);
-                    }
-                    if (cost < best) {
-                        best = cost;
-                        from = &k;
-                        freed_best = freed(k.raw, d, shown, s.text[static_cast<size_t>(k.freed)]);
-                    }
-                }
-                s.left_of[b] = add(std::move(freed_best));
-                // they are its own if it is likelier to be an allele than another one with misread bases
-                if (molecules >= 2 && -std::log((molecules + .5) / (all + 1.)) < best)
-                    s.bases_of[b] = s.text[static_cast<size_t>(s.left_of[b])] == shown ? -1 : static_cast<int>(b);
-                else if (from && from->number && s.text[static_cast<size_t>(from->freed)] != from->raw.s)
-                    s.bases_of[b] = from->number;
+            std::vector<int> points(shown.size());
+            for (size_t i = 0; i < shown.size(); ++i) {
+                cost_of[i] /= std::max(1, molecules_of(b));
+                points[i] = static_cast<int>(cost_of[i] * (16 * 64 / 7.));
             }
-            if (!b || (molecules >= 2 && known.size() < 16)) known.push_back({Text(shown), s.left_of[b], std::log((molecules + .5) / (all + 1.)), static_cast<int>(b)});
+            Source& best = source[b];
+            best.freed = shown;
+            for (size_t number = 0; number < so_many; ++number) {
+                const Known& k = known[number];
+                const bool same = k.raw.s.size() == shown.size();
+                if ((same ? 0 : 4) - k.log_p >= best.cost) continue;  // a gap costs four at the least
+                int other = 0;
+                double cost = -k.log_p;
+                if (same)
+                    for (size_t i = 0; i < shown.size(); ++i)
+                        if (shown[i] != k.raw.s[i]) {
+                            ++other;
+                            cost += cost_of[i];
+                        }
+                if (same && other == 1) {
+                    if (cost < best.cost) best = {k.freed, cost, static_cast<int>(number)};
+                    continue;
+                }
+                const Difference d = compare(k.raw, shown, points.data());
+                if (d.n < 0) continue;
+                cost = -k.log_p;
+                for (int j = 0; j < d.n; ++j) {
+                    const Change& x = d.change[static_cast<size_t>(j)];
+                    const double size = std::abs(static_cast<int>(x.size));
+                    cost += !x.size ? cost_of[x.shown] : x.repeat < 0 ? 9 + .5 * std::log(size) : 4 + 2 * (size / unit_of(k.raw, x) - 1);
+                }
+                if (cost < best.cost) best = {freed(k.raw, d, shown, k.freed), cost, static_cast<int>(number)};
+            }
+        };
+        // Which strings are known does not depend on where the others come from: these first, then the rest in any order
+        std::vector<size_t> before(n, 0);  // known strings ahead of each
+        std::vector<size_t> rest;
+        for (size_t b = 0; b < n; ++b) {
+            before[b] = known.size();
+            if (b && (molecules_of(b) < 2 || known.size() >= 16)) {
+                rest.push_back(b);
+                continue;
+            }
+            if (b) trace(b, known.size(), compare_);
+            else source[b].freed = w.text[b];
+            known.push_back({Text(w.text[b]), source[b].freed, std::log((molecules_of(b) + .5) / (all + 1.)), static_cast<int>(b)});
+        }
+        shared_out(rest.size(), [&](size_t i, Comparer& compare) { trace(rest[i], before[rest[i]], compare); });
+        std::unordered_map<std::string, int> number_of;
+        for (size_t b = 0; b < n; ++b) {
+            Source& x = source[b];
+            const auto [it, is_new] = number_of.try_emplace(x.freed, static_cast<int>(s.text.size()));
+            if (is_new) s.text.push_back(x.freed);
+            s.left_of[b] = it->second;
+            if (!b) continue;
+            // they are its own if it is likelier to be an allele than another one with misread bases
+            if (molecules_of(b) >= 2 && -std::log((molecules_of(b) + .5) / (all + 1.)) < x.cost)
+                s.bases_of[b] = x.freed == w.text[b] ? -1 : static_cast<int>(b);
+            else if (const Known* from = x.from < 0 ? nullptr : &known[static_cast<size_t>(x.from)]; from && from->number && from->freed != from->raw.s)
+                s.bases_of[b] = from->number;
+            x = Source{};
         }
         for (int l = 0; l < 2; ++l) {
             s.commonest[l].assign(s.text.size(), -1);
@@ -489,7 +525,12 @@ class Preparer {
             s.allele_of[static_cast<size_t>(t)] = static_cast<int>(s.allele.size());
             s.allele.emplace_back(s.text[static_cast<size_t>(t)]);
             s.text_of.push_back(t);
-            for (size_t b = 0; b < s.text.size(); ++b) s.difference.push_back(static_cast<int>(b) == t ? Difference{} : compare_(s.allele.back(), s.text[b]));
+            constexpr size_t kPage = size_t{1} << 12;  // INFRA: differences that are held before they are packed
+            for (size_t from = 0; from < s.text.size(); from += kPage) {
+                std::vector<Difference> page(std::min(kPage, s.text.size() - from));
+                shared_out(page.size(), [&](size_t i, Comparer& compare) { if (static_cast<int>(from + i) != t) page[i] = compare(s.allele.back(), s.text[from + i]); });
+                for (const Difference& d : page) s.difference.push_back(d);
+            }
             return true;
         };
         const auto make = [&](std::string t) {  // a string that no molecule shows: one more column in the table of differences
@@ -695,7 +736,7 @@ class CopyMap {
 
     const auto& usual() const { return usual_; }  // how common each share of the first copy is, in equal steps from none to all
 
-    void learn(const double* wrong_label) {
+    void learn(const double* wrong_label, [[maybe_unused]] int threads) {
         const size_t n = bin_.size();
         std::copy(wrong_label, wrong_label + 3, wrong_);
         if (!n) return;
@@ -744,6 +785,7 @@ class CopyMap {
             }
             missing_ = sum / (static_cast<double>(n) + 50);
         }
+        NOISE_OMP(omp parallel for schedule(static) num_threads(threads))
         for (size_t i = 0; i < n; ++i) {
             double log_p[kLevels][kMissing], most = kNo, before[kMissing], top = kNo;
             for (int m = 0; m < kMissing; ++m) top = std::max(top, before[m] = normal[i][static_cast<size_t>(m)] + std::log(m ? missing_ / (kMissing - 1) : 1 - missing_));
@@ -765,6 +807,16 @@ class CopyMap {
         }
         share_.assign(n, {});
         meaningless_.assign(n, 0);
+        // The chain begins anew on every chromosome, and where it begins is drawn from what is usual
+        std::vector<size_t> begin;
+        for (size_t i = 0; i < n; ++i)
+            if (!i || bin_[i].chrom != bin_[i - 1].chrom) begin.push_back(i);
+        const size_t chains = begin.size();
+        begin.push_back(n);
+        struct Changes {
+            double swapped = 0, jumped = 0, within = 0, along = 0;
+            std::array<double, kLevels> drawn{};
+        };
         for (int round = 0; round < 12; ++round) {
             const auto step = [&](size_t i) {
                 const bool same = bin_[i].chrom == bin_[i - 1].chrom;
@@ -783,9 +835,12 @@ class CopyMap {
                     f[at(1, z)] = t * bad_;
                 }
             };
-            for (size_t i = 0; i < n; ++i) {
+            std::vector<Changes> changes(chains);
+            NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(threads))
+            for (size_t chain = 0; chain < chains; ++chain) {
+            for (size_t i = begin[chain]; i < begin[chain + 1]; ++i) {
                 Both& f = front[i];
-                if (!i) {
+                if (i == begin[chain]) {
                     for (int z = 0; z < kLevels; ++z) f[at(0, z)] = f[at(1, z)] = usual_[static_cast<size_t>(z)];
                     redraw(f);
                 } else {
@@ -803,10 +858,9 @@ class CopyMap {
             }
             Both back;
             back.fill(1);
-            double swapped = 0, jumped = 0, within = 0, along = 0;
-            std::array<double, kLevels> drawn;
-            drawn.fill(.2);
-            for (size_t i = n; i-- > 0;) {
+            auto& [swapped, jumped, within, along, drawn] = changes[chain];
+            if (!chain) drawn.fill(.2);
+            for (size_t i = begin[chain + 1]; i-- > begin[chain];) {
                 double all = 0, none = 0;
                 for (int z = 0; z < kLevels; ++z) {
                     const double a = front[i][at(0, z)] * back[at(0, z)], b = front[i][at(1, z)] * back[at(1, z)];
@@ -816,12 +870,18 @@ class CopyMap {
                 }
                 for (double& x : share_[i]) x /= all;
                 meaningless_[i] = none / all;
-                const Step s = i ? step(i) : Step{0, 1, .5, true};
-                if (!i) break;
                 Both e;
                 for (size_t z = 0; z < e.size(); ++z) e[z] = told[i][z] * back[z];
+                const Step s = i == begin[chain] ? Step{0, 1, .5, true} : step(i);
                 if (s.new_block)
                     for (int z = 0; z < kLevels; ++z) e[at(0, z)] = e[at(1, z)] = (1 - bad_) * e[at(0, z)] + bad_ * e[at(1, z)];
+                if (i == begin[chain]) {
+                    if (!chain) break;
+                    double mean = 0;
+                    for (int z = 0; z < kLevels; ++z) mean += usual_[static_cast<size_t>(z)] * (e[at(0, z)] + e[at(1, z)]);
+                    for (int z = 0; z < kLevels; ++z) drawn[static_cast<size_t>(z)] += usual_[static_cast<size_t>(z)] * (e[at(0, z)] + e[at(1, z)]) / std::max(mean, 1e-300);
+                    break;
+                }
                 double stay = 0, swap = 0, jump = 0, mean[2] = {0, 0};
                 for (int r = 0; r < 2; ++r) {
                     double before = 0;
@@ -850,6 +910,15 @@ class CopyMap {
                 for (int r = 0; r < 2; ++r)
                     for (int z = 0; z < kLevels; ++z) most = std::max(most, back[at(r, z)] = (1 - s.jump) * ((1 - s.swap) * e[at(r, z)] + s.swap * e[at(r, kLevels - 1 - z)]) + s.jump * mean[r]);
                 for (double& x : back) x /= most;
+            }
+            }
+            auto [swapped, jumped, within, along, drawn] = changes[0];
+            for (const Changes& c : std::span(changes).subspan(1)) {
+                swapped += c.swapped;
+                jumped += c.jumped;
+                within += c.within;
+                along += c.along;
+                for (size_t z = 0; z < kLevels; ++z) drawn[z] += c.drawn[z];
             }
             swaps_ = (swapped + .5) / (within + 1e6);
             jumps_ = (jumped + .5) / (along + 3e6);

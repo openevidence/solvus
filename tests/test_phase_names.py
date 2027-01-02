@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     using namespace solvus::gap;
     Known known;
     Known doubtful; Reader input(argv[1], argv[2], argv[3], {{{"example", 0, 180}}}, known, doubtful, 1);
-    input.read_again([&](const std::vector<Window>& windows) {
+    input.read_again([&](size_t, const std::vector<Window>& windows) {
         for (const Window& w : windows)
             for (const Molecule& m : w.molecule)
                 std::cout << int(m.library) << ' ' << (m.text != 0) << ' ' << int(m.copy) << ' ' << int(m.votes)

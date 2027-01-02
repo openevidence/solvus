@@ -1,3068 +1,3235 @@
 {
-  "package": "solvus",
-  "version": "0.17.0",
-  "license": "Apache-2.0",
-  "note": "Measurements of version 0.17.0 beside 0.16.0. Those of earlier versions are in the same file at their git tags.",
-  "v017_release": {
-    "version": "0.17.0",
-    "base_version": "0.16.0",
-    "base_commit": "e5d39ffa9cf8e75cccf42575f80629b4debce403",
-    "source_sha256": "d040a2079a8e28b64971d15aea2be6cf536824588430d6d52142bee95e79d06d",
-    "source_sha256_scope": "SHA-256 over `<path>\\0<content>\\0` of the 39 tracked *.hpp, *.cpp and *.py files under src/ and python/, setup.py and pyproject.toml, sorted by path.",
-    "source_files": 39,
-    "hardware": "Paired and tumour-only: c3d-highcpu-16 (16 vCPU, 16 threads), a new process for every run. Paired runs in both orders; tumour-only runs once.",
-    "totals": {
-      "paired_real_runs": 24,
-      "wall_s": {
-        "v0.16.0": 2227.2,
-        "v0.17.0": 2492.7
-      },
-      "below_1_gib": {
-        "v0.16.0": 21,
-        "v0.17.0": 22
-      },
-      "mean_f1": {
-        "12 Illumina runs": {
-          "snv": {
-            "v0.16.0": 0.86647,
-            "v0.17.0": 0.86611
-          },
-          "indel": {
-            "v0.16.0": 0.61843,
-            "v0.17.0": 0.61723
-          }
-        },
-        "7 long-read runs": {
-          "snv": {
-            "v0.16.0": 0.91192,
-            "v0.17.0": 0.91146
-          },
-          "indel": {
-            "v0.16.0": 0.37433,
-            "v0.17.0": 0.39261
-          }
-        },
-        "9 long-read runs, with two 15 Mb parts": {
-          "snv": {
-            "v0.16.0": 0.91944,
-            "v0.17.0": 0.91552
-          },
-          "indel": {
-            "v0.16.0": 0.42959,
-            "v0.17.0": 0.4465
-          }
-        }
-      },
-      "note": "Time and memory leave out the two 15 Mb parts, which lie inside other runs."
-    },
-    "paired": {
-      "SEQC2 WGS chr16 (Illumina)": {
-        "v0.16.0": {
-          "snv_f1": 0.85814,
-          "indel_f1": 0.58333,
-          "pass": {
-            "snv": 1019,
-            "indel": 104,
-            "sv": 4
-          },
-          "wall_s": [
-            93.81,
-            93.28
-          ],
-          "peak_mb": 897.1
-        },
-        "v0.17.0": {
-          "snv_f1": 0.86053,
-          "indel_f1": 0.59701,
-          "pass": {
-            "snv": 1045,
-            "indel": 93,
-            "sv": 7
-          },
-          "wall_s": [
-            83.37,
-            83.36
-          ],
-          "peak_mb": 907.2
-        }
-      },
-      "SEQC2 exome": {
-        "v0.16.0": {
-          "snv_f1": 0.90405,
-          "indel_f1": 0.85106,
-          "pass": {
-            "snv": 1040,
-            "indel": 62,
-            "sv": 5
-          },
-          "wall_s": [
-            70.87,
-            70.67
-          ],
-          "peak_mb": 505.1
-        },
-        "v0.17.0": {
-          "snv_f1": 0.90246,
-          "indel_f1": 0.86316,
-          "pass": {
-            "snv": 1035,
-            "indel": 63,
-            "sv": 6
-          },
-          "wall_s": [
-            94.06,
-            89.53
-          ],
-          "peak_mb": 498.1
-        }
-      },
-      "SEQC2 FFPE 24 h exome": {
-        "v0.16.0": {
-          "snv_f1": 0.72949,
-          "indel_f1": 0.60674,
-          "pass": {
-            "snv": 730,
-            "indel": 49,
-            "sv": 7
-          },
-          "wall_s": [
-            70.67,
-            71.27
-          ],
-          "peak_mb": 673.9
-        },
-        "v0.17.0": {
-          "snv_f1": 0.73026,
-          "indel_f1": 0.61364,
-          "pass": {
-            "snv": 728,
-            "indel": 48,
-            "sv": 6
-          },
-          "wall_s": [
-            94.91,
-            88.81
-          ],
-          "peak_mb": 711.9
-        }
-      },
-      "SEQC2 AmpliSeq": {
-        "v0.16.0": {
-          "snv_f1": 0.9806,
-          "indel_f1": 0.9375,
-          "pass": {
-            "snv": 287,
-            "indel": 30,
-            "sv": 0
-          },
-          "wall_s": [
-            24.88,
-            24.99
-          ],
-          "peak_mb": 650.2
-        },
-        "v0.17.0": {
-          "snv_f1": 0.97509,
-          "indel_f1": 0.90323,
-          "pass": {
-            "snv": 282,
-            "indel": 29,
-            "sv": 0
-          },
-          "wall_s": [
-            29.7,
-            26.92
-          ],
-          "peak_mb": 656.0
-        }
-      },
-      "COLO829 Illumina chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.91121,
-          "indel_f1": 0.25714,
-          "pass": {
-            "snv": 960,
-            "indel": 49,
-            "sv": 0
-          },
-          "wall_s": [
-            91.64,
-            90.87
-          ],
-          "peak_mb": 871.2
-        },
-        "v0.17.0": {
-          "snv_f1": 0.91121,
-          "indel_f1": 0.21053,
-          "pass": {
-            "snv": 960,
-            "indel": 55,
-            "sv": 2
-          },
-          "wall_s": [
-            98.05,
-            97.79
-          ],
-          "peak_mb": 969.2
-        }
-      },
-      "COLO829 Illumina chr22": {
-        "v0.16.0": {
-          "snv_f1": 0.82051,
-          "indel_f1": 0.21429,
-          "pass": {
-            "snv": 444,
-            "indel": 40,
-            "sv": 0
-          },
-          "wall_s": [
-            65.18,
-            65.17
-          ],
-          "peak_mb": 690.1
-        },
-        "v0.17.0": {
-          "snv_f1": 0.81899,
-          "indel_f1": 0.21429,
-          "pass": {
-            "snv": 441,
-            "indel": 40,
-            "sv": 0
-          },
-          "wall_s": [
-            79.81,
-            79.61
-          ],
-          "peak_mb": 759.8
-        }
-      },
-      "COLO829 Illumina chr20, 25% of the tumour file": {
-        "v0.16.0": {
-          "snv_f1": 0.90453,
-          "indel_f1": 0.30769,
-          "pass": {
-            "snv": 931,
-            "indel": 18,
-            "sv": 0
-          },
-          "wall_s": [
-            71.58,
-            71.5
-          ],
-          "peak_mb": 712.2
-        },
-        "v0.17.0": {
-          "snv_f1": 0.9056,
-          "indel_f1": 0.33333,
-          "pass": {
-            "snv": 933,
-            "indel": 15,
-            "sv": 0
-          },
-          "wall_s": [
-            75.98,
-            76.13
-          ],
-          "peak_mb": 799.1
-        }
-      },
-      "ctDNA 1%": {
-        "v0.16.0": {
-          "snv_f1": 0.50275,
-          "indel_f1": 0.41003,
-          "pass": {
-            "snv": 2665,
-            "indel": 391,
-            "sv": 0
-          },
-          "wall_s": [
-            26.38,
-            26.53
-          ],
-          "peak_mb": 829.3
-        },
-        "v0.17.0": {
-          "snv_f1": 0.50375,
-          "indel_f1": 0.39761,
-          "pass": {
-            "snv": 2667,
-            "indel": 365,
-            "sv": 0
-          },
-          "wall_s": [
-            27.74,
-            27.41
-          ],
-          "peak_mb": 716.6
-        }
-      },
-      "ctDNA 2%": {
-        "v0.16.0": {
-          "snv_f1": 0.82512,
-          "indel_f1": 0.66895,
-          "pass": {
-            "snv": 4591,
-            "indel": 749,
-            "sv": 0
-          },
-          "wall_s": [
-            23.69,
-            23.41
-          ],
-          "peak_mb": 819.6
-        },
-        "v0.17.0": {
-          "snv_f1": 0.82447,
-          "indel_f1": 0.66893,
-          "pass": {
-            "snv": 4573,
-            "indel": 754,
-            "sv": 0
-          },
-          "wall_s": [
-            25.88,
-            25.4
-          ],
-          "peak_mb": 694.0
-        }
-      },
-      "ctDNA 5%": {
-        "v0.16.0": {
-          "snv_f1": 0.98306,
-          "indel_f1": 0.84121,
-          "pass": {
-            "snv": 5692,
-            "indel": 1208,
-            "sv": 0
-          },
-          "wall_s": [
-            21.2,
-            21.25
-          ],
-          "peak_mb": 825.6
-        },
-        "v0.17.0": {
-          "snv_f1": 0.98283,
-          "indel_f1": 0.84717,
-          "pass": {
-            "snv": 5680,
-            "indel": 1209,
-            "sv": 0
-          },
-          "wall_s": [
-            22.68,
-            22.67
-          ],
-          "peak_mb": 713.4
-        }
-      },
-      "ctDNA 10%": {
-        "v0.16.0": {
-          "snv_f1": 0.9947,
-          "indel_f1": 0.86162,
-          "pass": {
-            "snv": 5751,
-            "indel": 1409,
-            "sv": 3
-          },
-          "wall_s": [
-            28.58,
-            28.4
-          ],
-          "peak_mb": 852.2
-        },
-        "v0.17.0": {
-          "snv_f1": 0.99458,
-          "indel_f1": 0.86165,
-          "pass": {
-            "snv": 5743,
-            "indel": 1371,
-            "sv": 3
-          },
-          "wall_s": [
-            30.78,
-            30.93
-          ],
-          "peak_mb": 714.9
-        }
-      },
-      "HG008 Illumina chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.98353,
-          "indel_f1": 0.88163,
-          "pass": {
-            "snv": 267,
-            "indel": 210,
-            "sv": 2
-          },
-          "purity": 0.99491,
-          "ploidy": 2.23142,
-          "wall_s": [
-            112.4,
-            112.36
-          ],
-          "peak_mb": 952.3
-        },
-        "v0.17.0": {
-          "snv_f1": 0.98353,
-          "indel_f1": 0.89627,
-          "pass": {
-            "snv": 268,
-            "indel": 206,
-            "sv": 9
-          },
-          "purity": 0.99491,
-          "ploidy": 2.03268,
-          "wall_s": [
-            123.12,
-            122.92
-          ],
-          "peak_mb": 1021.0
-        }
-      },
-      "HG008 HiFi chr19": {
-        "v0.16.0": {
-          "snv_f1": 0.98165,
-          "indel_f1": 0.8125,
-          "pass": {
-            "snv": 125,
-            "indel": 157,
-            "sv": 0
-          },
-          "purity": 0.96271,
-          "ploidy": 2.23158,
-          "wall_s": [
-            49.95,
-            49.98
-          ],
-          "peak_mb": 692.0
-        },
-        "v0.17.0": {
-          "snv_f1": 0.97696,
-          "indel_f1": 0.81308,
-          "pass": {
-            "snv": 126,
-            "indel": 139,
-            "sv": 16
-          },
-          "purity": 0.9789,
-          "ploidy": 1.10737,
-          "wall_s": [
-            63.47,
-            63.36
-          ],
-          "peak_mb": 625.2
-        }
-      },
-      "HG008 HiFi chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.98368,
-          "indel_f1": 0.86307,
-          "pass": {
-            "snv": 265,
-            "indel": 205,
-            "sv": 2
-          },
-          "purity": 0.95874,
-          "ploidy": 2.01191,
-          "wall_s": [
-            153.64,
-            153.71
-          ],
-          "peak_mb": 915.9
-        },
-        "v0.17.0": {
-          "snv_f1": 0.98361,
-          "indel_f1": 0.87554,
-          "pass": {
-            "snv": 261,
-            "indel": 191,
-            "sv": 10
-          },
-          "purity": 0.9828,
-          "ploidy": 2.00925,
-          "wall_s": [
-            151.29,
-            151.22
-          ],
-          "peak_mb": 849.3
-        }
-      },
-      "HG008 Nanopore chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.89498,
-          "indel_f1": 0.20548,
-          "pass": {
-            "snv": 271,
-            "indel": 30,
-            "sv": 1
-          },
-          "purity": 0.96723,
-          "ploidy": 1.70991,
-          "wall_s": [
-            237.36,
-            237.66
-          ],
-          "peak_mb": 1076.0
-        },
-        "v0.17.0": {
-          "snv_f1": 0.89041,
-          "indel_f1": 0.23611,
-          "pass": {
-            "snv": 272,
-            "indel": 28,
-            "sv": 7
-          },
-          "purity": 0.96725,
-          "ploidy": 1.93671,
-          "wall_s": [
-            225.41,
-            225.63
-          ],
-          "peak_mb": 1148.6
-        }
-      },
-      "COLO829 Nanopore chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.90783,
-          "indel_f1": 0.1791,
-          "pass": {
-            "snv": 1069,
-            "indel": 46,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            351.43,
-            351.24
-          ],
-          "peak_mb": 1527.1
-        },
-        "v0.17.0": {
-          "snv_f1": 0.90444,
-          "indel_f1": 0.22581,
-          "pass": {
-            "snv": 1086,
-            "indel": 41,
-            "sv": 5
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            461.1,
-            461.39
-          ],
-          "peak_mb": 1629.0
-        }
-      },
-      "COLO829 HiFi chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.8969,
-          "indel_f1": 0.11382,
-          "pass": {
-            "snv": 1091,
-            "indel": 102,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            224.75,
-            224.95
-          ],
-          "peak_mb": 1225.3
-        },
-        "v0.17.0": {
-          "snv_f1": 0.8985,
-          "indel_f1": 0.12727,
-          "pass": {
-            "snv": 1096,
-            "indel": 89,
-            "sv": 5
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            232.52,
-            231.62
-          ],
-          "peak_mb": 976.7
-        }
-      },
-      "COLO829 Illumina, 22 chromosomes, copy number": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 471,
-            "indel": 33,
-            "sv": 0
-          },
-          "purity": 0.99491,
-          "ploidy": 3.22962,
-          "wall_s": [
-            43.37,
-            43.23
-          ],
-          "peak_mb": 620.8
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 471,
-            "indel": 39,
-            "sv": 0
-          },
-          "purity": 0.99491,
-          "ploidy": 3.18042,
-          "wall_s": [
-            50.18,
-            49.81
-          ],
-          "peak_mb": 579.9
-        }
-      },
-      "normal pair HG008 HiFi, duodenum vs pancreas": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            20.12,
-            19.91
-          ],
-          "peak_mb": 506.4
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            21.09,
-            20.96
-          ],
-          "peak_mb": 451.2
-        }
-      },
-      "normal pair HG008 HiFi, pancreas vs duodenum": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            17.48,
-            17.1
-          ],
-          "peak_mb": 517.1
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            19.75,
-            19.4
-          ],
-          "peak_mb": 482.9
-        }
-      },
-      "normal pair SEQC2 exome": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            49.06,
-            49.84
-          ],
-          "peak_mb": 498.5
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            62.65,
-            58.54
-          ],
-          "peak_mb": 490.7
-        }
-      },
-      "normal pair COLO829BL Nanopore": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            154.54,
-            154.12
-          ],
-          "peak_mb": 840.4
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            174.72,
-            174.92
-          ],
-          "peak_mb": 860.6
-        }
-      },
-      "simulated one-strand FFPE stress": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 200,
-            "sv": 80
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            2.05,
-            2.05
-          ],
-          "peak_mb": 215.4
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            2.1,
-            2.1
-          ],
-          "peak_mb": 224.6
-        }
-      },
-      "archive normal pair 18": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 2
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            7.31,
-            7.29
-          ],
-          "peak_mb": 437.4
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            7.94,
-            7.8
-          ],
-          "peak_mb": 440.8
-        }
-      },
-      "archive normal pair 19": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 1
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            14.27,
-            14.33
-          ],
-          "peak_mb": 467.2
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 1
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            16.99,
-            17.18
-          ],
-          "peak_mb": 442.9
-        }
-      },
-      "archive normal pair 20": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 4,
-            "sv": 1
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            9.13,
-            9.12
-          ],
-          "peak_mb": 451.1
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 4,
-            "sv": 1
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            11.68,
-            11.58
-          ],
-          "peak_mb": 408.3
-        }
-      },
-      "archive normal pair 35": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 10,
-            "sv": 3
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            12.65,
-            12.68
-          ],
-          "peak_mb": 533.4
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 8,
-            "sv": 2
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            16.8,
-            16.71
-          ],
-          "peak_mb": 477.4
-        }
-      },
-      "archive normal pair 36": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 4,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            9.28,
-            9.28
-          ],
-          "peak_mb": 491.1
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 2,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            13.52,
-            13.43
-          ],
-          "peak_mb": 463.0
-        }
-      },
-      "archive normal pair 43 (FFPE without qualities vs fresh)": {
-        "v0.16.0": {
-          "pass": {
-            "snv": 238,
-            "indel": 2,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            13.05,
-            12.97
-          ],
-          "peak_mb": 433.6
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 1,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            7.89,
-            7.77
-          ],
-          "peak_mb": 443.7
-        }
-      },
-      "HG008 Nanopore chr19": {
-        "v0.16.0": {
-          "snv_f1": 0.87156,
-          "indel_f1": 0.07194,
-          "pass": {
-            "snv": 122,
-            "indel": 29,
-            "sv": 1
-          },
-          "purity": 0.90719,
-          "ploidy": 2.19335,
-          "wall_s": [
-            100.9,
-            100.31
-          ],
-          "peak_mb": 761.3
-        },
-        "v0.17.0": {
-          "snv_f1": 0.87963,
-          "indel_f1": 0.07634,
-          "pass": {
-            "snv": 120,
-            "indel": 18,
-            "sv": 9
-          },
-          "purity": 0.94741,
-          "ploidy": 1.09356,
-          "wall_s": [
-            116.42,
-            116.24
-          ],
-          "peak_mb": 816.6
-        },
-        "note": "Both versions scored with NIST v0.4 somatic_tumornormal and _all.bed, counting only alleles that the normal lacks (111 SNVs, 115 indels). v015_release counted every allele in that file (122 SNVs, 183 indels)."
-      },
-      "HCC1395 HiFi chr20": {
-        "v0.16.0": {
-          "snv_f1": 0.84683,
-          "indel_f1": 0.37443,
-          "pass": {
-            "snv": 1414,
-            "indel": 170,
-            "sv": 7
-          },
-          "purity": 0.82842,
-          "ploidy": 3.51473,
-          "wall_s": [
-            124.72,
-            124.46
-          ],
-          "peak_mb": 759.0
-        },
-        "v0.17.0": {
-          "snv_f1": 0.8467,
-          "indel_f1": 0.39409,
-          "pass": {
-            "snv": 1412,
-            "indel": 154,
-            "sv": 20
-          },
-          "purity": 0.80864,
-          "ploidy": 3.51126,
-          "wall_s": [
-            138.14,
-            137.93
-          ],
-          "peak_mb": 692.2
-        }
-      },
-      "HG008 HiFi chr20, 10 to 25 Mb": {
-        "v0.16.0": {
-          "snv_f1": 0.96471,
-          "indel_f1": 0.92593,
-          "pass": {
-            "snv": 47,
-            "indel": 28,
-            "sv": 0
-          },
-          "purity": 0.94393,
-          "ploidy": 2.0,
-          "wall_s": [
-            18.88,
-            18.83
-          ],
-          "peak_mb": 466.2
-        },
-        "v0.17.0": {
-          "snv_f1": 0.96471,
-          "indel_f1": 0.88,
-          "pass": {
-            "snv": 47,
-            "indel": 24,
-            "sv": 1
-          },
-          "purity": 0.97113,
-          "ploidy": 1.0,
-          "wall_s": [
-            18.53,
-            18.51
-          ],
-          "peak_mb": 429.3
-        }
-      },
-      "HG008 Nanopore chr20, 10 to 25 Mb": {
-        "v0.16.0": {
-          "snv_f1": 0.92683,
-          "indel_f1": 0.32,
-          "pass": {
-            "snv": 40,
-            "indel": 23,
-            "sv": 0
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            27.09,
-            27.19
-          ],
-          "peak_mb": 496.7
-        },
-        "v0.17.0": {
-          "snv_f1": 0.89474,
-          "indel_f1": 0.39024,
-          "pass": {
-            "snv": 34,
-            "indel": 13,
-            "sv": 1
-          },
-          "purity": 0.0,
-          "ploidy": 2.0,
-          "wall_s": [
-            29.11,
-            28.94
-          ],
-          "peak_mb": 470.8
-        }
-      }
-    },
-    "hg008_chr20_indels_against_all_214_alleles_of_the_truth_file": {
-      "HG008 Illumina chr20": {
-        "v0.16.0": 0.6607,
-        "v0.17.0": 0.6687
-      },
-      "HG008 HiFi chr20": {
-        "v0.16.0": 0.6446,
-        "v0.17.0": 0.6481
-      },
-      "HG008 Nanopore chr20": {
-        "v0.16.0": 0.1271,
-        "v0.17.0": 0.1447
-      },
-      "note": "F1. 123 of the 214 are alleles that the normal lacks; only those count elsewhere in this file."
-    },
-    "other_callers_paired": {
-      "note": "Same truth sets as the SOLVUS runs above, and the same number of known variants for every caller of a data set; substitutions of several bases are split into single ones. LoFreq was run for SNVs only. These data sets were also used while SOLVUS was developed.",
-      "runs": {
-        "SEQC2 WGS chr16 (Illumina)": {
-          "known": {
-            "snv": 808,
-            "indel": 35
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.86053,
-            "indel_f1": 0.59701
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.91596,
-            "indel_f1": 0.68235
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.92839,
-            "indel_f1": 0.81579
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.94012,
-            "indel_f1": null
-          }
-        },
-        "SEQC2 exome": {
-          "known": {
-            "snv": 1159,
-            "indel": 48
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.90246,
-            "indel_f1": 0.86316
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.81761,
-            "indel_f1": 0.76636
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.45792,
-            "indel_f1": 0.51799
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.70872,
-            "indel_f1": null
-          }
-        },
-        "SEQC2 FFPE 24 h exome": {
-          "known": {
-            "snv": 1159,
-            "indel": 48
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.73026,
-            "indel_f1": 0.61364
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.68991,
-            "indel_f1": 0.58333
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.41497,
-            "indel_f1": 0.55102
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.66808,
-            "indel_f1": null
-          }
-        },
-        "SEQC2 AmpliSeq": {
-          "known": {
-            "snv": 280,
-            "indel": 16
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.97509,
-            "indel_f1": 0.90323
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.82852,
-            "indel_f1": 0.6383
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.92419,
-            "indel_f1": 0.73333
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.91809,
-            "indel_f1": null
-          }
-        },
-        "COLO829 Illumina chr20": {
-          "known": {
-            "snv": 1101,
-            "indel": 21
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.91121,
-            "indel_f1": 0.21053
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.8544,
-            "indel_f1": 0.16981
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.88015,
-            "indel_f1": 0.30769
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.89011,
-            "indel_f1": null
-          }
-        },
-        "COLO829 Illumina chr22": {
-          "known": {
-            "snv": 570,
-            "indel": 16
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.81899,
-            "indel_f1": 0.21429
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.7474,
-            "indel_f1": 0.11765
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.75526,
-            "indel_f1": 0.19608
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.7744,
-            "indel_f1": null
-          }
-        },
-        "COLO829 Illumina chr20, 25% of the tumour file": {
-          "known": {
-            "snv": 1101,
-            "indel": 21
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.9056,
-            "indel_f1": 0.33333
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.88301,
-            "indel_f1": 0.42105
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.90171,
-            "indel_f1": 0.47368
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.72967,
-            "indel_f1": null
-          }
-        },
-        "ctDNA 1%": {
-          "known": {
-            "snv": 4257,
-            "indel": 497
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.50375,
-            "indel_f1": 0.39761
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.014,
-            "indel_f1": 0.012
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.0644,
-            "indel_f1": 0.008
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.0,
-            "indel_f1": null
-          }
-        },
-        "ctDNA 2%": {
-          "known": {
-            "snv": 4257,
-            "indel": 497
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.82447,
-            "indel_f1": 0.66893
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.1783,
-            "indel_f1": 0.1348
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.4189,
-            "indel_f1": 0.1624
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.0,
-            "indel_f1": null
-          }
-        },
-        "ctDNA 5%": {
-          "known": {
-            "snv": 4257,
-            "indel": 497
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.98283,
-            "indel_f1": 0.84717
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.832,
-            "indel_f1": 0.6034
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.9301,
-            "indel_f1": 0.656
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.0019,
-            "indel_f1": null
-          }
-        },
-        "ctDNA 10%": {
-          "known": {
-            "snv": 4257,
-            "indel": 497
-          },
-          "SOLVUS 0.17.0": {
-            "snv_f1": 0.99458,
-            "indel_f1": 0.86165
-          },
-          "Mutect2 4.6.2.0": {
-            "snv_f1": 0.9433,
-            "indel_f1": 0.6919
-          },
-          "Strelka2 2.9.10": {
-            "snv_f1": 0.9907,
-            "indel_f1": 0.845
-          },
-          "LoFreq 2.1.5": {
-            "snv_f1": 0.2185,
-            "indel_f1": null
-          }
-        }
-      }
-    },
-    "tumour_only_list": "All variants that bcftools calls in the patient's own normal, without the true somatic sites. For the normals, their own variants.",
-    "tumour_only": {
-      "COLO829 Illumina chr20": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.03815,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1101,
-              "indel": 259,
-              "sv": 1
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 99.7,
-            "peak_mb": 633.7
-          },
-          "v0.17.0": {
-            "snv_f1": 0.03981,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1009,
-              "indel": 43,
-              "sv": 4
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 117.2,
-            "peak_mb": 563.0
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.53402,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 2382,
-              "indel": 87,
-              "sv": 1
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 98.0,
-            "peak_mb": 647.6
-          },
-          "v0.17.0": {
-            "snv_f1": 0.55689,
-            "indel_f1": 0.00669,
-            "pass": {
-              "snv": 2142,
-              "indel": 286,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 108.5,
-            "peak_mb": 571.4
-          }
-        }
-      },
-      "COLO829 Illumina chr20, 25% of the tumour file": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.61014,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 951,
-              "indel": 43,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 42.0,
-            "peak_mb": 465.0
-          },
-          "v0.17.0": {
-            "snv_f1": 0.67549,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1167,
-              "indel": 54,
-              "sv": 1
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 49.0,
-            "peak_mb": 494.3
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.69242,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1539,
-              "indel": 77,
-              "sv": 5
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 38.5,
-            "peak_mb": 472.5
-          },
-          "v0.17.0": {
-            "snv_f1": 0.70511,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1483,
-              "indel": 22,
-              "sv": 1
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 34.5,
-            "peak_mb": 490.4
-          }
-        }
-      },
-      "COLO829 Illumina chr22": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.02264,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1285,
-              "indel": 143,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 62.5,
-            "peak_mb": 593.0
-          },
-          "v0.17.0": {
-            "snv_f1": 0.02147,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1573,
-              "indel": 30,
-              "sv": 1
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 70.2,
-            "peak_mb": 521.8
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.31029,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 2034,
-              "indel": 115,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 62.2,
-            "peak_mb": 595.0
-          },
-          "v0.17.0": {
-            "snv_f1": 0.37146,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1406,
-              "indel": 66,
-              "sv": 9
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 53.6,
-            "peak_mb": 513.9
-          }
-        }
-      },
-      "SEQC2 WGS chr16 (Illumina)": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.20735,
-            "indel_f1": 0.04255,
-            "pass": {
-              "snv": 1773,
-              "indel": 36,
-              "sv": 6
-            },
-            "purity": 0.44321,
-            "ploidy": 1.45968,
-            "wall_s": 64.0,
-            "peak_mb": 789.9
-          },
-          "v0.17.0": {
-            "snv_f1": 0.14234,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 6519,
-              "indel": 47,
-              "sv": 10
-            },
-            "purity": 0.77651,
-            "ploidy": 3.41493,
-            "wall_s": 75.3,
-            "peak_mb": 749.5
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.28277,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1291,
-              "indel": 45,
-              "sv": 12
-            },
-            "purity": 0.78927,
-            "ploidy": 3.53629,
-            "wall_s": 81.2,
-            "peak_mb": 808.7
-          },
-          "v0.17.0": {
-            "snv_f1": 0.66035,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 21869,
-              "indel": 51,
-              "sv": 6
-            },
-            "purity": 0.77651,
-            "ploidy": 3.41493,
-            "wall_s": 69.1,
-            "peak_mb": 733.9
-          }
-        }
-      },
-      "COLO829 Nanopore chr20": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.03131,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 2029,
-              "indel": 220,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 164.8,
-            "peak_mb": 813.5
-          },
-          "v0.17.0": {
-            "snv_f1": 0.02701,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3193,
-              "indel": 191,
-              "sv": 11
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 177.7,
-            "peak_mb": 821.1
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.227,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3833,
-              "indel": 339,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 210.1,
-            "peak_mb": 835.8
-          },
-          "v0.17.0": {
-            "snv_f1": 0.28997,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3734,
-              "indel": 214,
-              "sv": 29
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 187.6,
-            "peak_mb": 814.4
-          }
-        }
-      },
-      "COLO829 HiFi chr20": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.02594,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1829,
-              "indel": 267,
-              "sv": 0
-            },
-            "purity": 0.87407,
-            "ploidy": 4.0,
-            "wall_s": 107.1,
-            "peak_mb": 803.9
-          },
-          "v0.17.0": {
-            "snv_f1": 0.01989,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3624,
-              "indel": 321,
-              "sv": 24
-            },
-            "purity": 0.87408,
-            "ploidy": 4.0,
-            "wall_s": 146.8,
-            "peak_mb": 708.0
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.14231,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 7697,
-              "indel": 158,
-              "sv": 0
-            },
-            "purity": 0.87407,
-            "ploidy": 4.0,
-            "wall_s": 109.7,
-            "peak_mb": 862.0
-          },
-          "v0.17.0": {
-            "snv_f1": 0.32002,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3105,
-              "indel": 399,
-              "sv": 15
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 127.0,
-            "peak_mb": 762.0
-          }
-        }
-      },
-      "HG008 Illumina chr20": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.01556,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1028,
-              "indel": 66,
-              "sv": 3
-            },
-            "purity": 0.99491,
-            "ploidy": 2.76036,
-            "wall_s": 130.3,
-            "peak_mb": 734.6
-          },
-          "v0.17.0": {
-            "snv_f1": 0.01734,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 890,
-              "indel": 61,
-              "sv": 13
-            },
-            "purity": 0.60057,
-            "ploidy": 6.26319,
-            "wall_s": 70.1,
-            "peak_mb": 660.2
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.05989,
-            "indel_f1": 0.01282,
-            "pass": {
-              "snv": 1200,
-              "indel": 46,
-              "sv": 3
-            },
-            "purity": 0.99491,
-            "ploidy": 2.76036,
-            "wall_s": 124.7,
-            "peak_mb": 772.8
-          },
-          "v0.17.0": {
-            "snv_f1": 0.1552,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1208,
-              "indel": 65,
-              "sv": 13
-            },
-            "purity": 0.60057,
-            "ploidy": 6.26319,
-            "wall_s": 150.3,
-            "peak_mb": 682.8
-          }
-        }
-      },
-      "HG008 HiFi chr20": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.01899,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1909,
-              "indel": 16,
-              "sv": 1
-            },
-            "purity": 0.99491,
-            "ploidy": 2.6747,
-            "wall_s": 120.6,
-            "peak_mb": 830.1
-          },
-          "v0.17.0": {
-            "snv_f1": 0.01332,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3316,
-              "indel": 147,
-              "sv": 21
-            },
-            "purity": 0.95791,
-            "ploidy": 5.40472,
-            "wall_s": 200.4,
-            "peak_mb": 757.7
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.03661,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 5790,
-              "indel": 141,
-              "sv": 28
-            },
-            "purity": 0.99491,
-            "ploidy": 2.6747,
-            "wall_s": 125.8,
-            "peak_mb": 890.2
-          },
-          "v0.17.0": {
-            "snv_f1": 0.04217,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 3563,
-              "indel": 40,
-              "sv": 23
-            },
-            "purity": 0.34951,
-            "ploidy": 2.22039,
-            "wall_s": 184.3,
-            "peak_mb": 792.2
-          }
-        }
-      },
-      "HG008 Nanopore chr20": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.02184,
-            "indel_f1": 0.00295,
-            "pass": {
-              "snv": 1418,
-              "indel": 675,
-              "sv": 0
-            },
-            "purity": 0.99491,
-            "ploidy": 2.65333,
-            "wall_s": 136.6,
-            "peak_mb": 805.8
-          },
-          "v0.17.0": {
-            "snv_f1": 0.01921,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1896,
-              "indel": 1319,
-              "sv": 8
-            },
-            "purity": 0.58165,
-            "ploidy": 3.32751,
-            "wall_s": 249.9,
-            "peak_mb": 952.9
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.04406,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1219,
-              "indel": 4415,
-              "sv": 0
-            },
-            "purity": 0.99491,
-            "ploidy": 2.65333,
-            "wall_s": 135.4,
-            "peak_mb": 812.2
-          },
-          "v0.17.0": {
-            "snv_f1": 0.04925,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 5718,
-              "indel": 422,
-              "sv": 9
-            },
-            "purity": 0.99491,
-            "ploidy": 2.66812,
-            "wall_s": 143.9,
-            "peak_mb": 933.3
-          }
-        }
-      },
-      "normal COLO829BL chr22, half of its reads": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 14.6,
-            "peak_mb": 458.4
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 20.9,
-            "peak_mb": 483.5
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 733,
-              "indel": 14,
-              "sv": 101
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 22.9,
-            "peak_mb": 455.0
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 397,
-              "indel": 19,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 27.5,
-            "peak_mb": 481.4
-          }
-        }
-      },
-      "normal COLO829BL chr20": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 269.5,
-            "peak_mb": 531.1
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 71.8,
-            "peak_mb": 691.7
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 285,
-              "indel": 137,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 49.7,
-            "peak_mb": 531.1
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 237,
-              "indel": 85,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 74.8,
-            "peak_mb": 692.3
-          }
-        }
-      },
-      "normal SEQC2 chr16": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 130,
-              "indel": 1,
-              "sv": 4
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 26.7,
-            "peak_mb": 522.9
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 224,
-              "indel": 2,
-              "sv": 5
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 46.1,
-            "peak_mb": 548.1
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 399,
-              "indel": 5,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 26.6,
-            "peak_mb": 513.3
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 224,
-              "indel": 2,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 35.4,
-            "peak_mb": 539.5
-          }
-        }
-      },
-      "normal HG008 Illumina chr20": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 940,
-              "indel": 28,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 159.8,
-            "peak_mb": 580.3
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 748,
-              "indel": 37,
-              "sv": 17
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 74.6,
-            "peak_mb": 608.2
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 1045,
-              "indel": 12,
-              "sv": 3
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 151.5,
-            "peak_mb": 622.2
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 520,
-              "indel": 13,
-              "sv": 9
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 60.5,
-            "peak_mb": 606.6
-          }
-        }
-      },
-      "normal HG008 HiFi chr20": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 902,
-              "indel": 35,
-              "sv": 231
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 43.3,
-            "peak_mb": 478.8
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 614,
-              "indel": 86,
-              "sv": 97
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 70.2,
-            "peak_mb": 482.8
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 2719,
-              "indel": 83,
-              "sv": 513
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 55.7,
-            "peak_mb": 577.8
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 1042,
-              "indel": 36,
-              "sv": 9
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 64.5,
-            "peak_mb": 486.3
-          }
-        }
-      },
-      "normal HG008 Nanopore chr20": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 27.3,
-            "peak_mb": 489.2
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 37.6,
-            "peak_mb": 520.3
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 6541,
-              "indel": 241,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 42.4,
-            "peak_mb": 497.1
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 6382,
-              "indel": 34,
-              "sv": 6
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 45.6,
-            "peak_mb": 512.9
-          }
-        }
-      },
-      "normal COLO829BL Nanopore chr20": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 1641,
-              "indel": 978,
-              "sv": 1
-            },
-            "purity": 0.81397,
-            "ploidy": 4.01715,
-            "wall_s": 122.1,
-            "peak_mb": 760.7
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 3069,
-              "indel": 988,
-              "sv": 7
-            },
-            "purity": 0.81398,
-            "ploidy": 4.01715,
-            "wall_s": 154.2,
-            "peak_mb": 833.1
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 1538,
-              "indel": 3551,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 170.7,
-            "peak_mb": 810.4
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 1562,
-              "indel": 2197,
-              "sv": 5
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 193.0,
-            "peak_mb": 829.9
-          }
-        }
-      },
-      "SEQC2 exome": {
-        "alone": {
-          "v0.16.0": {
-            "snv_f1": 0.20196,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 881,
-              "indel": 7,
-              "sv": 0
-            },
-            "purity": 0.30295,
-            "ploidy": 2.48098,
-            "wall_s": 45.0,
-            "peak_mb": 455.9
-          },
-          "v0.17.0": {
-            "snv_f1": 0.22196,
-            "indel_f1": 0.03125,
-            "pass": {
-              "snv": 1400,
-              "indel": 10,
-              "sv": 15
-            },
-            "purity": 0.29783,
-            "ploidy": 2.4416,
-            "wall_s": 60.9,
-            "peak_mb": 461.1
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "snv_f1": 0.65215,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1871,
-              "indel": 16,
-              "sv": 0
-            },
-            "purity": 0.4717,
-            "ploidy": 3.536,
-            "wall_s": 46.0,
-            "peak_mb": 459.9
-          },
-          "v0.17.0": {
-            "snv_f1": 0.67277,
-            "indel_f1": 0.0,
-            "pass": {
-              "snv": 1133,
-              "indel": 6,
-              "sv": 22
-            },
-            "purity": 0.66171,
-            "ploidy": 6.20514,
-            "wall_s": 57.1,
-            "peak_mb": 455.5
-          }
-        }
-      },
-      "normal SEQC2 FFPE exome": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 138,
-              "indel": 5,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 45.5,
-            "peak_mb": 508.8
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 300,
-              "indel": 5,
-              "sv": 27
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 66.3,
-            "peak_mb": 514.8
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 49.6,
-            "peak_mb": 510.6
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 0,
-              "indel": 0,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 60.8,
-            "peak_mb": 510.8
-          }
-        }
-      },
-      "normal COLO829BL HiFi chr20": {
-        "alone": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 1258,
-              "indel": 875,
-              "sv": 0
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 78.4,
-            "peak_mb": 732.5
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 2260,
-              "indel": 311,
-              "sv": 15
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 375.8,
-            "peak_mb": 706.0
-          }
-        },
-        "germline_list": {
-          "v0.16.0": {
-            "pass": {
-              "snv": 5531,
-              "indel": 72,
-              "sv": 39
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 66.5,
-            "peak_mb": 786.0
-          },
-          "v0.17.0": {
-            "pass": {
-              "snv": 1035,
-              "indel": 310,
-              "sv": 14
-            },
-            "purity": 0.0,
-            "ploidy": 2.0,
-            "wall_s": 101.2,
-            "peak_mb": 723.4
-          }
-        }
-      }
-    },
-    "structural_variants": {
-      "truth": "HG008: NIST draft benchmark v0.6, inside its regions. COLO829: published truth set, lifted to GRCh38. Within 500 bp, same kind, sizes within 30%.",
-      "runs": {
-        "HG008 Illumina chr20": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 2,
-              "fp": 0,
-              "fn": 3
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 4
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 5,
-              "fp": 0,
-              "fn": 0
-            },
-            "breakend_records": {
-              "tp": 4,
-              "fp": 0,
-              "fn": 0
-            }
-          }
-        },
-        "HG008 HiFi chr20": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 2,
-              "fp": 0,
-              "fn": 3
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 4
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 5,
-              "fp": 0,
-              "fn": 0
-            },
-            "breakend_records": {
-              "tp": 4,
-              "fp": 0,
-              "fn": 0
-            }
-          }
-        },
-        "HG008 Nanopore chr20": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 1,
-              "fn": 5
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 4
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 2,
-              "fp": 0,
-              "fn": 3
-            },
-            "breakend_records": {
-              "tp": 4,
-              "fp": 0,
-              "fn": 0
-            }
-          }
-        },
-        "HG008 HiFi chr19": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 3
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 16
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 2,
-              "fp": 4,
-              "fn": 1
-            },
-            "breakend_records": {
-              "tp": 8,
-              "fp": 1,
-              "fn": 8
-            }
-          },
-          "note": "The four del/dup calls counted as false lie on junctions that the truth lists as breakends; counted by place, 14 of 15 records are true and one deletion is missed."
-        },
-        "HG008 Nanopore chr19": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 1,
-              "fn": 3
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 16
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 2,
-              "fp": 2,
-              "fn": 1
-            },
-            "breakend_records": {
-              "tp": 4,
-              "fp": 0,
-              "fn": 12
-            }
-          },
-          "note": "The del/dup calls counted as false lie on junctions that the truth lists as breakends; counted by place, 8 of 8 records are true and find 10 of the 19 known ones."
-        },
-        "COLO829 Illumina chr20": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 4
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 2
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 2,
-              "fp": 0,
-              "fn": 2
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 2
-            }
-          }
-        },
-        "COLO829 Illumina chr22": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 1
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 0
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 1
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 0
-            }
-          }
-        },
-        "COLO829 Nanopore chr20": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 4
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 2
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 3,
-              "fp": 0,
-              "fn": 1
-            },
-            "breakend_records": {
-              "tp": 2,
-              "fp": 0,
-              "fn": 0
-            }
-          }
-        },
-        "COLO829 HiFi chr20": {
-          "v0.16.0": {
-            "del_dup_ins_inv": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 4
-            },
-            "breakend_records": {
-              "tp": 0,
-              "fp": 0,
-              "fn": 2
-            }
-          },
-          "v0.17.0": {
-            "del_dup_ins_inv": {
-              "tp": 3,
-              "fp": 0,
-              "fn": 1
-            },
-            "breakend_records": {
-              "tp": 2,
-              "fp": 0,
-              "fn": 0
-            }
-          }
-        }
-      },
-      "by_place_chr19": {
-        "HG008 HiFi chr19": {
-          "truth": 19,
-          "found": 18,
-          "calls": 15,
-          "true": 14,
-          "missed": [
-            [
-              "chr19",
-              53167789,
-              "chr19",
-              53169190,
-              "DEL"
-            ]
-          ],
-          "false": [
-            [
-              "chr19",
-              248365,
-              "chr17",
-              83247136,
-              "BND"
-            ]
-          ]
-        },
-        "HG008 Nanopore chr19": {
-          "truth": 19,
-          "found": 10,
-          "calls": 8,
-          "true": 8,
-          "missed": [
-            [
-              "chr19",
-              53167789,
-              "chr19",
-              53169190,
-              "DEL"
-            ],
-            [
-              "chr19",
-              11196190,
-              "chr19",
-              11219009,
-              "BND"
-            ],
-            [
-              "chr19",
-              11207618,
-              "chr19",
-              11207688,
-              "BND"
-            ],
-            [
-              "chr19",
-              11207688,
-              "chr19",
-              11207618,
-              "BND"
-            ],
-            [
-              "chr19",
-              11208275,
-              "chr19",
-              11217804,
-              "BND"
-            ],
-            [
-              "chr19",
-              11217804,
-              "chr19",
-              11208275,
-              "BND"
-            ],
-            [
-              "chr19",
-              11219009,
-              "chr19",
-              11196190,
-              "BND"
-            ],
-            [
-              "chr19",
-              39706584,
-              "chr19",
-              50554251,
-              "BND"
-            ],
-            [
-              "chr19",
-              50554251,
-              "chr19",
-              39706584,
-              "BND"
-            ]
-          ],
-          "false": []
-        }
-      }
-    },
-    "archive_normal_pairs_run_once": {
-      "HG002 AVITI against HiFi, centromere of chr4": {
-        "region": "chr4:48000000-50000000",
-        "v0.16.0": {
-          "pass": {
-            "snv": 4545,
-            "indel": 159,
-            "sv": 455
-          },
-          "wall_s": 1467.9,
-          "peak_mb": 1759.0
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 3793,
-            "indel": 273,
-            "sv": 542
-          },
-          "wall_s": 637.3,
-          "peak_mb": 1768.1
-        }
-      },
-      "HG002 AVITI against HiFi, HLA region": {
-        "region": "chr6:28500000-33500000",
-        "v0.16.0": {
-          "pass": {
-            "snv": 70,
-            "indel": 3,
-            "sv": 5
-          },
-          "wall_s": 24.8,
-          "peak_mb": 1809.9
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 65,
-            "indel": 0,
-            "sv": 4
-          },
-          "wall_s": 26.0,
-          "peak_mb": 550.0
-        }
-      },
-      "HG002 AVITI against HiFi, chrX": {
-        "region": "chrX:50000000-53000000",
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 1,
-            "sv": 2
-          },
-          "wall_s": 9.8,
-          "peak_mb": 382.6
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 0,
-            "sv": 1
-          },
-          "wall_s": 11.1,
-          "peak_mb": 396.4
-        }
-      },
-      "HG008 normal, Illumina against HiFi": {
-        "region": "chr20:10000000-13000000",
-        "v0.16.0": {
-          "pass": {
-            "snv": 9,
-            "indel": 0,
-            "sv": 0
-          },
-          "wall_s": 13.7,
-          "peak_mb": 638.5
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 9,
-            "indel": 2,
-            "sv": 0
-          },
-          "wall_s": 14.1,
-          "peak_mb": 554.0
-        }
-      },
-      "HG002 HiFi without base qualities against AVITI": {
-        "region": "chr20:10000000-14000000",
-        "v0.16.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 5,
-            "sv": 1
-          },
-          "wall_s": 9.1,
-          "peak_mb": 447.2
-        },
-        "v0.17.0": {
-          "pass": {
-            "snv": 0,
-            "indel": 5,
-            "sv": 1
-          },
-          "wall_s": 12.6,
-          "peak_mb": 406.3
-        }
-      }
-    },
-    "exome_without_target_list": {
-      "data": "SEQC2 FFPE 24 h exome, whole genome, no --regions-bed, 16 threads",
-      "v0.16.0": {
-        "pass": {
-          "snv": 1353,
-          "indel": 85,
-          "sv": 11
-        },
-        "purity": 0.96919,
-        "ploidy": 2.22045,
-        "wall_s": [
-          288.4,
-          287.7,
-          289.5
-        ],
-        "peak_mb": 816.6
-      },
-      "v0.17.0": {
-        "pass": {
-          "snv": 1384,
-          "indel": 91,
-          "sv": 13
-        },
-        "purity": 0.4971,
-        "ploidy": 3.3122,
-        "wall_s": [
-          535.6,
-          538.6,
-          540.2
-        ],
-        "peak_mb": 962.8
-      }
-    },
-    "centromere_chr4_48_50Mb": {
-      "reads": "18 million",
-      "wall_s_16_threads": [
-        854.91,
-        854.86
-      ],
-      "wall_s_4_threads": 906.51,
-      "peak_mb": 3277.6,
-      "pass": {
-        "snv": 0,
-        "indel": 0,
-        "sv": 0
-      },
-      "note": "Output identical with 4 and 16 threads. Version 0.15.0 with 4 threads was stopped after 1,800 s; 0.16.0 was not timed.",
-      "part_of_250_kb": {
-        "region": "chr4:48900000-49150000",
-        "pass": {
-          "snv": 31,
-          "indel": 0,
-          "sv": 0
-        },
-        "note": "Same pair of normals, called on this part alone, in the sanitizer run."
-      }
-    },
-    "same_output_4_and_16_threads": [
-      "SEQC2 AmpliSeq",
-      "ctDNA 1%",
-      "HG008 HiFi chr20",
-      "HG008 Illumina chr20",
-      "HG008 Nanopore chr20",
-      "SEQC2 exome",
-      "SEQC2 WGS chr16 (Illumina)"
+ "package": "solvus",
+ "version": "0.18.0",
+ "license": "Apache-2.0",
+ "note": "Measurements of version 0.18.0 beside 0.17.0. Those of earlier versions are in the same file at their git tags.",
+ "v018_release": {
+  "version": "0.18.0",
+  "base_version": "0.17.0",
+  "base_commit": "90466a110c12ea0c7af5c68834943f48c219b2d8",
+  "source_sha256": "b4ff2c994a14a60ec31257f242efca454a86e5135018b1bd533a7b38a5ffabc0",
+  "source_sha256_scope": "SHA-256 over `<path>\\0<content>\\0` of the 44 tracked *.hpp, *.cpp and *.py files under src/ and python/, setup.py and pyproject.toml, sorted by path.",
+  "source_files": 44,
+  "hardware": "Paired and tumour-only: c3d-highcpu-16 (16 vCPU, 16 threads), a new process for every run. Paired runs in both orders; tumour-only runs once.",
+  "whole_genome": {
+   "data": "COLO829 and COLO829BL, PacBio HiFi, 41x and 42x, whole genome, aligned with STADIA 0.3.0, files in memory",
+   "machine": "c3d-standard-180 (180 vCPU, AMD EPYC)",
+   "v0.17.0": {
+    "wall_s_180_threads": [
+     2033.7
     ],
-    "constants_halved_and_doubled": {
-      "note": "Run before later changes to the models: which bases of a read are described, the rate of long gaps found in both libraries, and how copy numbers above 8 are compared.",
-      "results": {
-        "aligned bases on each side of a junction (28)": {
-          "half": {},
-          "double": {
-            "HG008 Illumina chr20 SV, from and to": [
-              9,
-              7
-            ]
-          }
-        },
-        "prior share of segments above 8 copies (0.005)": {
-          "half": {},
-          "double": {}
-        },
-        "most bases inserted at a junction (160)": {
-          "half": {},
-          "double": {}
-        },
-        "bases around an interval that are read (1,000)": {
-          "half": {},
-          "double": {}
-        },
-        "block of the first segmentation (100 kb)": {
-          "half": {
-            "HG008 HiFi chr20 ploidy, from and to": [
-              2.00921,
-              1.98377
-            ],
-            "HG008 Illumina chr20 ploidy, from and to": [
-              2.03599,
-              2.04263
-            ]
-          },
-          "double": {
-            "HG008 HiFi chr20 ploidy, from and to": [
-              2.00921,
-              2.0143
-            ],
-            "HG008 Illumina chr20 ploidy, from and to": [
-              2.03599,
-              2.02116
-            ],
-            "tests that then fail": [
-              "test_solvus_h1_joint_cnv_aware_sv_ccf_clonal_vs_subclonal"
-            ]
-          }
-        },
-        "chance of a further gap near another (0.02)": {
-          "half": {
-            "SEQC2 chr16 indel, F1 points": 2.99,
-            "HG008 HiFi chr20 indel, F1 points": 0.38,
-            "HG008 Illumina chr20 indel, F1 points": -0.37
-          },
-          "double": {
-            "HG008 HiFi chr20 indel, F1 points": -0.38
-          }
-        },
-        "width of a junction cluster (150)": {
-          "half": {},
-          "double": {}
-        },
-        "share of doubled tumours (0.30)": {
-          "half": {},
-          "double": {
-            "HG008 Nanopore chr20 ploidy, from and to": [
-              1.93671,
-              3.87342
-            ]
-          }
-        },
-        "penalty of a focal segment (6.0)": {
-          "half": {},
-          "double": {}
-        },
-        "least change of a focal segment (0.75 or 5 standard errors)": {
-          "half": {
-            "HG008 Illumina chr20 ploidy, from and to": [
-              2.03599,
-              2.01973
-            ]
-          },
-          "double": {}
-        },
-        "cost of opening a gap (13)": {
-          "half": {
-            "SEQC2 exome indel, F1 points": -2.64,
-            "SEQC2 chr16 indel, F1 points": -0.88,
-            "HG008 HiFi chr20 indel, F1 points": -2.08,
-            "HG008 Illumina chr20 indel, F1 points": -2.13
-          },
-          "double": {
-            "HG008 HiFi chr20 indel, F1 points": -0.86,
-            "HG008 Illumina chr20 indel, F1 points": 0.37
-          }
-        },
-        "bases read around a tile (3,000)": {
-          "half": {},
-          "double": {
-            "SEQC2 chr16 indel, F1 points": -0.88,
-            "HG008 HiFi chr20 indel, F1 points": 0.38
-          }
-        },
-        "neighbours that judge a germline list (8)": {
-          "half": {
-            "COLO829 25% tumour-only with list SNV, F1 points": 0.16
-          },
-          "double": {
-            "COLO829 25% tumour-only with list SNV, F1 points": 0.19,
-            "tests that then fail": [
-              "test_a_list_that_lacks_a_few_does_not_make_them_somatic"
-            ]
-          }
-        },
-        "share of clipped reads that lead to one place (0.7)": {
-          "half": {},
-          "double": {}
-        },
-        "median mapping quality at a junction (30, 35)": {
-          "half": {},
-          "double": {
-            "HG008 HiFi chr20 SV, from and to": [
-              9,
-              8
-            ]
-          }
-        },
-        "prior of a junction, times the rate of new bases (20)": {
-          "half": {
-            "HG008 Illumina chr20 SV, from and to": [
-              9,
-              8
-            ]
-          },
-          "double": {}
-        },
-        "prior of junctions that are artifacts of both libraries (0.20)": {
-          "half": {},
-          "double": {}
-        }
-      },
-      "most peaks of the purity and ploidy grid that are followed (14), eight samples": "Half: HG008 without its normal moves (Illumina ploidy 6.26 to 3.52; HiFi purity 0.96 to 0.34). Double: HG008 Illumina without its normal reads 2.76, near its value of 2.03 with it; no change elsewhere. No limit: ctDNA 10%, which has no copy-number change, reads purity 0.34 and ploidy 6",
-      "distance of two such peaks (0.04 in purity, 0.28 in ploidy)": "Half: no change. Double: HG008 Illumina without its normal 6.26 to 2.76"
-    },
-    "tests_from_source_archive": {
-      "passed": 382,
-      "failed": 0,
-      "options": "-W error"
-    },
-    "sanitizers": "13 real runs under ASan and UBSan, no error",
-    "compilers": {
-      "g++": "g++ (Debian 14.2.0-19) 14.2.0",
-      "clang++": "Debian clang version 19.1.7 (3+b1)",
-      "targets": [
-        "g++ x86-64, OpenMP",
-        "g++ x86-64 -mavx2 -mfma, OpenMP",
-        "clang++ x86-64, OpenMP",
-        "clang++ x86-64, OpenMP as on macOS (-Xpreprocessor -fopenmp)",
-        "clang++ x86-64 libc++, no OpenMP",
-        "g++ arm64 cross, OpenMP",
-        "g++ arm64 cross, no OpenMP",
-        "clang++ arm64 macOS 15 target (zig), no OpenMP"
-      ],
-      "flags": "-Wall -Wextra -Wpedantic -Werror",
-      "pass": true,
-      "wheels": "CPython 3.10 to 3.13, x86-64, built, repaired and tested in manylinux_2_28; not built on ARM or macOS",
-      "macos_openmp": "Built on Linux with clang and LLVM's libomp, by the flags that macOS builds use, and tested there"
+    "cores_in_use": [
+     15.1
+    ],
+    "peak_gb": 7.3,
+    "purity": 0.91939,
+    "ploidy": 6.10907,
+    "pass": {
+     "snv": 41191,
+     "indel": 3863,
+     "sv": 72
     }
+   },
+   "v0.18.0": {
+    "wall_s_180_threads": [
+     296.7,
+     297.2,
+     298.1
+    ],
+    "cores_in_use": [
+     83.1,
+     83.4,
+     83.9
+    ],
+    "peak_gb": 20.3,
+    "purity": 0.99,
+    "ploidy": 3.18139,
+    "pass": {
+     "snv": 41191,
+     "indel": 3845,
+     "sv": 72
+    },
+    "wall_s_60_threads": 396.4,
+    "peak_gb_60_threads": 8.8,
+    "wall_s_16_threads": 1343.5,
+    "peak_gb_16_threads": 4.6
+   },
+   "same_files_at_16_60_and_180_threads": true,
+   "note": "indel: passing calls that are neither single bases nor records with SVTYPE. 15 of them are of 50 bases or more; in the paired runs such calls are counted as sv."
+  },
+  "purity_and_ploidy": {
+   "SEQC2 FFPE 24 h exome, whole file": {
+    "v0.17.0": {
+     "purity": 0.4971,
+     "ploidy": 3.3122,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.903,
+     "genome_doubled": true
+    }
+   },
+   "SEQC2 exome, whole file": {
+    "v0.17.0": {
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.92549,
+     "genome_doubled": true
+    }
+   },
+   "SEQC2 exome, with its target list": {
+    "v0.17.0": {
+     "purity": 0.99491,
+     "ploidy": 2.96179,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.87512,
+     "genome_doubled": true
+    }
+   },
+   "SEQC2 FFPE 24 h exome, with its target list": {
+    "v0.17.0": {
+     "purity": 0.99491,
+     "ploidy": 3.95556,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.91403,
+     "genome_doubled": true
+    }
+   },
+   "COLO829 Illumina, 22 chromosomes, with regions": {
+    "v0.17.0": {
+     "purity": 0.99491,
+     "ploidy": 3.18042,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.98353,
+     "ploidy": 3.13338,
+     "genome_doubled": true
+    }
+   },
+   "COLO829 Illumina, 22 chromosomes, whole file": {
+    "v0.17.0": {
+     "purity": 0.95789,
+     "ploidy": 6.38522,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.98354,
+     "ploidy": 3.14317,
+     "genome_doubled": true
+    }
+   },
+   "SEQC2 WGS chr16": {
+    "v0.17.0": {
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.139,
+     "genome_doubled": false
+    }
+   },
+   "HCC1395 HiFi chr20": {
+    "v0.17.0": {
+     "purity": 0.80864,
+     "ploidy": 3.51126,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.98867,
+     "ploidy": 3.54386,
+     "genome_doubled": true
+    }
+   },
+   "HG008 HiFi chr19": {
+    "v0.17.0": {
+     "purity": 0.9789,
+     "ploidy": 1.10737,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.98279,
+     "ploidy": 1.21423,
+     "genome_doubled": false
+    }
+   },
+   "HG008 HiFi chr20": {
+    "v0.17.0": {
+     "purity": 0.9828,
+     "ploidy": 2.00925,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.99,
+     "ploidy": 2.00625,
+     "genome_doubled": false
+    }
+   },
+   "HG008 Illumina chr20": {
+    "v0.17.0": {
+     "purity": 0.99491,
+     "ploidy": 2.03268,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.02134,
+     "genome_doubled": false
+    }
+   },
+   "HG008 Nanopore chr19": {
+    "v0.17.0": {
+     "purity": 0.94741,
+     "ploidy": 1.09356,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.95133,
+     "ploidy": 1.36754,
+     "genome_doubled": false
+    }
+   },
+   "HG008 Nanopore chr20": {
+    "v0.17.0": {
+     "purity": 0.96725,
+     "ploidy": 1.93671,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.97497,
+     "ploidy": 2.08874,
+     "genome_doubled": false
+    }
+   },
+   "ctDNA 5%": {
+    "v0.17.0": {
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.11932,
+     "ploidy": 2.00015,
+     "genome_doubled": false
+    }
+   },
+   "ctDNA 10%": {
+    "v0.17.0": {
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "genome_doubled": false
+    }
+   },
+   "HG002 AVITI against HiFi, HLA region, normals": {
+    "v0.17.0": {
+     "purity": 0.65954,
+     "ploidy": 5.88235,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "genome_doubled": false
+    }
+   },
+   "HG008 Illumina, parts of chr12, chr17 and chr18": {
+    "v0.17.0": {
+     "purity": 0.99488,
+     "ploidy": 1.21053,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 1.20653,
+     "genome_doubled": false
+    }
+   },
+   "SEQC2 WGS, parts, whole file": {
+    "v0.17.0": {
+     "purity": 0.99491,
+     "ploidy": 2.08134,
+     "genome_doubled": false
+    },
+    "v0.18.0": {
+     "purity": 0.99,
+     "ploidy": 3.00514,
+     "genome_doubled": true
+    }
+   },
+   "HG008 Illumina, 3 Mb of chr12, with the region": {
+    "v0.17.0": {
+     "purity": 0.99488,
+     "ploidy": 2.64286,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 2.64197,
+     "genome_doubled": true
+    }
+   },
+   "HG008 Illumina, 3 Mb of chr12, without the region": {
+    "v0.17.0": {
+     "purity": 0.99488,
+     "ploidy": 2.58065,
+     "genome_doubled": true
+    },
+    "v0.18.0": {
+     "purity": 0.995,
+     "ploidy": 5.2678,
+     "genome_doubled": true
+    }
+   }
+  },
+  "totals": {
+   "paired_real_runs": 24,
+   "wall_s": {
+    "v0.17.0": 2482.3,
+    "v0.18.0": 2272.3
+   },
+   "below_1_gib": {
+    "v0.17.0": 22,
+    "v0.18.0": 22
+   },
+   "mean_f1": {
+    "12 Illumina runs": {
+     "snv": {
+      "v0.17.0": 0.86611,
+      "v0.18.0": 0.86611
+     },
+     "indel": {
+      "v0.17.0": 0.61723,
+      "v0.18.0": 0.61723
+     }
+    },
+    "7 long-read runs": {
+     "snv": {
+      "v0.17.0": 0.91146,
+      "v0.18.0": 0.91146
+     },
+     "indel": {
+      "v0.17.0": 0.39261,
+      "v0.18.0": 0.38833
+     }
+    },
+    "9 long-read runs, with two 15 Mb parts": {
+     "snv": {
+      "v0.17.0": 0.91552,
+      "v0.18.0": 0.91552
+     },
+     "indel": {
+      "v0.17.0": 0.4465,
+      "v0.18.0": 0.44317
+     }
+    }
+   },
+   "note": "Time and memory leave out the two 15 Mb parts, which lie inside other runs."
+  },
+  "paired": {
+   "SEQC2 WGS chr16 (Illumina)": {
+    "v0.17.0": {
+     "snv_f1": 0.86053,
+     "indel_f1": 0.59701,
+     "pass": {
+      "snv": 1045,
+      "indel": 93,
+      "sv": 7
+     },
+     "wall_s": [
+      83.23,
+      83.37
+     ],
+     "peak_mb": 871.2
+    },
+    "v0.18.0": {
+     "snv_f1": 0.86053,
+     "indel_f1": 0.59701,
+     "pass": {
+      "snv": 1045,
+      "indel": 93,
+      "sv": 7
+     },
+     "wall_s": [
+      90.16,
+      90.81
+     ],
+     "peak_mb": 878.7
+    }
+   },
+   "SEQC2 exome": {
+    "v0.17.0": {
+     "snv_f1": 0.90246,
+     "indel_f1": 0.86316,
+     "pass": {
+      "snv": 1035,
+      "indel": 63,
+      "sv": 6
+     },
+     "wall_s": [
+      89.89,
+      89.5
+     ],
+     "peak_mb": 497.5
+    },
+    "v0.18.0": {
+     "snv_f1": 0.90246,
+     "indel_f1": 0.86316,
+     "pass": {
+      "snv": 1035,
+      "indel": 63,
+      "sv": 6
+     },
+     "wall_s": [
+      87.2,
+      88.26
+     ],
+     "peak_mb": 545.6
+    }
+   },
+   "SEQC2 FFPE 24 h exome": {
+    "v0.17.0": {
+     "snv_f1": 0.73026,
+     "indel_f1": 0.61364,
+     "pass": {
+      "snv": 728,
+      "indel": 48,
+      "sv": 6
+     },
+     "wall_s": [
+      89.19,
+      89.15
+     ],
+     "peak_mb": 695.8
+    },
+    "v0.18.0": {
+     "snv_f1": 0.73026,
+     "indel_f1": 0.61364,
+     "pass": {
+      "snv": 728,
+      "indel": 48,
+      "sv": 6
+     },
+     "wall_s": [
+      85.96,
+      85.92
+     ],
+     "peak_mb": 683.9
+    }
+   },
+   "SEQC2 AmpliSeq": {
+    "v0.17.0": {
+     "snv_f1": 0.97509,
+     "indel_f1": 0.90323,
+     "pass": {
+      "snv": 282,
+      "indel": 29,
+      "sv": 0
+     },
+     "wall_s": [
+      27.16,
+      26.8
+     ],
+     "peak_mb": 655.4
+    },
+    "v0.18.0": {
+     "snv_f1": 0.97509,
+     "indel_f1": 0.90323,
+     "pass": {
+      "snv": 282,
+      "indel": 29,
+      "sv": 0
+     },
+     "wall_s": [
+      25.71,
+      25.37
+     ],
+     "peak_mb": 657.7
+    }
+   },
+   "COLO829 Illumina chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.91121,
+     "indel_f1": 0.21053,
+     "pass": {
+      "snv": 960,
+      "indel": 55,
+      "sv": 2
+     },
+     "wall_s": [
+      97.6,
+      97.95
+     ],
+     "peak_mb": 967.3
+    },
+    "v0.18.0": {
+     "snv_f1": 0.91121,
+     "indel_f1": 0.21053,
+     "pass": {
+      "snv": 960,
+      "indel": 55,
+      "sv": 2
+     },
+     "wall_s": [
+      99.78,
+      99.77
+     ],
+     "peak_mb": 968.5
+    }
+   },
+   "COLO829 Illumina chr22": {
+    "v0.17.0": {
+     "snv_f1": 0.81899,
+     "indel_f1": 0.21429,
+     "pass": {
+      "snv": 441,
+      "indel": 40,
+      "sv": 0
+     },
+     "wall_s": [
+      79.88,
+      79.8
+     ],
+     "peak_mb": 756.6
+    },
+    "v0.18.0": {
+     "snv_f1": 0.81899,
+     "indel_f1": 0.21429,
+     "pass": {
+      "snv": 441,
+      "indel": 40,
+      "sv": 0
+     },
+     "wall_s": [
+      80.18,
+      80.39
+     ],
+     "peak_mb": 757.2
+    }
+   },
+   "COLO829 Illumina chr20, 25% of the tumour file": {
+    "v0.17.0": {
+     "snv_f1": 0.9056,
+     "indel_f1": 0.33333,
+     "pass": {
+      "snv": 933,
+      "indel": 15,
+      "sv": 0
+     },
+     "wall_s": [
+      76.13,
+      76.09
+     ],
+     "peak_mb": 795.0
+    },
+    "v0.18.0": {
+     "snv_f1": 0.9056,
+     "indel_f1": 0.33333,
+     "pass": {
+      "snv": 933,
+      "indel": 15,
+      "sv": 0
+     },
+     "wall_s": [
+      75.78,
+      75.55
+     ],
+     "peak_mb": 800.4
+    }
+   },
+   "ctDNA 1%": {
+    "v0.17.0": {
+     "snv_f1": 0.50375,
+     "indel_f1": 0.39761,
+     "pass": {
+      "snv": 2667,
+      "indel": 365,
+      "sv": 0
+     },
+     "wall_s": [
+      27.84,
+      27.62
+     ],
+     "peak_mb": 711.4
+    },
+    "v0.18.0": {
+     "snv_f1": 0.50375,
+     "indel_f1": 0.39761,
+     "pass": {
+      "snv": 2667,
+      "indel": 365,
+      "sv": 0
+     },
+     "wall_s": [
+      32.95,
+      32.46
+     ],
+     "peak_mb": 664.6
+    }
+   },
+   "ctDNA 2%": {
+    "v0.17.0": {
+     "snv_f1": 0.82447,
+     "indel_f1": 0.66893,
+     "pass": {
+      "snv": 4573,
+      "indel": 754,
+      "sv": 0
+     },
+     "wall_s": [
+      25.34,
+      25.35
+     ],
+     "peak_mb": 714.6
+    },
+    "v0.18.0": {
+     "snv_f1": 0.82447,
+     "indel_f1": 0.66893,
+     "pass": {
+      "snv": 4573,
+      "indel": 754,
+      "sv": 0
+     },
+     "wall_s": [
+      49.17,
+      49.15
+     ],
+     "peak_mb": 684.2
+    }
+   },
+   "ctDNA 5%": {
+    "v0.17.0": {
+     "snv_f1": 0.98283,
+     "indel_f1": 0.84717,
+     "pass": {
+      "snv": 5680,
+      "indel": 1209,
+      "sv": 0
+     },
+     "wall_s": [
+      22.5,
+      22.58
+     ],
+     "peak_mb": 723.9
+    },
+    "v0.18.0": {
+     "snv_f1": 0.98283,
+     "indel_f1": 0.84717,
+     "pass": {
+      "snv": 5680,
+      "indel": 1209,
+      "sv": 0
+     },
+     "wall_s": [
+      29.67,
+      29.37
+     ],
+     "peak_mb": 666.6
+    }
+   },
+   "ctDNA 10%": {
+    "v0.17.0": {
+     "snv_f1": 0.99458,
+     "indel_f1": 0.86165,
+     "pass": {
+      "snv": 5743,
+      "indel": 1371,
+      "sv": 3
+     },
+     "wall_s": [
+      30.85,
+      30.75
+     ],
+     "peak_mb": 723.3
+    },
+    "v0.18.0": {
+     "snv_f1": 0.99458,
+     "indel_f1": 0.86165,
+     "pass": {
+      "snv": 5743,
+      "indel": 1371,
+      "sv": 3
+     },
+     "wall_s": [
+      30.57,
+      30.63
+     ],
+     "peak_mb": 681.0
+    }
+   },
+   "HG008 Illumina chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.98353,
+     "indel_f1": 0.89627,
+     "pass": {
+      "snv": 268,
+      "indel": 206,
+      "sv": 9
+     },
+     "purity": 0.99491,
+     "ploidy": 2.03268,
+     "wall_s": [
+      123.48,
+      123.1
+     ],
+     "peak_mb": 1016.4
+    },
+    "v0.18.0": {
+     "snv_f1": 0.98353,
+     "indel_f1": 0.89627,
+     "pass": {
+      "snv": 268,
+      "indel": 206,
+      "sv": 9
+     },
+     "purity": 0.995,
+     "ploidy": 2.02134,
+     "wall_s": [
+      122.04,
+      121.59
+     ],
+     "peak_mb": 1021.6
+    }
+   },
+   "HG008 HiFi chr19": {
+    "v0.17.0": {
+     "snv_f1": 0.97696,
+     "indel_f1": 0.81308,
+     "pass": {
+      "snv": 126,
+      "indel": 139,
+      "sv": 16
+     },
+     "purity": 0.9789,
+     "ploidy": 1.10737,
+     "wall_s": [
+      63.69,
+      63.11
+     ],
+     "peak_mb": 581.8
+    },
+    "v0.18.0": {
+     "snv_f1": 0.97696,
+     "indel_f1": 0.81308,
+     "pass": {
+      "snv": 126,
+      "indel": 139,
+      "sv": 16
+     },
+     "purity": 0.98279,
+     "ploidy": 1.21423,
+     "wall_s": [
+      60.86,
+      60.81
+     ],
+     "peak_mb": 603.5
+    }
+   },
+   "HG008 HiFi chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.98361,
+     "indel_f1": 0.87554,
+     "pass": {
+      "snv": 261,
+      "indel": 191,
+      "sv": 10
+     },
+     "purity": 0.9828,
+     "ploidy": 2.00925,
+     "wall_s": [
+      150.72,
+      150.96
+     ],
+     "peak_mb": 798.4
+    },
+    "v0.18.0": {
+     "snv_f1": 0.98361,
+     "indel_f1": 0.87554,
+     "pass": {
+      "snv": 261,
+      "indel": 191,
+      "sv": 10
+     },
+     "purity": 0.99,
+     "ploidy": 2.00625,
+     "wall_s": [
+      145.87,
+      145.8
+     ],
+     "peak_mb": 813.8
+    }
+   },
+   "HG008 Nanopore chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.89041,
+     "indel_f1": 0.23611,
+     "pass": {
+      "snv": 272,
+      "indel": 28,
+      "sv": 7
+     },
+     "purity": 0.96725,
+     "ploidy": 1.93671,
+     "wall_s": [
+      225.51,
+      225.01
+     ],
+     "peak_mb": 1149.6
+    },
+    "v0.18.0": {
+     "snv_f1": 0.89041,
+     "indel_f1": 0.20979,
+     "pass": {
+      "snv": 272,
+      "indel": 26,
+      "sv": 7
+     },
+     "purity": 0.97497,
+     "ploidy": 2.08874,
+     "wall_s": [
+      210.98,
+      210.65
+     ],
+     "peak_mb": 1142.4
+    }
+   },
+   "COLO829 Nanopore chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.90444,
+     "indel_f1": 0.22581,
+     "pass": {
+      "snv": 1086,
+      "indel": 41,
+      "sv": 5
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      460.45,
+      462.63
+     ],
+     "peak_mb": 1637.7
+    },
+    "v0.18.0": {
+     "snv_f1": 0.90444,
+     "indel_f1": 0.22222,
+     "pass": {
+      "snv": 1086,
+      "indel": 42,
+      "sv": 5
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      352.62,
+      353.8
+     ],
+     "peak_mb": 1603.2
+    }
+   },
+   "COLO829 HiFi chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.8985,
+     "indel_f1": 0.12727,
+     "pass": {
+      "snv": 1096,
+      "indel": 89,
+      "sv": 5
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      231.25,
+      231.93
+     ],
+     "peak_mb": 983.8
+    },
+    "v0.18.0": {
+     "snv_f1": 0.8985,
+     "indel_f1": 0.12727,
+     "pass": {
+      "snv": 1096,
+      "indel": 89,
+      "sv": 5
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      153.38,
+      153.84
+     ],
+     "peak_mb": 1008.4
+    }
+   },
+   "COLO829 Illumina, 22 chromosomes, copy number": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 471,
+      "indel": 39,
+      "sv": 0
+     },
+     "purity": 0.99491,
+     "ploidy": 3.18042,
+     "wall_s": [
+      50.33,
+      50.14
+     ],
+     "peak_mb": 569.9
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 471,
+      "indel": 39,
+      "sv": 0
+     },
+     "purity": 0.98353,
+     "ploidy": 3.13338,
+     "wall_s": [
+      50.66,
+      50.75
+     ],
+     "peak_mb": 512.6
+    }
+   },
+   "normal pair HG008 HiFi, duodenum vs pancreas": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      20.78,
+      20.68
+     ],
+     "peak_mb": 454.3
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      20.56,
+      20.64
+     ],
+     "peak_mb": 451.3
+    }
+   },
+   "normal pair HG008 HiFi, pancreas vs duodenum": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      18.96,
+      19.0
+     ],
+     "peak_mb": 482.6
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      19.11,
+      18.8
+     ],
+     "peak_mb": 435.2
+    }
+   },
+   "normal pair SEQC2 exome": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      58.43,
+      57.95
+     ],
+     "peak_mb": 490.4
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      61.51,
+      61.83
+     ],
+     "peak_mb": 538.2
+    }
+   },
+   "normal pair COLO829BL Nanopore": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      175.15,
+      174.44
+     ],
+     "peak_mb": 848.5
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      145.32,
+      144.77
+     ],
+     "peak_mb": 850.1
+    }
+   },
+   "simulated one-strand FFPE stress": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      2.05,
+      2.05
+     ],
+     "peak_mb": 222.8
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      1.76,
+      1.71
+     ],
+     "peak_mb": 241.0
+    }
+   },
+   "archive normal pair 18": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      7.91,
+      7.86
+     ],
+     "peak_mb": 436.6
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      9.67,
+      9.78
+     ],
+     "peak_mb": 441.1
+    }
+   },
+   "archive normal pair 19": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 1
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      17.04,
+      17.01
+     ],
+     "peak_mb": 425.1
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 1
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      15.82,
+      15.95
+     ],
+     "peak_mb": 388.0
+    }
+   },
+   "archive normal pair 20": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 4,
+      "sv": 1
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      11.61,
+      11.66
+     ],
+     "peak_mb": 414.6
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 4,
+      "sv": 1
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      14.25,
+      14.11
+     ],
+     "peak_mb": 369.3
+    }
+   },
+   "archive normal pair 35": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 8,
+      "sv": 2
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      16.2,
+      16.24
+     ],
+     "peak_mb": 473.3
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 8,
+      "sv": 2
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      14.73,
+      14.88
+     ],
+     "peak_mb": 418.5
+    }
+   },
+   "archive normal pair 36": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 2,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      13.37,
+      13.54
+     ],
+     "peak_mb": 461.3
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 2,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      12.23,
+      12.2
+     ],
+     "peak_mb": 465.1
+    }
+   },
+   "archive normal pair 43 (FFPE without qualities vs fresh)": {
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 1,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      7.95,
+      7.86
+     ],
+     "peak_mb": 443.8
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 1,
+      "sv": 0
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      10.18,
+      10.28
+     ],
+     "peak_mb": 448.9
+    }
+   },
+   "HG008 Nanopore chr19": {
+    "v0.17.0": {
+     "snv_f1": 0.87963,
+     "indel_f1": 0.07634,
+     "pass": {
+      "snv": 120,
+      "indel": 18,
+      "sv": 9
+     },
+     "purity": 0.94741,
+     "ploidy": 1.09356,
+     "wall_s": [
+      116.59,
+      115.75
+     ],
+     "peak_mb": 812.2
+    },
+    "v0.18.0": {
+     "snv_f1": 0.87963,
+     "indel_f1": 0.07634,
+     "pass": {
+      "snv": 120,
+      "indel": 18,
+      "sv": 9
+     },
+     "purity": 0.95133,
+     "ploidy": 1.36754,
+     "wall_s": [
+      110.55,
+      110.28
+     ],
+     "peak_mb": 801.7
+    }
+   },
+   "HCC1395 HiFi chr20": {
+    "v0.17.0": {
+     "snv_f1": 0.8467,
+     "indel_f1": 0.39409,
+     "pass": {
+      "snv": 1412,
+      "indel": 154,
+      "sv": 20
+     },
+     "purity": 0.80864,
+     "ploidy": 3.51126,
+     "wall_s": [
+      138.01,
+      137.92
+     ],
+     "peak_mb": 701.5
+    },
+    "v0.18.0": {
+     "snv_f1": 0.8467,
+     "indel_f1": 0.39409,
+     "pass": {
+      "snv": 1412,
+      "indel": 154,
+      "sv": 20
+     },
+     "purity": 0.98867,
+     "ploidy": 3.54386,
+     "wall_s": [
+      131.62,
+      131.15
+     ],
+     "peak_mb": 682.5
+    }
+   },
+   "HG008 HiFi chr20, 10 to 25 Mb": {
+    "v0.17.0": {
+     "snv_f1": 0.96471,
+     "indel_f1": 0.88,
+     "pass": {
+      "snv": 47,
+      "indel": 24,
+      "sv": 1
+     },
+     "purity": 0.97113,
+     "ploidy": 1.0,
+     "wall_s": [
+      18.47,
+      18.36
+     ],
+     "peak_mb": 420.6
+    },
+    "v0.18.0": {
+     "snv_f1": 0.96471,
+     "indel_f1": 0.88,
+     "pass": {
+      "snv": 47,
+      "indel": 24,
+      "sv": 1
+     },
+     "purity": 0.97113,
+     "ploidy": 1.00029,
+     "wall_s": [
+      18.04,
+      18.23
+     ],
+     "peak_mb": 414.8
+    }
+   },
+   "HG008 Nanopore chr20, 10 to 25 Mb": {
+    "v0.17.0": {
+     "snv_f1": 0.89474,
+     "indel_f1": 0.39024,
+     "pass": {
+      "snv": 34,
+      "indel": 13,
+      "sv": 1
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      29.29,
+      28.93
+     ],
+     "peak_mb": 469.6
+    },
+    "v0.18.0": {
+     "snv_f1": 0.89474,
+     "indel_f1": 0.39024,
+     "pass": {
+      "snv": 34,
+      "indel": 13,
+      "sv": 1
+     },
+     "purity": 0.0,
+     "ploidy": 2.0,
+     "wall_s": [
+      28.18,
+      28.19
+     ],
+     "peak_mb": 459.8
+    }
+   }
+  },
+  "other_callers_paired": {
+   "note": "Same truth sets as the SOLVUS runs above, and the same number of known variants for every caller of a data set; substitutions of several bases are split into single ones. LoFreq was run for SNVs only. These data sets were also used while SOLVUS was developed.",
+   "runs": {
+    "SEQC2 WGS chr16 (Illumina)": {
+     "known": {
+      "snv": 808,
+      "indel": 35
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.86053,
+      "indel_f1": 0.59701
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.91596,
+      "indel_f1": 0.68235
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.92839,
+      "indel_f1": 0.81579
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.94012,
+      "indel_f1": null
+     }
+    },
+    "SEQC2 exome": {
+     "known": {
+      "snv": 1159,
+      "indel": 48
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.90246,
+      "indel_f1": 0.86316
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.81761,
+      "indel_f1": 0.76636
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.45792,
+      "indel_f1": 0.51799
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.70872,
+      "indel_f1": null
+     }
+    },
+    "SEQC2 FFPE 24 h exome": {
+     "known": {
+      "snv": 1159,
+      "indel": 48
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.73026,
+      "indel_f1": 0.61364
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.68991,
+      "indel_f1": 0.58333
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.41497,
+      "indel_f1": 0.55102
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.66808,
+      "indel_f1": null
+     }
+    },
+    "SEQC2 AmpliSeq": {
+     "known": {
+      "snv": 280,
+      "indel": 16
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.97509,
+      "indel_f1": 0.90323
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.82852,
+      "indel_f1": 0.6383
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.92419,
+      "indel_f1": 0.73333
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.91809,
+      "indel_f1": null
+     }
+    },
+    "COLO829 Illumina chr20": {
+     "known": {
+      "snv": 1101,
+      "indel": 21
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.91121,
+      "indel_f1": 0.21053
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.8544,
+      "indel_f1": 0.16981
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.88015,
+      "indel_f1": 0.30769
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.89011,
+      "indel_f1": null
+     }
+    },
+    "COLO829 Illumina chr22": {
+     "known": {
+      "snv": 570,
+      "indel": 16
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.81899,
+      "indel_f1": 0.21429
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.7474,
+      "indel_f1": 0.11765
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.75526,
+      "indel_f1": 0.19608
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.7744,
+      "indel_f1": null
+     }
+    },
+    "COLO829 Illumina chr20, 25% of the tumour file": {
+     "known": {
+      "snv": 1101,
+      "indel": 21
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.9056,
+      "indel_f1": 0.33333
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.88301,
+      "indel_f1": 0.42105
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.90171,
+      "indel_f1": 0.47368
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.72967,
+      "indel_f1": null
+     }
+    },
+    "ctDNA 1%": {
+     "known": {
+      "snv": 4257,
+      "indel": 497
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.50375,
+      "indel_f1": 0.39761
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.014,
+      "indel_f1": 0.012
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.0644,
+      "indel_f1": 0.008
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.0,
+      "indel_f1": null
+     }
+    },
+    "ctDNA 2%": {
+     "known": {
+      "snv": 4257,
+      "indel": 497
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.82447,
+      "indel_f1": 0.66893
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.1783,
+      "indel_f1": 0.1348
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.4189,
+      "indel_f1": 0.1624
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.0,
+      "indel_f1": null
+     }
+    },
+    "ctDNA 5%": {
+     "known": {
+      "snv": 4257,
+      "indel": 497
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.98283,
+      "indel_f1": 0.84717
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.832,
+      "indel_f1": 0.6034
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.9301,
+      "indel_f1": 0.656
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.0019,
+      "indel_f1": null
+     }
+    },
+    "ctDNA 10%": {
+     "known": {
+      "snv": 4257,
+      "indel": 497
+     },
+     "SOLVUS 0.18.0": {
+      "snv_f1": 0.99458,
+      "indel_f1": 0.86165
+     },
+     "Mutect2 4.6.2.0": {
+      "snv_f1": 0.9433,
+      "indel_f1": 0.6919
+     },
+     "Strelka2 2.9.10": {
+      "snv_f1": 0.9907,
+      "indel_f1": 0.845
+     },
+     "LoFreq 2.1.5": {
+      "snv_f1": 0.2185,
+      "indel_f1": null
+     }
+    }
+   }
+  },
+  "structural_variants_same_records_as_0.17.0": {
+   "HG008 Nanopore chr20, 10 to 25 Mb": true,
+   "simulated one-strand FFPE stress": true,
+   "normal pair HG008 HiFi, pancreas vs duodenum": true,
+   "normal pair SEQC2 exome": true,
+   "HG008 HiFi chr20, 10 to 25 Mb": true,
+   "COLO829 HiFi chr20": true,
+   "ctDNA 1%": true,
+   "ctDNA 5%": true,
+   "HG008 HiFi chr19": true,
+   "archive normal pair 18": true,
+   "SEQC2 FFPE 24 h exome": true,
+   "HG008 Nanopore chr20": true,
+   "ctDNA 2%": true,
+   "ctDNA 10%": true,
+   "COLO829 Illumina chr20, 25% of the tumour file": true,
+   "archive normal pair 35": true,
+   "normal pair COLO829BL Nanopore": true,
+   "COLO829 Illumina chr22": true,
+   "HCC1395 HiFi chr20": true,
+   "HG008 Illumina chr20": true,
+   "COLO829 Nanopore chr20": true,
+   "HG008 HiFi chr20": true,
+   "COLO829 Illumina, 22 chromosomes, copy number": true,
+   "SEQC2 exome": true,
+   "archive normal pair 19": true,
+   "archive normal pair 43 (FFPE without qualities vs fresh)": true,
+   "archive normal pair 36": true,
+   "HG008 Nanopore chr19": true,
+   "normal pair HG008 HiFi, duodenum vs pancreas": true,
+   "SEQC2 AmpliSeq": true,
+   "SEQC2 WGS chr16 (Illumina)": true,
+   "archive normal pair 20": true,
+   "COLO829 Illumina chr20": true
+  },
+  "tumour_only_list": "All variants that bcftools calls in the patient's own normal, without the true somatic sites. For the normals, their own variants.",
+  "tumour_only": {
+   "COLO829 Illumina chr20": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.03981,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1009,
+       "indel": 43,
+       "sv": 4
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 121.3,
+      "peak_mb": 574.1
+     },
+     "v0.18.0": {
+      "snv_f1": 0.03981,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1009,
+       "indel": 43,
+       "sv": 4
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 117.7,
+      "peak_mb": 550.1
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.55689,
+      "indel_f1": 0.00669,
+      "pass": {
+       "snv": 2142,
+       "indel": 286,
+       "sv": 3
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 108.9,
+      "peak_mb": 572.3
+     },
+     "v0.18.0": {
+      "snv_f1": 0.55689,
+      "indel_f1": 0.00669,
+      "pass": {
+       "snv": 2142,
+       "indel": 286,
+       "sv": 3
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 106.4,
+      "peak_mb": 548.2
+     }
+    }
+   },
+   "COLO829 Illumina chr20, 25% of the tumour file": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.67549,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1167,
+       "indel": 54,
+       "sv": 1
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 53.0,
+      "peak_mb": 493.1
+     },
+     "v0.18.0": {
+      "snv_f1": 0.67549,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1167,
+       "indel": 54,
+       "sv": 1
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 49.0,
+      "peak_mb": 502.4
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.70511,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1483,
+       "indel": 22,
+       "sv": 1
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 34.7,
+      "peak_mb": 494.0
+     },
+     "v0.18.0": {
+      "snv_f1": 0.70511,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1483,
+       "indel": 22,
+       "sv": 1
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 35.1,
+      "peak_mb": 496.4
+     }
+    }
+   },
+   "COLO829 Illumina chr22": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.02147,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1573,
+       "indel": 30,
+       "sv": 1
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 72.9,
+      "peak_mb": 541.2
+     },
+     "v0.18.0": {
+      "snv_f1": 0.02147,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1573,
+       "indel": 30,
+       "sv": 1
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 72.5,
+      "peak_mb": 509.9
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.37146,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1406,
+       "indel": 66,
+       "sv": 9
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 54.1,
+      "peak_mb": 527.7
+     },
+     "v0.18.0": {
+      "snv_f1": 0.37146,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1406,
+       "indel": 66,
+       "sv": 9
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 54.3,
+      "peak_mb": 506.5
+     }
+    }
+   },
+   "SEQC2 WGS chr16 (Illumina)": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.14234,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 6519,
+       "indel": 47,
+       "sv": 10
+      },
+      "purity": 0.77651,
+      "ploidy": 3.41493,
+      "wall_s": 77.7,
+      "peak_mb": 743.6
+     },
+     "v0.18.0": {
+      "snv_f1": 0.14234,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 6519,
+       "indel": 47,
+       "sv": 10
+      },
+      "purity": 0.30594,
+      "ploidy": 3.10677,
+      "wall_s": 77.6,
+      "peak_mb": 737.3
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.66035,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 21869,
+       "indel": 51,
+       "sv": 6
+      },
+      "purity": 0.77651,
+      "ploidy": 3.41493,
+      "wall_s": 68.7,
+      "peak_mb": 731.4
+     },
+     "v0.18.0": {
+      "snv_f1": 0.66035,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 21869,
+       "indel": 51,
+       "sv": 6
+      },
+      "purity": 0.85918,
+      "ploidy": 5.14332,
+      "wall_s": 67.6,
+      "peak_mb": 732.2
+     }
+    }
+   },
+   "COLO829 Nanopore chr20": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.02701,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3193,
+       "indel": 191,
+       "sv": 11
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 180.5,
+      "peak_mb": 825.0
+     },
+     "v0.18.0": {
+      "snv_f1": 0.02701,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3193,
+       "indel": 191,
+       "sv": 11
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 149.4,
+      "peak_mb": 818.8
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.28997,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3734,
+       "indel": 214,
+       "sv": 29
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 187.2,
+      "peak_mb": 820.5
+     },
+     "v0.18.0": {
+      "snv_f1": 0.28997,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3734,
+       "indel": 214,
+       "sv": 29
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 153.9,
+      "peak_mb": 816.4
+     }
+    }
+   },
+   "COLO829 HiFi chr20": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.01989,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3624,
+       "indel": 321,
+       "sv": 24
+      },
+      "purity": 0.87408,
+      "ploidy": 4.0,
+      "wall_s": 148.8,
+      "peak_mb": 744.5
+     },
+     "v0.18.0": {
+      "snv_f1": 0.01989,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3624,
+       "indel": 321,
+       "sv": 24
+      },
+      "purity": 0.995,
+      "ploidy": 4.02281,
+      "wall_s": 137.6,
+      "peak_mb": 717.1
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.32002,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3105,
+       "indel": 399,
+       "sv": 15
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 127.1,
+      "peak_mb": 757.9
+     },
+     "v0.18.0": {
+      "snv_f1": 0.32002,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3105,
+       "indel": 414,
+       "sv": 15
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 116.2,
+      "peak_mb": 746.1
+     }
+    }
+   },
+   "HG008 Illumina chr20": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.01734,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 890,
+       "indel": 61,
+       "sv": 13
+      },
+      "purity": 0.60057,
+      "ploidy": 6.26319,
+      "wall_s": 74.9,
+      "peak_mb": 658.6
+     },
+     "v0.18.0": {
+      "snv_f1": 0.01734,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 890,
+       "indel": 61,
+       "sv": 13
+      },
+      "purity": 0.995,
+      "ploidy": 5.55682,
+      "wall_s": 73.7,
+      "peak_mb": 660.8
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.1552,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1208,
+       "indel": 65,
+       "sv": 13
+      },
+      "purity": 0.60057,
+      "ploidy": 6.26319,
+      "wall_s": 153.8,
+      "peak_mb": 670.8
+     },
+     "v0.18.0": {
+      "snv_f1": 0.1552,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1208,
+       "indel": 65,
+       "sv": 13
+      },
+      "purity": 0.66166,
+      "ploidy": 1.94912,
+      "wall_s": 162.3,
+      "peak_mb": 690.0
+     }
+    }
+   },
+   "HG008 HiFi chr20": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.01332,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3316,
+       "indel": 147,
+       "sv": 21
+      },
+      "purity": 0.95791,
+      "ploidy": 5.40472,
+      "wall_s": 201.1,
+      "peak_mb": 755.7
+     },
+     "v0.18.0": {
+      "snv_f1": 0.01332,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3316,
+       "indel": 147,
+       "sv": 21
+      },
+      "purity": 0.995,
+      "ploidy": 5.60662,
+      "wall_s": 191.5,
+      "peak_mb": 733.4
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.04217,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3563,
+       "indel": 40,
+       "sv": 23
+      },
+      "purity": 0.34951,
+      "ploidy": 2.22039,
+      "wall_s": 183.9,
+      "peak_mb": 797.8
+     },
+     "v0.18.0": {
+      "snv_f1": 0.04217,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 3563,
+       "indel": 40,
+       "sv": 23
+      },
+      "purity": 0.21566,
+      "ploidy": 4.56553,
+      "wall_s": 164.8,
+      "peak_mb": 746.3
+     }
+    }
+   },
+   "HG008 Nanopore chr20": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.01921,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1896,
+       "indel": 1319,
+       "sv": 8
+      },
+      "purity": 0.58165,
+      "ploidy": 3.32751,
+      "wall_s": 254.6,
+      "peak_mb": 948.6
+     },
+     "v0.18.0": {
+      "snv_f1": 0.01921,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1896,
+       "indel": 530,
+       "sv": 8
+      },
+      "purity": 0.995,
+      "ploidy": 5.60831,
+      "wall_s": 233.9,
+      "peak_mb": 945.2
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.04925,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 5718,
+       "indel": 422,
+       "sv": 9
+      },
+      "purity": 0.99491,
+      "ploidy": 2.66812,
+      "wall_s": 144.0,
+      "peak_mb": 935.9
+     },
+     "v0.18.0": {
+      "snv_f1": 0.04925,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 5718,
+       "indel": 422,
+       "sv": 9
+      },
+      "purity": 0.815,
+      "ploidy": 5.65929,
+      "wall_s": 128.1,
+      "peak_mb": 943.0
+     }
+    }
+   },
+   "normal COLO829BL chr22, half of its reads": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 20.6,
+      "peak_mb": 486.5
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 18.6,
+      "peak_mb": 492.2
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 397,
+       "indel": 19,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 27.5,
+      "peak_mb": 481.2
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 397,
+       "indel": 19,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 24.7,
+      "peak_mb": 489.0
+     }
+    }
+   },
+   "normal COLO829BL chr20": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 71.3,
+      "peak_mb": 691.4
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 70.2,
+      "peak_mb": 691.3
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 237,
+       "indel": 85,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 74.5,
+      "peak_mb": 692.6
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 237,
+       "indel": 85,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 73.2,
+      "peak_mb": 692.2
+     }
+    }
+   },
+   "normal SEQC2 chr16": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 224,
+       "indel": 2,
+       "sv": 5
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 46.6,
+      "peak_mb": 542.1
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 224,
+       "indel": 2,
+       "sv": 5
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 47.8,
+      "peak_mb": 538.1
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 224,
+       "indel": 2,
+       "sv": 3
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 35.5,
+      "peak_mb": 548.9
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 224,
+       "indel": 2,
+       "sv": 3
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 36.4,
+      "peak_mb": 527.3
+     }
+    }
+   },
+   "normal HG008 Illumina chr20": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 748,
+       "indel": 37,
+       "sv": 17
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 74.3,
+      "peak_mb": 607.1
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 748,
+       "indel": 37,
+       "sv": 17
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 74.4,
+      "peak_mb": 606.6
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 520,
+       "indel": 13,
+       "sv": 9
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 60.3,
+      "peak_mb": 607.1
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 520,
+       "indel": 13,
+       "sv": 9
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 59.6,
+      "peak_mb": 606.7
+     }
+    }
+   },
+   "normal HG008 HiFi chr20": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 614,
+       "indel": 86,
+       "sv": 97
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 70.2,
+      "peak_mb": 481.5
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 614,
+       "indel": 86,
+       "sv": 97
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 68.7,
+      "peak_mb": 483.6
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 1042,
+       "indel": 36,
+       "sv": 9
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 65.0,
+      "peak_mb": 480.4
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 1042,
+       "indel": 41,
+       "sv": 9
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 62.2,
+      "peak_mb": 490.9
+     }
+    }
+   },
+   "normal HG008 Nanopore chr20": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 37.9,
+      "peak_mb": 524.5
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 36.1,
+      "peak_mb": 519.0
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 6382,
+       "indel": 34,
+       "sv": 6
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 45.8,
+      "peak_mb": 517.2
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 6382,
+       "indel": 34,
+       "sv": 6
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 43.0,
+      "peak_mb": 520.0
+     }
+    }
+   },
+   "normal COLO829BL Nanopore chr20": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 3069,
+       "indel": 988,
+       "sv": 7
+      },
+      "purity": 0.81398,
+      "ploidy": 4.01715,
+      "wall_s": 154.0,
+      "peak_mb": 838.9
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 3069,
+       "indel": 988,
+       "sv": 7
+      },
+      "purity": 0.91155,
+      "ploidy": 6.00482,
+      "wall_s": 137.9,
+      "peak_mb": 840.3
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 1562,
+       "indel": 2197,
+       "sv": 5
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 193.4,
+      "peak_mb": 832.7
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 1562,
+       "indel": 2200,
+       "sv": 5
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 171.6,
+      "peak_mb": 838.1
+     }
+    }
+   },
+   "SEQC2 exome": {
+    "alone": {
+     "v0.17.0": {
+      "snv_f1": 0.22196,
+      "indel_f1": 0.03125,
+      "pass": {
+       "snv": 1400,
+       "indel": 10,
+       "sv": 15
+      },
+      "purity": 0.29783,
+      "ploidy": 2.4416,
+      "wall_s": 64.5,
+      "peak_mb": 459.4
+     },
+     "v0.18.0": {
+      "snv_f1": 0.22196,
+      "indel_f1": 0.03125,
+      "pass": {
+       "snv": 1400,
+       "indel": 10,
+       "sv": 15
+      },
+      "purity": 0.45825,
+      "ploidy": 1.44834,
+      "wall_s": 54.7,
+      "peak_mb": 498.4
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "snv_f1": 0.67277,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1133,
+       "indel": 6,
+       "sv": 22
+      },
+      "purity": 0.66171,
+      "ploidy": 6.20514,
+      "wall_s": 57.9,
+      "peak_mb": 458.7
+     },
+     "v0.18.0": {
+      "snv_f1": 0.67277,
+      "indel_f1": 0.0,
+      "pass": {
+       "snv": 1133,
+       "indel": 6,
+       "sv": 22
+      },
+      "purity": 0.85956,
+      "ploidy": 3.47884,
+      "wall_s": 54.1,
+      "peak_mb": 496.4
+     }
+    }
+   },
+   "normal SEQC2 FFPE exome": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 300,
+       "indel": 5,
+       "sv": 27
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 65.7,
+      "peak_mb": 514.3
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 300,
+       "indel": 5,
+       "sv": 27
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 65.4,
+      "peak_mb": 568.5
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 60.7,
+      "peak_mb": 509.1
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 0,
+       "indel": 0,
+       "sv": 0
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 63.1,
+      "peak_mb": 572.9
+     }
+    }
+   },
+   "normal COLO829BL HiFi chr20": {
+    "alone": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 2260,
+       "indel": 311,
+       "sv": 15
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 376.9,
+      "peak_mb": 686.2
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 2258,
+       "indel": 507,
+       "sv": 15
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 371.6,
+      "peak_mb": 692.5
+     }
+    },
+    "germline_list": {
+     "v0.17.0": {
+      "pass": {
+       "snv": 1035,
+       "indel": 310,
+       "sv": 14
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 101.8,
+      "peak_mb": 716.7
+     },
+     "v0.18.0": {
+      "pass": {
+       "snv": 1035,
+       "indel": 310,
+       "sv": 14
+      },
+      "purity": 0.0,
+      "ploidy": 2.0,
+      "wall_s": 92.9,
+      "peak_mb": 691.9
+     }
+    }
+   }
+  },
+  "archive_normal_pairs_run_once": {
+   "HG002 AVITI against HiFi, chrX": {
+    "region": "chrX:50000000-53000000",
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 1
+     },
+     "wall_s": 10.6,
+     "peak_mb": 394.5
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 1
+     },
+     "wall_s": 10.8,
+     "peak_mb": 400.0
+    }
+   },
+   "HG002 AVITI against HiFi, HLA region": {
+    "region": "chr6:28500000-33500000",
+    "v0.17.0": {
+     "pass": {
+      "snv": 65,
+      "indel": 0,
+      "sv": 4
+     },
+     "wall_s": 25.7,
+     "peak_mb": 538.6
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 65,
+      "indel": 0,
+      "sv": 4
+     },
+     "wall_s": 24.5,
+     "peak_mb": 551.5
+    }
+   },
+   "HG008 normal, Illumina against HiFi": {
+    "region": "chr20:10000000-13000000",
+    "v0.17.0": {
+     "pass": {
+      "snv": 9,
+      "indel": 2,
+      "sv": 0
+     },
+     "wall_s": 13.7,
+     "peak_mb": 560.5
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 9,
+      "indel": 2,
+      "sv": 0
+     },
+     "wall_s": 16.5,
+     "peak_mb": 499.3
+    }
+   },
+   "HG002 AVITI against HiFi, centromere of chr4": {
+    "region": "chr4:48000000-50000000",
+    "v0.17.0": {
+     "pass": {
+      "snv": 3793,
+      "indel": 273,
+      "sv": 542
+     },
+     "wall_s": 638.6,
+     "peak_mb": 1742.3
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 3793,
+      "indel": 273,
+      "sv": 542
+     },
+     "wall_s": 597.6,
+     "peak_mb": 1719.0
+    }
+   },
+   "HG002 HiFi without base qualities against AVITI": {
+    "region": "chr20:10000000-14000000",
+    "v0.17.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 5,
+      "sv": 1
+     },
+     "wall_s": 12.2,
+     "peak_mb": 403.1
+    },
+    "v0.18.0": {
+     "pass": {
+      "snv": 0,
+      "indel": 5,
+      "sv": 1
+     },
+     "wall_s": 14.7,
+     "peak_mb": 368.5
+    }
+   }
+  },
+  "exome_without_target_list": {
+   "data": "SEQC2 FFPE 24 h exome, whole genome, no --regions-bed, 16 threads",
+   "v0.17.0": {
+    "pass": {
+     "snv": 1384,
+     "indel": 91,
+     "sv": 13
+    },
+    "purity": 0.4971,
+    "ploidy": 3.3122,
+    "wall_s": [
+     476.2,
+     464.1,
+     470.4
+    ],
+    "peak_mb": 962.8
+   },
+   "v0.18.0": {
+    "pass": {
+     "snv": 1384,
+     "indel": 90,
+     "sv": 13
+    },
+    "purity": 0.995,
+    "ploidy": 2.903,
+    "wall_s": [
+     317.3,
+     319.3,
+     318.3
+    ],
+    "peak_mb": 986.4
+   }
+  },
+  "centromere_chr4_48_50Mb": {
+   "reads": "18 million",
+   "wall_s_16_threads": [
+    745.28,
+    755.77
+   ],
+   "wall_s_4_threads": 898.32,
+   "peak_mb": 3177.8,
+   "pass": {
+    "snv": 0,
+    "indel": 0,
+    "sv": 0
+   },
+   "same_output": true,
+   "0.17.0": {
+    "wall_s_16_threads": [
+     854.91,
+     854.86
+    ],
+    "wall_s_4_threads": 906.51,
+    "peak_mb": 3277.6
+   },
+   "note": "0.17.0 was timed for its own release, not beside 0.18.0.",
+   "part_of_250_kb": {
+    "region": "chr4:48900000-49150000",
+    "pass": {
+     "snv": 31,
+     "indel": 0,
+     "sv": 0
+    },
+    "note": "Same pair of normals, called on this part alone, in the sanitizer run."
+   }
+  },
+  "same_output_with_other_numbers_of_threads": {
+   "1 and 16 threads": {
+    "same": [
+     "HG008 HiFi chr20",
+     "SEQC2 AmpliSeq",
+     "SEQC2 exome",
+     "ctDNA 1%"
+    ],
+    "different": []
+   },
+   "4 and 16 threads": {
+    "same": [
+     "HG008 HiFi chr20",
+     "HG008 Illumina chr20",
+     "HG008 Nanopore chr20",
+     "SEQC2 AmpliSeq",
+     "SEQC2 WGS chr16 (Illumina)",
+     "SEQC2 exome",
+     "ctDNA 1%"
+    ],
+    "different": []
+   }
+  },
+  "tests_from_source_archive": {
+   "passed": 383,
+   "failed": 0,
+   "options": "-W error"
+  },
+  "sanitizers": {
+   "runs": 13,
+   "errors": 0
+  },
+  "compilers": {
+   "g++": "g++ (Debian 14.2.0-19) 14.2.0",
+   "clang++": "Debian clang version 19.1.7 (3+b1)",
+   "targets": [
+    "g++ x86-64, OpenMP",
+    "g++ x86-64 -mavx2 -mfma, OpenMP",
+    "clang++ x86-64, OpenMP",
+    "clang++ x86-64, OpenMP as on macOS (-Xpreprocessor -fopenmp)",
+    "clang++ x86-64 libc++, no OpenMP",
+    "g++ arm64 cross, OpenMP",
+    "g++ arm64 cross, no OpenMP",
+    "clang++ arm64 macOS 15 target (zig), no OpenMP"
+   ],
+   "flags": "-Wall -Wextra -Wpedantic -Werror",
+   "pass": true,
+   "wheels": "CPython 3.10 to 3.13, x86-64, built, repaired and tested in manylinux_2_28; not built on ARM or macOS",
+   "macos_openmp": "Built on Linux with clang and LLVM's libomp, by the flags that macOS builds use, and tested there"
+  },
+  "rounding_of_0.17.0": {
+   "what": "passing indels of 0.17.0 when its sums of heterozygous unevenness are multiplied by 1 + x, x = 1e-15, -1e-15, 1e-13, -1e-13, 3e-12, and of the unchanged versions",
+   "HG008 Nanopore chr20, pair": {
+    "0.17.0 changed": [
+     25,
+     25,
+     31,
+     31,
+     25
+    ],
+    "0.17.0": 28,
+    "0.18.0": 26
+   },
+   "HG008 Nanopore chr20, alone": {
+    "0.17.0 changed": [
+     806,
+     513,
+     195,
+     502,
+     1014
+    ],
+    "0.17.0": 1319,
+    "0.18.0": 530
+   },
+   "normal COLO829BL HiFi chr20, alone": {
+    "0.17.0 changed": [
+     275,
+     441,
+     304,
+     340,
+     387
+    ],
+    "0.17.0": 311,
+    "0.18.0": 507
+   },
+   "COLO829 Nanopore chr20, pair": {
+    "0.17.0 changed": [
+     40,
+     40,
+     40,
+     41,
+     41
+    ],
+    "0.17.0": 41,
+    "0.18.0": 42
+   }
+  },
+  "deepest_places": {
+   "what": "the deepest places of the COLO829 genome, HiFi pair",
+   "same_output_with_threads": [
+    4,
+    16,
+    30
+   ]
+  },
+  "structural_variants": {
+   "truth": "HG008: NIST draft benchmark v0.6, inside its regions. COLO829: published truth set, lifted to GRCh38. Within 500 bp, same kind, sizes within 30%.",
+   "note": "The structural records of 0.18.0 are those of 0.17.0 in every run, so these counts hold for both.",
+   "runs": {
+    "HG008 Illumina chr20": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 5,
+       "fp": 0,
+       "fn": 0
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 0
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 5,
+       "fp": 0,
+       "fn": 0
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 0
+      }
+     }
+    },
+    "HG008 HiFi chr20": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 5,
+       "fp": 0,
+       "fn": 0
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 0
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 5,
+       "fp": 0,
+       "fn": 0
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 0
+      }
+     }
+    },
+    "HG008 Nanopore chr20": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 3
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 0
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 3
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 0
+      }
+     }
+    },
+    "HG008 HiFi chr19": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 4,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 8,
+       "fp": 1,
+       "fn": 8
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 4,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 8,
+       "fp": 1,
+       "fn": 8
+      }
+     }
+    },
+    "HG008 Nanopore chr19": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 2,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 12
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 2,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 4,
+       "fp": 0,
+       "fn": 12
+      }
+     }
+    },
+    "COLO829 Illumina chr20": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 2
+      },
+      "breakend_records": {
+       "tp": 0,
+       "fp": 0,
+       "fn": 2
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 2
+      },
+      "breakend_records": {
+       "tp": 0,
+       "fp": 0,
+       "fn": 2
+      }
+     }
+    },
+    "COLO829 Illumina chr22": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 0,
+       "fp": 0,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 0,
+       "fp": 0,
+       "fn": 0
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 0,
+       "fp": 0,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 0,
+       "fp": 0,
+       "fn": 0
+      }
+     }
+    },
+    "COLO829 Nanopore chr20": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 3,
+       "fp": 0,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 0
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 3,
+       "fp": 0,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 0
+      }
+     }
+    },
+    "COLO829 HiFi chr20": {
+     "v0.17.0": {
+      "del_dup_ins_inv": {
+       "tp": 3,
+       "fp": 0,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 0
+      }
+     },
+     "v0.18.0": {
+      "del_dup_ins_inv": {
+       "tp": 3,
+       "fp": 0,
+       "fn": 1
+      },
+      "breakend_records": {
+       "tp": 2,
+       "fp": 0,
+       "fn": 0
+      }
+     }
+    }
+   }
+  },
+  "hg008_chr20_indels_against_all_214_alleles_of_the_truth_file": {
+   "HG008 Illumina chr20": {
+    "v0.17.0": 0.6687,
+    "v0.18.0": 0.6687
+   },
+   "HG008 HiFi chr20": {
+    "v0.17.0": 0.6481,
+    "v0.18.0": 0.6481
+   },
+   "note": "F1. 123 of the 214 are alleles that the normal lacks; only those count elsewhere in this file. The passing indels of both versions are the same here."
+  },
+  "paired_tumours_in_which_no_purity_is_found": {
+   "note": "Purity 0 and ploidy 2 in both versions, with the normal.",
+   "runs": [
+    "COLO829 Illumina chr20",
+    "COLO829 HiFi chr20",
+    "COLO829 Nanopore chr20",
+    "COLO829 Illumina chr22",
+    "COLO829 Illumina chr20, 25% of the tumour file",
+    "SEQC2 AmpliSeq",
+    "HG008 Nanopore chr20, 10 to 25 Mb"
+   ]
   }
+ }
 }

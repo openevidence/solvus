@@ -25,7 +25,9 @@
 #include <unistd.h>
 #endif
 #include <deque>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -368,6 +370,29 @@ struct ReadSet {  // the reads of one library over one window
         blocks.resize(c);
         gaps.resize(g);
     }
+    // The same reads with bases and events of their own, which stay as they are while the stream goes on
+    void copy_to(ReadSet& to, Occurrences& own, size_t library) const {
+        to.clear();
+        to.events = &own;
+        to.blocks = blocks;
+        to.diffs = diffs;
+        to.reads = reads;
+        for (Read& r : to.reads) {
+            const size_t bytes = r.packed() + static_cast<size_t>(r.kept) + (r.kept == r.length ? 0 : sizeof(uint64_t));
+            if (to.pages.empty() || to.pages.back().room < bytes) to.pages.emplace_back(std::max(bytes, Payload::unit()));
+            uint8_t* start = to.pages.back().take(bytes);
+            std::memcpy(start, r.bases, bytes);
+            r.bases = start;
+            r.page = to.pages.size() - 1;
+            const uint32_t first = static_cast<uint32_t>(to.gaps.size()), from = r.entire[0];
+            for (uint32_t i = from; i < r.entire[1]; ++i) to.gaps.push_back(own.arrive(gaps[i].query, gaps[i].key(), library));
+            r.gap[0] = r.gap[0] - from + first;
+            r.gap[1] = r.gap[1] - from + first;
+            r.entire[1] = r.entire[1] - from + first;
+            r.entire[0] = first;
+        }
+        to.spanned = spanned;
+    }
     int base(const Read& r, int32_t q) const {
         return kNibble[(r.bases[static_cast<size_t>((q - r.origin) >> 1)] >> ((~q & 1) << 2)) & 15];
     }
@@ -595,7 +620,7 @@ struct CnvBinSpec {
     int64_t start0 = 0, end0 = 0;
 };
 struct CnvBinAtomic {
-    std::atomic<uint64_t> t_reads{0}, n_reads{0}, gc{0}, acgt{0};
+    std::atomic<uint64_t> t_reads{0}, n_reads{0}, gc{0}, acgt{0}, depth{0}, depth2{0};  // depth: of the normal, or of a tumour alone, summed over the bases; its square
 };
 struct CnvBinTable {
     std::vector<CnvBinSpec> specs;
@@ -635,6 +660,34 @@ struct CnvBinTable {
             const size_t idx = static_cast<size_t>(cur - specs.begin());
             if (gc) counts[idx].gc.fetch_add(gc, std::memory_order_relaxed);
             if (ac) counts[idx].acgt.fetch_add(ac, std::memory_order_relaxed);
+        }
+    }
+    // How deep reads lie over each base, and its square, summed by bin: what tells bins that are read through from those
+    // with reads on a small part, as exomes have them
+    void add_depth(const std::string& chrom, int64_t iv_s, int64_t iv_e, const ReadSet& rs, std::vector<int32_t>& step) const {
+        if (!counts) return;
+        const auto it = by_chrom.find(chrom);
+        if (it == by_chrom.end()) return;
+        step.assign(static_cast<size_t>(iv_e - iv_s + 1), 0);
+        for (const Read& r : rs.reads) {
+            if (r.mapq < 25 || r.end <= iv_s || r.start >= iv_e) continue;
+            ++step[static_cast<size_t>(std::max<int64_t>(r.start, iv_s) - iv_s)];
+            --step[static_cast<size_t>(std::min<int64_t>(r.end, iv_e) - iv_s)];
+        }
+        const auto end = specs.begin() + static_cast<std::ptrdiff_t>(it->second.second);
+        auto bin = std::lower_bound(specs.begin() + static_cast<std::ptrdiff_t>(it->second.first), end, iv_s, [](const CnvBinSpec& b, int64_t p) { return b.end0 <= p; });
+        int64_t p = iv_s;
+        uint64_t depth = 0;
+        for (; bin != end && bin->start0 < iv_e; ++bin) {
+            for (; p < bin->start0; ++p) depth += static_cast<uint64_t>(static_cast<int64_t>(step[static_cast<size_t>(p - iv_s)]));
+            uint64_t sum = 0, squares = 0;
+            for (const int64_t to = std::min(iv_e, bin->end0); p < to; ++p) {
+                depth += static_cast<uint64_t>(static_cast<int64_t>(step[static_cast<size_t>(p - iv_s)]));
+                sum += depth;
+                squares += depth * depth;
+            }
+            CnvBinAtomic& to = counts[static_cast<size_t>(bin - specs.begin())];
+            if (sum) to.depth.fetch_add(sum, std::memory_order_relaxed), to.depth2.fetch_add(squares, std::memory_order_relaxed);
         }
     }
     void add_reads(int lib, const std::string& chrom, int64_t iv_s, int64_t iv_e, const ReadSet& rs) const {
@@ -1985,13 +2038,23 @@ struct SiteJournal {
     }
 };
 
+struct WholeSum {  // in whole numbers of 2^-32, so that the order of addition does not matter
+    int64_t whole = 0, parts = 0;
+    void add(double x) {
+        const double w = std::floor(x);
+        whole += static_cast<int64_t>(w);
+        parts += std::llrint((x - w) * 4294967296.);
+    }
+    void add(const WholeSum& o) { whole += o.whole, parts += o.parts; }
+    double value() const { return static_cast<double>(whole) + static_cast<double>(parts) / 4294967296.; }
+};
 struct WindowEvidence {
     SiteJournal journal;
     std::vector<Site> sites;
     GroupBytes groups;
     std::map<int64_t, uint32_t> place;  // callable positions by stretch of the genome
     std::vector<Probe> probe;
-    double het_excess[2][kAxes][2] = {};
+    WholeSum het_excess[2][kAxes][2];
 };
 constexpr size_t kWindowBases = 2000000;  // bases of one library held at a time
 constexpr int64_t kIndexCell = 16384,
@@ -2102,7 +2165,7 @@ class Window {
     size_t at(int64_t p) const { return static_cast<size_t>(p - s0); }
     size_t in(int64_t p) const { return static_cast<size_t>(p - iv.start); }
     template <class F>
-    void each_molecule(int w, F&& fn) {
+    void each_molecule(int w, F&& fn) const {
         for (size_t m = 0; m < mol[w].size(); ++m)
             fn(&mol[w].fragments[static_cast<size_t>(mol[w].first[m])], mol[w].first[m + 1] - mol[w].first[m]);
     }
@@ -3225,8 +3288,8 @@ class Window {
                     }
                     if (used < 2) continue;
                     const double chance = (used - 1) * m / (t - 1);
-                    out.het_excess[w][ax][0] += chi - chance;
-                    out.het_excess[w][ax][1] += chance * 2 / (1 / k + 1 / m);
+                    out.het_excess[w][ax][0].add(chi - chance);
+                    out.het_excess[w][ax][1].add(chance * 2 / (1 / k + 1 / m));
                 }
             }
     }
@@ -3407,6 +3470,10 @@ class Window {
     // The same allele can be seen by every molecule in a dense pileup. Store
     // its quality codes only until that page has been counted and sorted. The
     // molecule list and the order of additions within each site do not change.
+    struct PosGroup {
+        int32_t pos;
+        uint32_t d_lo, d_hi;
+    };
     void collect() {
         for (auto first = draft.begin(), last = first; first != draft.end(); first = last) {
             size_t observations = 0;
@@ -3418,20 +3485,61 @@ class Window {
             collect_page(first, last);
         }
     }
+    // A pile-up has many molecules at every one of many candidates. Threads that have run out of tasks help with them,
+    // some positions each. What a site is told does not depend on who asks
     void collect_page(std::vector<Draft>::iterator first, std::vector<Draft>::iterator last) {
-        struct PosGroup {
-            int32_t pos;
-            uint32_t d_lo, d_hi;
-        };
+        constexpr size_t kPart = size_t{1} << 16;  // observations
         std::vector<PosGroup> pos_groups;
         pos_groups.reserve(static_cast<size_t>(last - first));
+        std::vector<size_t> part{0};
+        size_t observations = 0;
         for (uint32_t i = 0, n_d = static_cast<uint32_t>(last - first); i < n_d;) {
             const int32_t p = (first + i)->site.pos;
             uint32_t j = i + 1;
             while (j < n_d && (first + j)->site.pos == p) ++j;
             pos_groups.push_back({p, i, j});
+            for (const auto& library : counts) observations += (j - i) * total(library[at(p)]);
+            if (observations >= kPart) part.push_back(pos_groups.size()), observations = 0;
             i = j;
         }
+        if (part.back() != pos_groups.size()) part.push_back(pos_groups.size());
+        const size_t parts = part.size() - 1;
+        std::vector<GroupBytes> bytes(parts);
+        std::exception_ptr failure;
+        for (size_t k = 0; k < parts; ++k) {
+            NOISE_OMP(omp task firstprivate(k) shared(pos_groups, part, bytes, failure, first, last) if (parts > 1))
+            {
+                try {
+                    gather(first, pos_groups, part[k], part[k + 1]);
+                    settle(first + pos_groups[part[k]].d_lo, first + pos_groups[part[k + 1] - 1].d_hi, bytes[k]);
+                } catch (...) {
+                    NOISE_OMP(omp critical(noise_page))
+                    failure = std::current_exception();
+                }
+            }
+        }
+        NOISE_OMP(omp taskwait)
+        if (failure) std::rethrow_exception(failure);
+        for (size_t k = 0; k < parts; ++k) {
+            const uint32_t from = static_cast<uint32_t>(out.groups.size());
+            out.groups.insert(out.groups.end(), bytes[k].begin(), bytes[k].end());
+            GroupBytes().swap(bytes[k]);
+            if (out.groups.size() > UINT32_MAX) throw std::length_error("molecule groups exceed addressable window");
+            for (uint32_t i = pos_groups[part[k]].d_lo; i < pos_groups[part[k + 1] - 1].d_hi; ++i) {
+                Site& s = (first + i)->site;
+                for (int w = 0; w < 2; ++w) {
+                    s.event[w] = s.credible[w] >= need(w, s.pos);
+                    for (uint32_t& x : s.at[w]) x += from;
+                }
+                out.sites.push_back(s);
+                *(first + i) = Draft{};
+            }
+        }
+    }
+    // what every molecule shows at the candidates of some positions of the page
+    void gather(std::vector<Draft>::iterator first, const std::vector<PosGroup>& pos_groups, size_t pg_from, size_t pg_to) const {
+        std::vector<uint32_t> code_of[2];
+        const auto mine = pos_groups.begin() + static_cast<std::ptrdiff_t>(pg_from), mine_end = pos_groups.begin() + static_cast<std::ptrdiff_t>(pg_to);
         for (int w = 0; w < 2; ++w)
             each_molecule(w, [&](const Fragment* f, int n) {
                 const ReadSet& s = sets[w];
@@ -3444,8 +3552,11 @@ class Window {
                                            [](const PosGroup& g, int64_t p) { return g.pos < p; });
                 auto pg_end = std::lower_bound(pg, pos_groups.end(), to,
                                                [](const PosGroup& g, int64_t p) { return g.pos < p; });
-                if (pg == pg_end) return;
-                const bool predesc = (n == 1 && (pg_end - pg) >= 24 &&
+                const auto within = pg_end - pg;
+                pg = std::max(pg, mine);
+                pg_end = std::min(pg_end, mine_end);
+                if (pg >= pg_end) return;
+                const bool predesc = (n == 1 && within >= 24 &&
                                       (!f->a || f->a->length <= 1024) && (!f->b || f->b->length <= 1024));
                 if (predesc) {
                     if (f->a) describe(s, *f->a, code_of[0], f->a->origin, f->a->origin + f->a->kept);
@@ -3527,6 +3638,9 @@ class Window {
                     }
                 }
             });
+    }
+    // the haplotype around every candidate, and its molecules by what they tell
+    void settle(std::vector<Draft>::iterator first, std::vector<Draft>::iterator last, GroupBytes& bytes) const {
         for (auto it = first; it != last; ++it) {
             Draft& d = *it;
             Site& s = d.site;
@@ -3541,17 +3655,16 @@ class Window {
             }
             s.copy = static_cast<uint8_t>(copies_near(s.pos, h.data()));
             for (int w = 0; w < 2; ++w) {
-                s.event[w] = s.credible[w] >= need(w, s.pos);
                 s.k[w] = static_cast<int>(d.alt[w].size());
                 s.r[w] = static_cast<int>(d.ref[w].size());
-                s.at[w][0] = static_cast<uint32_t>(out.groups.size());
-                add_groups(out.groups, d.alt[w]);
-                s.at[w][1] = static_cast<uint32_t>(out.groups.size());
-                add_groups(out.groups, d.ref[w]);
-                s.at[w][2] = static_cast<uint32_t>(out.groups.size());
+                s.at[w][0] = static_cast<uint32_t>(bytes.size());
+                add_groups(bytes, d.alt[w]);
+                s.at[w][1] = static_cast<uint32_t>(bytes.size());
+                add_groups(bytes, d.ref[w]);
+                s.at[w][2] = static_cast<uint32_t>(bytes.size());
+                std::vector<uint32_t>().swap(d.alt[w]);
+                std::vector<uint32_t>().swap(d.ref[w]);
             }
-            out.sites.push_back(s);
-            d = Draft{};
         }
     }
 };
@@ -3577,6 +3690,7 @@ struct Worker {  // every thread opens its own files
     Stream stream[2];
     ReadSet reads[2];
     Reference ref;
+    std::vector<int32_t> step;
     Worker(const std::string& t, const std::string& m, const std::string& f, const Alignments* opened)
         : tumour(t, f, opened),
           normal(m, f, opened + 1),
@@ -3678,6 +3792,9 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                20000);  // the chance of a nearby copy is measured at about 20,000 positions, or at one in ten thousand
     std::string failure;
     std::atomic<uint64_t> d_fdup[2] = {}, d_rseq[2] = {}, d_noq[2] = {}, d_r1p[2] = {}, d_r1d[2] = {}, d_del1{0}, d_alnbp{0};
+    std::atomic<int> spare{0};  // threads that are left without a task
+    std::atomic<int> apart{0};  // windows that such threads work out. A pile-up's take much memory, so up to sixteen threads have none
+    const int most_apart = std::max(0, threads - 16);
     const auto in_parallel = [&](const Tiling& tiles, const std::vector<int64_t>& which, bool look_for_barcodes,
                                  auto&& make, auto&& body,
                                  auto&& finish) {  // which: tasks, in the order in which they are begun
@@ -3691,6 +3808,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
             }
             return worker;
         };
+        spare = 0;
         NOISE_OMP(omp parallel num_threads(std::max(1, threads))) {
             bool ok = true;
             const auto guard = [&](auto&& f) {  // the first failure is reported after the loop
@@ -3729,6 +3847,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
             w.reset();
             NOISE_OMP(omp critical(noise_finish))
             guard([&] { finish(std::move(mine)); });
+            ++spare;
         }
         if (!failure.empty()) throw std::runtime_error(failure);
         trim_heap_pages();
@@ -3882,18 +4001,32 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                               static_cast<double>(bases) / 2e8));
     const Tiling tiles = tile(6 * kIndexCell, true);
     const int64_t n = tiles.size();
-    std::vector<WindowEvidence> part(static_cast<size_t>(n));
+    struct Chunk : WindowEvidence {
+        bool apart = false;  // of one window, by another thread
+        void seal() {        // gives back the room it did not need
+            groups.shrink_to_fit();
+            journal.seal(sites);
+        }
+    };
+    std::vector<std::deque<Chunk>> part(static_cast<size_t>(n));  // in the order of their windows
     // Release each reader and its counters as soon as it has finished its work.
     // Integer evidence can be added in arrival order, before conversion to the
     // floating point values used in the model. Context corrections use unsigned
     // modular subtraction, just as within a single reader.
-    std::unique_ptr<Totals> bank;
     using CodeCounts = std::unordered_map<uint32_t, std::array<uint64_t, 16>>;
-    CodeCounts codes[2];
+    struct Bank {  // of one part of the genome that is learned from or judged at a time
+        std::mutex guard;
+        std::vector<int64_t> now;  // the tasks whose evidence is held
+        std::unique_ptr<Totals> totals;
+        CodeCounts codes[2];
+    };
     const auto add = [](auto& to, const auto& from) {
         for (size_t i = 0; i < from.size(); ++i) to[i] += from[i];
     };
-    const auto combine = [&](const Totals& t) {
+    const auto combine = [&](Bank& to, const Totals& t) {
+        const std::scoped_lock lock(to.guard);
+        auto& bank = to.totals;
+        auto& codes = to.codes;
         if (!bank) bank = std::make_unique<Totals>();
         bank->callable += t.callable;
         bank->chunk_k2_rates.insert(bank->chunk_k2_rates.end(), t.chunk_k2_rates.begin(), t.chunk_k2_rates.end());
@@ -3919,43 +4052,98 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
             for (const auto& e : k.errors) codes[w][e.first / 12][4 + e.first % 12] += e.second;
         }
     };
-    std::vector<int64_t> now;  // the tasks whose evidence is held
     const Evidence head = out.evidence;
-    const auto read = [&](const std::vector<int64_t>& which) {
-        std::vector<char> wanted(static_cast<size_t>(n), 0);
-        for (int64_t t : which) wanted[static_cast<size_t>(t)] = 1;
+    struct Mine {
+        Bank* of = nullptr;
+        std::unique_ptr<Totals> totals;
+    };
+    const auto hand_over = [&](Mine& mine) {
+        if (mine.of) {
+            for (auto& table : mine.totals->codes) table.release_index();
+            combine(*mine.of, *mine.totals);
+        }
+        mine.totals.reset();
+        mine.of = nullptr;
+    };
+    std::vector<Bank*> bank_of(static_cast<size_t>(n), nullptr);  // of the tasks to be read
+    const auto read = [&] {
         std::vector<int64_t> order;
         for (int64_t t : tiles.order)
-            if (wanted[static_cast<size_t>(t)]) order.push_back(t);
+            if (bank_of[static_cast<size_t>(t)]) order.push_back(t);
         in_parallel(
-            tiles, order, false, [] { return std::make_unique<Totals>(); },
-            [&](Worker& w, const Interval& iv, size_t t, Totals& mine) {
+            tiles, order, false, [] { return std::make_unique<Mine>(); },
+            [&](Worker& w, const Interval& iv, size_t t, Mine& own) {
+                if (own.of != bank_of[t]) {
+                    hand_over(own);
+                    own.totals = std::make_unique<Totals>();
+                    own.of = bank_of[t];
+                }
+                Totals& mine = *own.totals;
                 if (cnv_bins != nullptr) {
                     cnv_bins->add_ref(iv.chrom, iv.start, iv.end, w.ref);
                     cnv_bins->add_reads(0, iv.chrom, iv.start, iv.end, w.reads[0]);
                     if (!normal.empty()) cnv_bins->add_reads(1, iv.chrom, iv.start, iv.end, w.reads[1]);
+                    cnv_bins->add_depth(iv.chrom, iv.start, iv.end, w.reads[normal.empty() ? 0 : 1], w.step);
                 }
-                Window(iv, w.ref, w.reads, c, every, head, stride, mine, part[t]).examine();
-                if (iv.end ==
-                    tiles.window[tiles.task[t].second - 1].end) {  // done: gives back the room it did not need
-                    part[t].groups.shrink_to_fit();
-                    part[t].journal.seal(part[t].sites);
+                auto& chunk = part[t];
+                // A pile-up is read by one thread, for a file is read in order. But what its windows show is worked out by
+                // those that are left without a task, each with a copy of the reads
+                if (spare.load(std::memory_order_relaxed) > 0 && apart.load(std::memory_order_relaxed) < most_apart) {
+                    --spare;
+                    ++apart;
+                    struct Apart {
+                        Interval iv;
+                        Reference ref;
+                        Occurrences events;
+                        ReadSet reads[2];
+                    };
+                    const auto x = std::make_shared<Apart>();
+                    x->iv = iv;
+                    x->ref = w.ref;
+                    for (size_t l = 0; l < 2; ++l) w.reads[l].copy_to(x->reads[l], x->events, l);
+                    chunk.emplace_back();
+                    Chunk* const to = &chunk.back();
+                    to->apart = true;
+                    Bank* const bank = own.of;
+                    NOISE_OMP(omp task default(none) firstprivate(x, to, bank) shared(spare, apart, failure, c, every, head, stride, combine))
+                    {
+                        try {
+                            Totals totals;
+                            Window(x->iv, x->ref, x->reads, c, every, head, stride, totals, *to).examine();
+                            to->seal();
+                            for (auto& table : totals.codes) table.release_index();
+                            combine(*bank, totals);
+                        } catch (const std::exception& e) {
+                            NOISE_OMP(omp critical(noise_failure))
+                            if (failure.empty()) failure = e.what();
+                        }
+                        --apart;
+                        ++spare;
+                    }
+                } else {
+                    if (chunk.empty() || chunk.back().apart) chunk.emplace_back();
+                    Window(iv, w.ref, w.reads, c, every, head, stride, mine, chunk.back()).examine();
                 }
+                if (iv.end == tiles.window[tiles.task[t].second - 1].end)
+                    for (Chunk& x : chunk)
+                        if (!x.apart) x.seal();
             },
-            [&](std::unique_ptr<Totals> mine) {
-                for (auto& table : mine->codes) table.release_index();
-                combine(*mine);
-            });
-        now.insert(now.end(), which.begin(), which.end());
+            [&](std::unique_ptr<Mine> mine) { hand_over(*mine); });
         double sites = 0;
-        for (int64_t t : which) sites += static_cast<double>(part[static_cast<size_t>(t)].journal.records);
+        for (int64_t t : order) {
+            bank_of[static_cast<size_t>(t)]->now.push_back(t);
+            bank_of[static_cast<size_t>(t)] = nullptr;
+            for (const Chunk& x : part[static_cast<size_t>(t)]) sites += static_cast<double>(x.journal.records);
+        }
         return sites;
     };
-    const auto merge = [&] {
+    const auto merge = [&](Bank& bank) {
+        std::vector<int64_t>& now = bank.now;
+        auto& codes = bank.codes;
         std::sort(now.begin(), now.end());
         out.evidence = head;
         Evidence& ev = out.evidence;
-        auto t = std::move(bank);
+        auto t = std::move(bank.totals);
         if (!t) t = std::make_unique<Totals>();
         auto& base_sum = t->bases;
         const auto& plain = t->plain;
@@ -4014,11 +4202,14 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
             }
         }
         // every combination of covariates gets a number
-        const int64_t m = static_cast<int64_t>(now.size());
+        std::vector<Chunk*> chunk;
+        for (int64_t t : now)
+            for (Chunk& x : part[static_cast<size_t>(t)]) chunk.push_back(&x);
+        const int64_t m = static_cast<int64_t>(chunk.size());
         std::vector<std::atomic<bool>> occurs(size_t{1} << kCodeBits);
     NOISE_OMP(omp parallel for schedule(dynamic, 8) num_threads(std::max(1, threads)))
     for (int64_t i = 0; i < m; ++i) {
-        WindowEvidence& p = part[static_cast<size_t>(now[static_cast<size_t>(i)])];
+        WindowEvidence& p = *chunk[static_cast<size_t>(i)];
         p.journal.open(p.sites);
         for (const Site& s : p.sites)
             for (int w = 0; w < 2; ++w) {
@@ -4050,7 +4241,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
     // refer to the smaller rate and lane tables directly throughout fitting.
     NOISE_OMP(omp parallel for schedule(dynamic, 8) num_threads(std::max(1, threads)))
     for (int64_t i = 0; i < m; ++i) {
-        WindowEvidence& p = part[static_cast<size_t>(now[static_cast<size_t>(i)])];
+        WindowEvidence& p = *chunk[static_cast<size_t>(i)];
         GroupBytes ranks;
         ranks.reserve(p.groups.size());
         for (Site& s : p.sites)
@@ -4093,20 +4284,21 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         const auto it = chrom.emplace(name, static_cast<int>(ev.chroms.size()));
         if (it.second) ev.chroms.push_back(name);
         chrom_of[static_cast<size_t>(t)] = it.first->second;
-        for (const auto& x : part[static_cast<size_t>(t)].place)
-            place[(chrom_of[static_cast<size_t>(t)] << 20) + x.first] += x.second;
-        for (const Site& s : part[static_cast<size_t>(t)].sites)
-            place[(chrom_of[static_cast<size_t>(t)] << 20) + (s.pos >> kPlaceBits)] += 0;
+        for (const Chunk& p : part[static_cast<size_t>(t)]) {
+            for (const auto& x : p.place) place[(chrom_of[static_cast<size_t>(t)] << 20) + x.first] += x.second;
+            for (const Site& s : p.sites) place[(chrom_of[static_cast<size_t>(t)] << 20) + (s.pos >> kPlaceBits)] += 0;
+        }
     }
     for (const auto& x : place) {
         ev.place_key.push_back(x.first);
         ev.place.push_back(x.second);
     }
     size_t sites = 0;
-    for (int64_t t : now) sites += part[static_cast<size_t>(t)].sites.size();
+    for (const Chunk* x : chunk) sites += x->sites.size();
     ev.sites.reserve(sites);
+    WholeSum het_excess[2][kAxes][2];
     for (int64_t t : now) {
-        WindowEvidence& p = part[static_cast<size_t>(t)];
+        for (WindowEvidence& p : part[static_cast<size_t>(t)]) {
         for (Site s : p.sites) {
             s.chrom = static_cast<int32_t>(chrom_of[static_cast<size_t>(t)]);
             s.place = static_cast<int32_t>(
@@ -4120,9 +4312,13 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         ev.probe.insert(ev.probe.end(), p.probe.begin(), p.probe.end());
         for (int w = 0; w < 2; ++w)
             for (int ax = 0; ax < kAxes; ++ax)
-                for (int j = 0; j < 2; ++j) ev.het_excess[w][ax][j] += p.het_excess[w][ax][j];
-        p = WindowEvidence{};
+                for (int j = 0; j < 2; ++j) het_excess[w][ax][j].add(p.het_excess[w][ax][j]);
+        }
+        part[static_cast<size_t>(t)].clear();
     }
+    for (int w = 0; w < 2; ++w)
+        for (int ax = 0; ax < kAxes; ++ax)
+            for (int j = 0; j < 2; ++j) ev.het_excess[w][ax][j] += het_excess[w][ax][j].value();
     now.clear();
     };
     // stretches of four million bases; the first ones as evenly spread as the multiples of the golden ratio
@@ -4140,13 +4336,12 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         return static_cast<uint32_t>(i) * 2654435769u;
     };
     std::sort(spread.begin(), spread.end(), [&](size_t a, size_t b) { return place_of(a) < place_of(b); });
-    const auto take = [&](size_t from, size_t to) {
-        std::vector<int64_t> which;
+    const auto take = [&](size_t from, size_t to, Bank& bank) {
         for (size_t i = from; i < to; ++i)
-            which.insert(which.end(), stretch[spread[i]].begin(), stretch[spread[i]].end());
-        return read(which);
+            for (int64_t t : stretch[spread[i]]) bank_of[static_cast<size_t>(t)] = &bank;
     };
     // as many as are thought to be needed, but at first eight and never more than four times as many as before
+    Bank first;
     size_t done = 0;
     double sites = 0;
     while (done < spread.size() && sites < enough) {
@@ -4156,10 +4351,11 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                  : 8;
         // never by the number of threads: what the model learns from must not depend on it
         const size_t to = std::min(spread.size(), done + std::max<size_t>(8, static_cast<size_t>(wanted)));
-        sites += take(done, to);
+        take(done, to, first);
+        sites += read();
         done = to;
     }
-    merge();
+    merge(first);
     trim_heap_pages();
     use(out);
     // Empty the large arrays before reading the next section. Use a named
@@ -4174,13 +4370,23 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
     std::sort(spread.begin() + static_cast<std::ptrdiff_t>(done), spread.end());
     const size_t together =
         std::max<size_t>(8, static_cast<size_t>(enough / 4 / std::max(1.0, sites) * static_cast<double>(done)));
-    for (size_t to; done < spread.size(); done = to) {
-        to = std::min(spread.size(), done + together);
-        take(done, to);
-        merge();
-        trim_heap_pages();
-        use(out);
-        release();
+    // With many threads, several parts are read at once and wait for their turn: no thread is idle while one is left with a
+    // pile-up. It costs memory for every sixteen threads, and changes no part
+    const size_t ahead = static_cast<size_t>(std::max(1, threads / 16));
+    while (done < spread.size()) {
+        std::vector<Bank> banks(std::min(ahead, (spread.size() - done + together - 1) / together));
+        for (Bank& bank : banks) {
+            const size_t to = std::min(spread.size(), done + together);
+            take(done, to, bank);
+            done = to;
+        }
+        read();
+        for (Bank& bank : banks) {
+            merge(bank);
+            trim_heap_pages();
+            use(out);
+            release();
+        }
     }
 }
 

@@ -78,23 +78,6 @@ def test_v050_data_driven_sigma_p_grid_extreme_baf_jitter_and_no_cliff():
     finally:
         pm._SIGMA_P_HI_MULT = orig_mult
 
-    # Pure-Python fallback (_core=None) with extreme BAF jitter and flat LRR
-    rng = np.random.default_rng(8600)
-    S_py = 12
-    s_seg_py = np.repeat(np.arange(S_py, dtype=np.int32), 200)
-    lrr_py = rng.uniform(-0.03, 0.03, S_py)
-    s_dp_py = rng.poisson(45, s_seg_py.size).astype(np.int32)
-    seg_p_py = np.clip(0.5 + np.abs(rng.normal(0.0, 0.20, S_py)), 0.5, 0.995)
-    s_p_py = np.where(rng.random(s_seg_py.size) < 0.5, seg_p_py[s_seg_py], 1.0 - seg_p_py[s_seg_py])
-    s_alt_py = rng.binomial(s_dp_py, s_p_py).astype(np.int32)
-    orig_core = pm._core
-    try:
-        pm._core = None
-        res_py = pm.infer_cnv_ploidy(lrr_py, np.ones(S_py), s_seg_py, s_dp_py, s_alt_py, threads=1)
-        assert res_py["purity"] == 0.0 and res_py["ploidy"] == 2.0 and not res_py["is_wgd"], f"py fallback: {res_py}"
-    finally:
-        pm._core = orig_core
-
 
 def test_v050_baf_quadrature_convergence_and_cauchy_segment_location():
     """Near-0.5 BAF quadrature converges cleanly under 2x refinement and Cauchy M-estimator beats median on Gaussian LRR."""
