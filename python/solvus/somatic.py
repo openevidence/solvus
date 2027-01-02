@@ -259,6 +259,36 @@ def _cauchy_segment_location(vals: Any) -> float:
     return mu
 
 
+def _read_through(bins: list[tuple], tumor_only: bool) -> tuple[np.ndarray, np.ndarray]:
+    """By bin: how deep a base of a read lies among others, and over how many bases the reads are spread.
+
+    Both come from the depth d at every base: sum(d^2) / sum(d), and sum(d)^2 / sum(d^2). Where a genome is read through these are
+    its depth and the length of the bin; in an exome, the depth and the length of what was captured, whatever lies between.
+    """
+    acgt = np.array([b[7] for b in bins], dtype=np.float64)
+    if not bins or len(bins[0]) < 10:
+        return np.array([b[4 if tumor_only else 5] for b in bins], dtype=np.float64) / np.maximum(acgt, 1.0), acgt
+    d1 = np.array([b[8] for b in bins], dtype=np.float64)
+    d2 = np.array([b[9] for b in bins], dtype=np.float64)
+    return d2 / np.maximum(d1, 1.0), d1 * d1 / np.maximum(d2, 1.0)
+
+
+def _usual_bins(depth: np.ndarray, spread: np.ndarray, among: np.ndarray) -> np.ndarray:
+    """Bins read about as deep as most reads are, over at least a quarter of the length most reads have in theirs.
+
+    What is usual is a median over reads, not over bins: most of a genome may have none.
+    """
+    def median_of_reads(x: np.ndarray) -> float:
+        order = np.argsort(x[among], kind="stable")
+        up_to = np.cumsum((depth * spread)[among][order])
+        return float(x[among][order][int(np.searchsorted(up_to, 0.5 * up_to[-1]))])
+
+    if int(among.sum()) < 3 or not float(np.sum((depth * spread)[among])) > 0.0:
+        return among.copy()
+    usual, length = median_of_reads(depth), median_of_reads(spread)
+    return among & (depth >= 0.50 * usual) & (depth <= 1.80 * usual) & (spread >= 0.25 * length)
+
+
 def _in_blocks(bins: list[tuple], size: int = 100_000) -> tuple[list[tuple], list[np.ndarray]]:
     """Join adjoining bins of one segment within each block of the genome, and tell which went into each.
 
@@ -271,11 +301,11 @@ def _in_blocks(bins: list[tuple], size: int = 100_000) -> tuple[list[tuple], lis
         last = out[-1] if out else None
         if last is not None and int(b[0]) == last[0] and str(b[1]) == last[1] and int(b[2]) == last[3] and int(b[2]) // size == last[2] // size:
             last[3] = int(b[3])
-            for k in range(4, 8):
+            for k in range(4, len(b)):
                 last[k] += int(b[k])
             members[-1].append(i)
         else:
-            out.append([int(b[0]), str(b[1]), *(int(x) for x in b[2:8])])
+            out.append([int(b[0]), str(b[1]), *(int(x) for x in b[2:])])
             members.append([i])
     return [tuple(x) for x in out], [np.asarray(m, dtype=np.int64) for m in members]
 
@@ -922,7 +952,6 @@ def call_somatic(
         b_ch = [str(b[1]) for b in depth_bins]
         b_st = np.array([b[2] for b in depth_bins], dtype=np.int64)
         b_en = np.array([b[3] for b in depth_bins], dtype=np.int64)
-        b_nr = np.array([b[5] for b in depth_bins], dtype=np.float64)
         b_ac = np.array([b[7] for b in depth_bins], dtype=np.float64)
         b_sp = np.maximum(b_en - b_st, 1.0)
         if is_capture_bed:
@@ -932,12 +961,8 @@ def call_somatic(
         else:
             _min_ac = 5000.0
             b_ok_a = (b_ac / b_sp) >= 0.85
-        b_rate = (np.array([b[4] for b in depth_bins], dtype=np.float64) if normal_bam is None else b_nr) / np.maximum(b_ac, 1.0)
-        mapp_bin = b_ok_a.copy()
-        if int(b_ok_a.sum()) >= 3:
-            med_br = float(np.median(b_rate[b_ok_a]))
-            if med_br > 0.0:
-                mapp_bin &= (b_rate >= 0.50 * med_br) & (b_rate <= 1.80 * med_br)
+        b_depth, b_len = _read_through(depth_bins, normal_bam is None)
+        mapp_bin = _usual_bins(b_depth, b_len, b_ok_a)
         bin_lrr = _compute_bin_lrr(depth_bins, mapp_bin if int(mapp_bin.sum()) >= 3 else None, min_ac_bp=_min_ac)
         bin_ivs = [(b_ch[i], int(b_st[i]), int(b_en[i])) for i in range(nb)]
         het_ch_list = [seg_meta[int(s)][0] for s in het_seg.tolist()]
@@ -945,7 +970,7 @@ def call_somatic(
         sb_for_seg = snp_bin
         if int((snp_bin >= 0).sum()) >= 50:
             bcnt = np.bincount(snp_bin[snp_bin >= 0], minlength=nb).astype(np.float64)
-            bdens = bcnt / (np.maximum(b_ac, 1.0) / 1e6)
+            bdens = bcnt / (np.maximum(b_len, 1.0) / 1e6)
             pos_bd = bdens[mapp_bin & (bcnt >= 5.0)]
             if pos_bd.size >= 5:
                 med_bd = float(np.median(pos_bd))
@@ -984,21 +1009,18 @@ def call_somatic(
             f_ch = [str(fb[1]) for fb in fine_bins]
             f_st = np.array([fb[2] for fb in fine_bins], dtype=np.int64)
             f_en = np.array([fb[3] for fb in fine_bins], dtype=np.int64)
-            f_nr = np.array([fb[5] for fb in fine_bins], dtype=np.float64)
             f_ac = np.array([fb[7] for fb in fine_bins], dtype=np.float64)
             f_sp = np.maximum(f_en - f_st, 1.0)
             f_ok = (f_ac / f_sp) >= 0.85
-            f_reads_ref = np.array([fb[4] for fb in fine_bins], dtype=np.float64) if normal_bam is None else f_nr
-            f_rate = f_reads_ref / np.maximum(f_ac, 1.0)
+            f_reads_ref = np.array([fb[4 if normal_bam is None else 5] for fb in fine_bins], dtype=np.float64)
             f_mapp = f_ok.copy()
             has_contiguous_10k_wgs = False
             if int(f_ok.sum()) >= 10:
                 med_f_reads = float(np.median(f_reads_ref[f_ok]))
                 frac_covered_10k = float(np.mean(f_reads_ref[f_ok] >= 10.0))
-                med_fr = float(np.median(f_rate[f_ok]))
-                if med_f_reads >= 25.0 and frac_covered_10k >= 0.85 and med_fr > 0.0:
+                if med_f_reads >= 25.0 and frac_covered_10k >= 0.85:
                     has_contiguous_10k_wgs = True
-                    f_mapp &= (f_rate >= 0.50 * med_fr) & (f_rate <= 1.80 * med_fr)
+                    f_mapp = _usual_bins(*_read_through(fine_bins, normal_bam is None), f_ok)
                 else:
                     f_mapp[:] = False
             fine_lrr = _compute_bin_lrr(fine_bins, f_mapp, min_ac_bp=5000.0) if has_contiguous_10k_wgs and int(f_mapp.sum()) >= 10 else np.full(nf_tot, np.nan)
@@ -1080,10 +1102,7 @@ def call_somatic(
                 if lv.size > 0:
                     seg_lrr[new_sid] = _cauchy_segment_location(lv)
                 seg_w[new_sid] = float(ent[4] - ent[3])
-            depth_bins = [
-                (int(bin_to_seg[i]), b[1], b[2], b[3], b[4], b[5], b[6], b[7])
-                for i, b in enumerate(depth_bins)
-            ]
+            depth_bins = [(int(bin_to_seg[i]), *b[1:]) for i, b in enumerate(depth_bins)]
             new_hseg = np.where(snp_bin >= 0, bin_to_seg[np.maximum(snp_bin, 0)], -1)
             ok_hs = new_hseg >= 0
             het_seg = new_hseg[ok_hs].astype(np.int32, copy=False)
@@ -1117,10 +1136,12 @@ def call_somatic(
     seg_acgt = np.zeros(n_segs, dtype=np.float64)
     seg_span = np.array([max(1.0, float(e0 - s0)) for _, s0, e0 in seg_meta], dtype=np.float64)
     seg_nreads = np.zeros(n_segs, dtype=np.float64)
-    for sid_b, _ch, _s0, _e0, _tr, nr_b, _gc, ac_b in depth_bins:
-        if 0 <= int(sid_b) < n_segs:
-            seg_acgt[int(sid_b)] += float(ac_b)
-            seg_nreads[int(sid_b)] += float(nr_b)
+    seg_len = np.zeros(n_segs, dtype=np.float64)  # over how much of it reads lie
+    for _b, _l in zip(depth_bins, _read_through(depth_bins, normal_bam is None)[1].tolist()):
+        if 0 <= int(_b[0]) < n_segs:
+            seg_acgt[int(_b[0])] += float(_b[7])
+            seg_nreads[int(_b[0])] += float(_b[5])
+            seg_len[int(_b[0])] += _l
     if not use_adaptive_seg:
         acgt_frac = seg_acgt / seg_span
         mappable_seg = acgt_frac >= 0.95
@@ -1132,7 +1153,7 @@ def call_somatic(
     good_baf = mappable_seg.copy()
     if het_seg.size >= 100 and n_segs >= 5:
         seg_scnt = np.bincount(het_seg, minlength=n_segs).astype(np.float64)
-        dens = seg_scnt / (np.maximum(seg_acgt, 1.0) / 1e6)
+        dens = seg_scnt / (np.maximum(seg_len, 1.0) / 1e6)
         long_mapp = mappable_seg & (seg_scnt >= 30) & (seg_span >= 500_000.0)
         pos_dens = dens[long_mapp] if int(long_mapp.sum()) >= 3 else dens[(seg_scnt >= 30) & mappable_seg]
         if pos_dens.size >= 3:

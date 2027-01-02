@@ -427,7 +427,7 @@ def _download_file(url: str, dst: Path) -> Path:
     if dst.exists() and dst.stat().st_size > 0:
         return dst
     tmp = dst.with_suffix(dst.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "SOLVUS-reproduce/0.17.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "SOLVUS-reproduce/0.18.0"})
     with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
         shutil.copyfileobj(resp, out, length=1024 * 1024)
     os.replace(tmp, dst)

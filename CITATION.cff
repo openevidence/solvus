@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use SOLVUS in your research, please cite it as below."
 title: "SOLVUS: Unified Bayesian Somatic Variant Calling, Copy Number, and Single-Cell CNA Inference"
 type: software
-version: "0.17.0"
-date-released: "2026-12-31"
+version: "0.18.0"
+date-released: "2027-01-01"
 license: Apache-2.0
 repository-code: "https://github.com/openevidence/solvus"
 url: "https://github.com/openevidence/solvus"

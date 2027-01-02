@@ -344,6 +344,8 @@ std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& nor
                 cnv_bins.counts[bi].n_reads.load(std::memory_order_relaxed),
                 static_cast<uint32_t>(cnv_bins.counts[bi].gc.load(std::memory_order_relaxed)),
                 static_cast<uint32_t>(cnv_bins.counts[bi].acgt.load(std::memory_order_relaxed)),
+                cnv_bins.counts[bi].depth.load(std::memory_order_relaxed),
+                cnv_bins.counts[bi].depth2.load(std::memory_order_relaxed),
             });
         }
     }

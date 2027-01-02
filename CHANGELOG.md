@@ -2,6 +2,33 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.18.0] - 2027-01-01
+
+### Changed
+- **A whole genome in five minutes.** COLO829 and its normal, PacBio HiFi at 41x and 42x, take 297 s on 180 threads (2,034 s with 0.17.0). Reading, learning and judging now use all threads. 16, 60 and 180 threads write the same files.
+- **Purity and ploidy know that only some of the cells may have a change.** Before, every segment had whole copy numbers in all cells, so a tumour with subclones fitted better as a genome of twice the copies. Now a segment may also be a mixture of two states that differ by one copy. The evidence of a karyotype is averaged over the scales of noise instead of taken at the best one, and how often genomes double is the only prior of the mean copies.
+- **Depth of an exome without its target list.** Bins with only stray reads no longer set what depth is usual.
+- The fit of the mixture of clones, the segmentation and the scores of karyotypes moved from Python to C++. The Python code for these steps in a build without the extension is gone, since every build has it.
+
+### Fixed
+- **Ploidy twice as high as it is.** The COLO829 genome read 6.1, and now reads 3.2 (3.0 by ASCAT).
+- **A tumour found in a pair of normals.** HG002 by AVITI against HiFi over the HLA region read a purity of 0.66 and a ploidy of 5.9, because inherited variants that the normal had missed counted as evidence. It reads 0 and 2 again. The pair was misread in one of three forms of input.
+- **Exomes without a target list.** A pure cell line read a purity of 0.50 (FFPE) and 0 (fresh); both now read 0.995, with ploidies of 2.90 and 2.93.
+
+### Measured against 0.17.0
+24 paired real runs with 16 threads, each version twice in turn on the same machine, and two 15 Mb parts of HG008 chr20.
+
+- **Calls, pairs.** The passing SNVs and structural variants are the same in all 33 runs, and the indels in 31. The other two are Nanopore: HG008 chr20 loses 4 and gains 2 (F1 0.236 to 0.210), COLO829 chr20 loses 3 and gains 4 (0.226 to 0.222). In the COLO829 genome, 32 indels are lost and 14 gained of 3,863; SNVs (41,191) and structural variants are the same.
+- **Why indels move at all.** The sums over threads are made in another order, which changes their last digits. The indel model stops after a fixed number of rounds, before it has settled, and on noisy long reads it can magnify such a difference. Changing one sum of 0.17.0 itself by one part in 10^12 to 10^15 gives 25 to 31 indels on paired HG008 Nanopore (28 unchanged, 26 with 0.18.0), and 195 to 1,014 without the normal (1,319 unchanged, 530 with 0.18.0). On paired COLO829 Nanopore it gives 40 or 41 (41 unchanged, 42 with 0.18.0). So two results lie just outside what these five changes give: this one, and the COLO829BL HiFi normal below. The same build still writes the same files every time, with any number of threads. This is not repaired yet.
+- **Ploidy, pairs** (0.17.0, then 0.18.0). COLO829 genome, HiFi: 6.11, 3.18. COLO829 Illumina, 22 chromosomes: 6.39, 3.14 on the whole file and 3.18, 3.13 with regions. SEQC2 FFPE exome: 3.96, 2.91 with its target list. SEQC2 genome, parts: 2.08, 3.01. HCC1395 HiFi chr20: purity 0.81, 0.99. HG008 chr20 stays at 2.0 to 2.1 by all three technologies. HG008 chr19, 1.23 in the draft benchmark: 1.11, 1.21 by HiFi and 1.09, 1.37 by Nanopore. Three parts of HG008, 1.38 in the draft benchmark: 1.21 in both.
+- **Ploidy, worse.** On 3 Mb of HG008 chr12 alone, called without naming the region, ploidy goes from 2.6 to 5.3; with the region it stays at 2.6. A simulated mixture with mutated alleles at 5% now reads a purity of 0.12 (0 before); at 10% it stays 0.
+- **Purity and ploidy without a normal** are unreliable, as before. HG008 chr20 alone reads 5.6 by all three technologies (6.3, 5.4 and 3.3 before), and with a germline list 1.9, 4.6 and 5.7 (6.3, 2.2 and 2.7). SEQC2 exome with a list goes from 6.2 to 3.5. COLO829 gives purity 0 in 9 of 10 runs, as before.
+- **Calls without a normal.** The same in 33 of 38 runs. HG008 Nanopore gives 530 indels (1,319 before) and the COLO829BL HiFi normal 507 (311 before; 275 to 441 when 0.17.0 is changed as above); nearly all are false. Three more differ by 3 to 15 indels. In the COLO829BL HiFi normal 20 SNVs change as well (11 lost, 9 gained).
+- **Time.** The 24 paired runs take 2,272 s (2,482 before), 8% less. COLO829 HiFi chr20 is 34% faster and Nanopore 23%. SEQC2 chr16 and the SEQC2 pair of normals take 9% and 6% longer, and ctDNA at 1%, 2% and 5% takes 18%, 94% and 31% longer (5, 24 and 7 s). An exome without its target list takes 318 s (470 before), and loses one indel.
+- **Memory.** 22 of 24 paired runs stay below 1 GiB with 16 threads, as before; the largest rise is 48 MiB. The COLO829 genome needs 20.3 GiB with 180 threads (7.3 before), 8.8 GiB with 60 and 4.6 GiB with 16.
+- **More threads.** The genome takes 1,344 s with 16 threads, 396 s with 60 and 297 s with 180: on average 83 of 180 virtual processors are busy, since a few very deep places near centromeres are read by one thread each.
+- **Controls.** Three pairs of normals (four runs) give no call, and eleven pairs from public archives the same calls as before. 18 million reads on 2 Mb of the centromere of chr4 finish in 12.5 minutes (14 before) without a false call.
+
 ## [0.17.0] - 2026-12-31
 
 ### Added

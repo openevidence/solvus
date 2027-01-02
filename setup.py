@@ -220,7 +220,7 @@ class SolvusBuildExt(build_ext):
 ext_modules = [
     Extension(
         "solvus._core",
-        sources=["src/solvus_core/bindings.cpp", "src/solvus_core/ploidy_hmm.cpp", "src/solvus_core/snv_caller.cpp", "src/solvus_core/indel_caller.cpp"],
+        sources=["src/solvus_core/bindings.cpp", "src/solvus_core/karyotype.cpp", "src/solvus_core/ploidy_hmm.cpp", "src/solvus_core/snv_caller.cpp", "src/solvus_core/snv_mixture.cpp", "src/solvus_core/indel_caller.cpp"],
         depends=sorted(glob.glob("src/solvus_core/*.hpp")),
         language="c++",
     )

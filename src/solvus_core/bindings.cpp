@@ -19,7 +19,10 @@
 #include "solvus_core/bam_scanner.hpp"
 #include "solvus_core/math_utils.hpp"
 #include "solvus_core/models.hpp"
+#include "solvus_core/karyotype.hpp"
 #include "solvus_core/ploidy_hmm.hpp"
+#include "solvus_core/segmentation.hpp"
+#include "solvus_core/snv_mixture.hpp"
 #include "solvus_core/indel_caller.hpp"
 #include "solvus_core/snv_caller.hpp"
 #if SOLVUS_HAVE_HTSLIB
@@ -455,6 +458,7 @@ py::dict py_call_pair(
 #ifdef _OPENMP
     threads = std::clamp(threads, 1, std::max(1, omp_get_thread_limit()));
 #endif
+    solvus::hold_memory(threads);
     solvus::SnvReport rep;
     solvus::IndelReport ind;
     std::vector<solvus::SnvCall> found;
@@ -542,7 +546,7 @@ py::dict py_call_pair(
     {
         py::list dbins;
         for (const auto& db : rep.depth_bins) {
-            dbins.append(py::make_tuple(db.seg_id, db.chrom, db.start0, db.end0, db.t_reads, db.n_reads, db.gc_bases, db.acgt_bases));
+            dbins.append(py::make_tuple(db.seg_id, db.chrom, db.start0, db.end0, db.t_reads, db.n_reads, db.gc_bases, db.acgt_bases, db.depth, db.depth2));
         }
         d["depth_bins"] = dbins;
     }
@@ -827,95 +831,71 @@ static py::tuple sccnv_chr_parity_sums_cpp(
 
 // Scatter rows by copy state without first making an observations × weights
 // table. Each output column is accumulated in the input's variant order.
-static py::array_t<double> ordered_clone_counts(
-    const py::array_t<double, py::array::c_style | py::array::forcecast>& weights,
-    const py::array_t<py::ssize_t, py::array::c_style>& index,
-    const py::array_t<py::ssize_t, py::array::c_style>& group, py::ssize_t groups) {
-    if (weights.ndim() != 2 || index.ndim() != 1 || group.ndim() != 1 ||
-        index.size() != group.size() || groups < 1 || groups > index.size())
-        throw std::invalid_argument("inconsistent count table dimensions");
-    const py::ssize_t n = index.size(), rows = weights.shape(0), width = weights.shape(1);
-    constexpr auto capacity = std::numeric_limits<py::ssize_t>::max() / static_cast<py::ssize_t>(sizeof(double));
-    if (width < 1 || groups > capacity / width || rows > capacity / width)
-        throw std::invalid_argument("invalid count table size");
-    if (reinterpret_cast<std::uintptr_t>(weights.data()) % alignof(double) ||
-        reinterpret_cast<std::uintptr_t>(index.data()) % alignof(py::ssize_t) ||
-        reinterpret_cast<std::uintptr_t>(group.data()) % alignof(py::ssize_t))
-        throw std::invalid_argument("unaligned count table");
-    py::array_t<double> out({groups, width});
-    double* const sums = out.mutable_data();
-    std::fill_n(sums, groups * width, 0.0);
-    const py::ssize_t *take = index.data(), *state = group.data();
-    const double* input = weights.data();
-    for (py::ssize_t i = 0; i < n; ++i) {
-        const py::ssize_t r = take[i], s = state[i];
-        if (r < 0 || r >= rows || s < 0 || s >= groups)
-            throw std::invalid_argument("count table index out of bounds");
-        const double* w = input + r * width;
-        double* seen = sums + s * width;
-        for (py::ssize_t c = 0; c < width; ++c) seen[c] += w[c];
+using Doubles = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using Numbers = py::array_t<int64_t, py::array::c_style | py::array::forcecast>;
+static size_t extent(const py::array& x, int axis) { return static_cast<size_t>(x.shape(axis)); }
+static void expect(const py::array& x, std::initializer_list<size_t> shape, const char* name) {
+    bool same = static_cast<size_t>(x.ndim()) == shape.size();
+    for (size_t k = 0; same && k < shape.size(); ++k) same = extent(x, static_cast<int>(k)) == shape.begin()[k];
+    if (!same) throw std::invalid_argument(std::string("unexpected shape of ") + name);
+}
+static void expect_below(const Numbers& x, size_t most, const char* name) {
+    for (py::ssize_t i = 0; i < x.size(); ++i)
+        if (x.data()[i] < 0 || static_cast<size_t>(x.data()[i]) >= most) throw std::invalid_argument(std::string("index out of range in ") + name);
+}
+static solvus::karyotype::Outliers outliers_of(const std::array<double, 5>& x) { return {x[0], x[1], x[2], x[3], x[4]}; }
+
+static py::tuple karyotype_grid(const Doubles& lrr, const Doubles& se, const Doubles& ll_baf_out, const Doubles& baf, const Doubles& p_grid, const std::array<double, 5>& outliers,
+                                const Doubles& major, const Doubles& copies, const Numbers& level, const Doubles& rho, const Doubles& psi, const Doubles& prior, const Numbers& classes,
+                                const Doubles& log_class, const Doubles& altered, const Numbers& start, const Numbers& law, const py::array_t<uint8_t, py::array::c_style | py::array::forcecast>& allowed,
+                                const Doubles& offset, const Doubles& log_offset, const Doubles& scale, double least_scale, double log_t4, double log_shape, int threads) {
+    const size_t S = extent(lrr, 0), P = extent(baf, 0), G = extent(p_grid, 0), K = extent(major, 0), U = extent(copies, 0), R = extent(rho, 0), I = extent(psi, 0), Q = extent(altered, 0), D = extent(offset, 0), M = extent(scale, 0);
+    expect(se, {S}, "se"), expect(ll_baf_out, {S}, "ll_baf_out"), expect(baf, {P, S, G}, "baf"), expect(level, {K}, "level"), expect(prior, {I, 3, K}, "prior"), expect(classes, {I}, "classes");
+    expect(log_class, {I, 3}, "log_class"), expect(start, {Q}, "start"), expect(law, {Q}, "law"), expect(allowed, {I, Q}, "allowed"), expect(log_offset, {D}, "log_offset");
+    expect_below(level, U, "level"), expect_below(classes, 4, "classes"), expect_below(start, K, "start"), expect_below(law, 3, "law");
+    if (G < 2 || !K || !P) throw std::invalid_argument("empty grid");
+    solvus::karyotype::Coarse c;
+    c.states = K, c.levels = U, c.purities = R, c.ploidies = I, c.noises = P, c.quiet = Q, c.offsets = D, c.scales = M;
+    c.baf = baf.data(), c.major = major.data(), c.copies = copies.data(), c.level = level.data(), c.rho = rho.data(), c.psi = psi.data(), c.prior = prior.data(), c.classes = classes.data();
+    c.log_class = log_class.data(), c.altered = altered.data(), c.start = start.data(), c.law = law.data(), c.allowed = allowed.data(), c.offset = offset.data(), c.log_offset = log_offset.data();
+    c.scale = scale.data(), c.least_scale = least_scale, c.log_t4 = log_t4, c.log_shape = log_shape;
+    py::array_t<double> best({1 + Q, R, I}), at({1 + Q, R, I});
+    std::fill_n(best.mutable_data(), best.size(), -1e300);
+    std::fill_n(at.mutable_data(), at.size(), 0.);
+    double *to = best.mutable_data(), *where = at.mutable_data();
+    {
+        const py::gil_scoped_release release;
+        solvus::karyotype::coarse_grid({S, lrr.data(), se.data(), ll_baf_out.data()}, {G, p_grid.data()}, outliers_of(outliers), c, to, where, std::max(1, threads));
     }
-    return out;
+    return py::make_tuple(best, at);
 }
 
-// Sum from the two ends of the count support toward the observed boundary.
-// At j the running totals are divided by P(X=j), and by a binary scale.
-// A term may be tiny or huge; the probability of one side is never found
-// by subtracting its complement from one.
-struct CountSide {
-    double mass = 1., first = 0., unit = 1.;
-    int64_t scale = 0;
-    void add(double ratio, double count) {
-        constexpr double room = 0x1p512;
-        if (mass > room || mass < 1. / room) {
-            int e;
-            mass = std::frexp(mass, &e);
-            first = std::ldexp(first, -e);
-            scale += e;
-            unit = scale > std::numeric_limits<double>::digits - std::numeric_limits<double>::min_exponent
-                       ? 0. : std::ldexp(1., -static_cast<int>(scale));
-        }
-        mass = unit + ratio * mass;
-        first = count * unit + ratio * first;
+static py::tuple karyotype_fit(const Doubles& lrr, const Doubles& se, const Doubles& ll_baf_out, const Doubles& baf, const Doubles& p_grid, const std::array<double, 5>& outliers, double box,
+                               const std::vector<double>& log_w, const std::vector<double>& ratio, const Doubles& p_state, const Doubles& mu_level, const Numbers& level, const Doubles& p_point,
+                               const Doubles& mu_point, const Numbers& total, const Doubles& prior, const Doubles& log_class, const Doubles& gain, const Doubles& loss, const Doubles& share, const Doubles& size,
+                               const Doubles& scale, double least_scale, int threads) {
+    const size_t S = extent(lrr, 0), G = extent(p_grid, 0), K = extent(p_state, 0), U = extent(mu_level, 0), C = extent(log_class, 0), H = extent(share, 0), M = extent(scale, 0);
+    if (p_point.ndim() != 2 || mu_point.ndim() != 2) throw std::invalid_argument("points need two axes");
+    const size_t E = extent(p_point, 0), F = extent(p_point, 1), T = extent(mu_point, 0);
+    expect(se, {S}, "se"), expect(ll_baf_out, {S}, "ll_baf_out"), expect(baf, {S, G}, "baf"), expect(level, {K}, "level"), expect(mu_point, {T, F}, "mu_point"), expect(total, {E}, "total");
+    expect(prior, {C, K}, "prior"), expect(gain, {C, E}, "gain"), expect(loss, {C, E}, "loss"), expect(size, {F}, "size");
+    expect_below(level, U, "level"), expect_below(total, T, "total");
+    if (G < 2 || !K || !M || !C || !H || F < 3 || log_w.size() != ratio.size() || log_w.empty()) throw std::invalid_argument("empty law");
+    solvus::karyotype::Mixed m;
+    m.states = K, m.levels = U, m.edges = E, m.steps = F, m.totals = T, m.classes = C, m.shares = H, m.scales = M;
+    m.baf = baf.data(), m.p_state = p_state.data(), m.mu_level = mu_level.data(), m.level = level.data(), m.p_point = p_point.data(), m.mu_point = mu_point.data(), m.total = total.data();
+    m.prior = prior.data(), m.log_class = log_class.data(), m.gain = gain.data(), m.loss = loss.data(), m.share = share.data(), m.size = size.data(), m.scale = scale.data(), m.least_scale = least_scale;
+    solvus::karyotype::Fit fit;
+    {
+        const py::gil_scoped_release release;
+        fit = solvus::karyotype::with_subclones({S, lrr.data(), se.data(), ll_baf_out.data()}, {G, p_grid.data()}, outliers_of(outliers), {box, log_w, ratio}, m, std::max(1, threads));
     }
-    double log_mass() const { return std::log(mass) + static_cast<double>(scale) * std::log(2.); }
-};
-
-static py::tuple count_support(
-    const py::array_t<double, py::array::c_style | py::array::forcecast>& depth,
-    const py::array_t<double, py::array::c_style | py::array::forcecast>& prob, int m, double c) {
-    if (depth.ndim() != 1 || prob.ndim() != 1 || depth.size() != prob.size() || m < 1 ||
-        !std::isfinite(c) || c < 0 || reinterpret_cast<std::uintptr_t>(depth.data()) % alignof(double) ||
-        reinterpret_cast<std::uintptr_t>(prob.data()) % alignof(double))
-        throw std::invalid_argument("invalid detection arrays or parameters");
-    const auto size = depth.size();
-    py::array_t<double> logdet(size), low(size), first(size);
-    for (py::ssize_t i = 0; i < size; ++i) {
-        const double n = depth.data()[i], p = prob.data()[i];
-        if (!(n >= m && n <= std::numeric_limits<int32_t>::max() && n == std::floor(n) && p > 0 && p < 1))
-            throw std::invalid_argument("count or rate outside support");
-        const double a = c ? p * c : p, b = c ? (1. - p) * c : 1. - p;
-        // The numerator and reciprocal of each ratio are at most n*(n+max(a,b))/min(a,b).
-        // Reserve half the exponent range for rescaling and one count factor for the moment.
-        if (!(std::max(a, b) < 0x1p512 / n) || std::min(a, b) < (n + std::max(a, b)) * (n * n * 0x1p-512))
-            throw std::invalid_argument("count-law shape outside numerical range");
-        const auto backward = [&](int j) {
-            const double left = c ? j - 1. + a : a, right = c ? n - j + b : b;
-            return (j * right) / ((n - j + 1.) * left);
-        };
-        CountSide lo, hi;
-        for (int j = 1; j < m; ++j) lo.add(backward(j), j);
-        for (int j = static_cast<int>(n); j > m; --j) hi.add(1. / backward(j), 0.);
-        const double odds = lo.log_mass() - hi.log_mass() + std::log(backward(m));
-        const double z = std::exp(-std::abs(odds));
-        const double below = (odds > 0 ? 1. : z) / (1. + z);
-        logdet.mutable_data()[i] = -std::max(0., odds) - std::log1p(z);
-        low.mutable_data()[i] = below;
-        first.mutable_data()[i] = below * (lo.first / lo.mass);
-    }
-    return py::make_tuple(logdet, low, first);
+    py::array_t<double> inlier(static_cast<py::ssize_t>(S)), clonal({S, K}), subclonal({S, E, F});
+    std::copy(fit.inlier.begin(), fit.inlier.end(), inlier.mutable_data());
+    std::copy(fit.clonal.begin(), fit.clonal.end(), clonal.mutable_data());
+    std::copy(fit.subclonal.begin(), fit.subclonal.end(), subclonal.mutable_data());
+    return py::make_tuple(fit.ll, fit.over_scales, fit.scale, inlier, clonal, subclonal);
 }
-
 
 #if SOLVUS_HAVE_HTSLIB
 std::string py_bam_sample_name(const std::string& bam_path) {
@@ -1061,8 +1041,23 @@ PYBIND11_MODULE(_core, m) {
     mallopt(M_MMAP_THRESHOLD, 512 * 1024);
 #endif
     m.doc() = "SOLVUS C++20 collapsed variational Bayes and joint EM core";
-    m.def("_count_support", &count_support);
-    m.def("_ordered_clone_counts", &ordered_clone_counts);
+    m.def("_karyotype_grid", &karyotype_grid);
+    m.def("_karyotype_fit", &karyotype_fit);
+    m.def("_cheapest_cuts", [](const std::vector<double>& z_depth, const std::vector<double>& z_allele, const std::vector<double>& w, double price, int64_t least) {
+        if (z_allele.size() != z_depth.size() || w.size() != z_depth.size() || least < 1) throw std::invalid_argument("bins do not fit together");
+        const py::gil_scoped_release release;
+        return solvus::cheapest_cuts(z_depth, z_allele, w, price, least);
+    });
+    m.def("_snv_mixture", [](const std::vector<int32_t>& segment, const std::vector<int32_t>& depth, const std::vector<int32_t>& alt, const std::vector<double>& major, const std::vector<double>& minor,
+                             double purity, double conc, int most_steps, int exact, const std::vector<double>& ccf, const std::vector<double>& weight, int threads) {
+        solvus::mutations::Mixture f;
+        {
+            const py::gil_scoped_release release;
+            f = solvus::mutations::fit(segment, depth, alt, major, minor, purity, conc, most_steps, exact, ccf, weight, threads);
+        }
+        return py::make_tuple(f.ccf, f.weight, py::array_t<double>(static_cast<py::ssize_t>(f.of_clone.size()), f.of_clone.data()),
+                              py::array_t<double>(static_cast<py::ssize_t>(f.copies.size()), f.copies.data()), f.ll, f.bic, f.evidence, f.converged, f.steps);
+    });
     m.def("sccnv_column_stats_and_hashes", &sccnv_column_stats_and_hashes_cpp);
     m.def("sccnv_chr_parity_sums", &sccnv_chr_parity_sums_cpp);
 #ifdef SOLVUS_HAVE_HTSLIB
